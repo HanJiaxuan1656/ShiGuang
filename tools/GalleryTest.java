@@ -50,7 +50,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.2.0",Updates.current(screen));
+        assertEquals("0.2.1",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -59,7 +59,7 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.1.0","0.2.0","0.3.0"}){
+        for(String v:new String[]{"0.2.0",Updates.current(screen),"0.3.0"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
             screen.refresh();assertEquals(v.equals("0.3.0"),screen.apply.getVisibility()==View.VISIBLE);
         }
@@ -157,7 +157,13 @@ public class GalleryTest {
         assertNull(Metadata.coords("91,112"));assertNull(Metadata.coords("NaN,10"));assertNotNull(Metadata.coords("-45.2,112"));
         assertTrue(Engine.sim(new byte[]{0,5},new byte[]{0,8})>.99);
     }
-    @Test public void screens()throws Exception{
+    private static void layoutPhone(Main main){
+        int width=1272,height=2800;
+        main.root.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));
+        main.root.layout(0,0,width,height);
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void screens()throws Exception{
         Application app=RuntimeEnvironment.getApplication();
         Main main=Robolectric.buildActivity(Main.class).create().get();
         assertTrue(main.root.getChildCount()>0);
@@ -165,13 +171,22 @@ public class GalleryTest {
         assertTrue(main.access());main.loaded=true;
         Media m=new Media();m.name="test.jpg";m.key="id";m.dir="test";m.mime="image/jpeg";m.uri=Uri.parse("content://media/external/images/media/7");
         m.meta.put("tags","洛阳 旅行");m.time=1700000000000L;main.library.add(m);
-        main.render();assertNotNull(main.grid);
+        main.root.setPadding(0,main.dp(46),0,main.dp(30));
+        main.render();assertNotNull(main.grid);layoutPhone(main);
+        assertTrue("Timeline must have space for photos",main.grid.getHeight()>main.root.getHeight()/2);
+        assertTrue("Date and first photo row must be visible",main.grid.getChildCount()>=2);
+        assertTrue("Bottom navigation must be on screen",main.nav.getBottom()<=main.root.getHeight()-main.root.getPaddingBottom());
         for(int i=0;i<main.grid.getCount();i++)assertNotNull(main.grid.getAdapter().getView(i,null,main.grid));
         main.toggle(m);assertEquals(1,main.selected.size());
-        main.toggle(m);main.navigate(1);main.navigate(2);main.navigate(3);main.navigate(0);
+        main.toggle(m);main.navigate(1);main.navigate(2);layoutPhone(main);
+        assertTrue("Search icons must leave room to type",main.input.getWidth()>main.root.getWidth()/2);
+        assertTrue("Search results must have room below the field",main.results.getHeight()>main.root.getHeight()/2);
+        main.navigate(3);main.navigate(0);
         Search test=new Search(main,main.library);test.find("洛阳",null);assertEquals(1,test.matches.size());
         Editor e=new Editor(main,main.library);e.open();e.s.d.dismiss();
-        Viewer v=new Viewer(main);v.show(m);v.close();
+        Viewer v=new Viewer(main);v.show(m);layoutPhone(main);
+        assertTrue("Viewer must have room for the image",v.stage.getHeight()>main.root.getHeight()/2);
+        v.close();
         assertEquals("洛阳 旅行",m.tags());
         main.io.shutdown();main.thumbs.shutdown();
         assertTrue(main.io.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS));

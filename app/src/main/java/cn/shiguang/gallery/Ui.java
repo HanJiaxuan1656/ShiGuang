@@ -77,6 +77,11 @@ abstract class Ui extends Activity {
     }
     View glyph(String key,int size,int color){
         View v=new View(this){
+            @Override protected void onMeasure(int widthSpec,int heightSpec){
+                // A plain View takes the entire AT_MOST bound, even with wrap_content.
+                setMeasuredDimension(resolveSize(getSuggestedMinimumWidth(),widthSpec),
+                        resolveSize(getSuggestedMinimumHeight(),heightSpec));
+            }
             protected void onDraw(Canvas c){
                 c.save();float f=dp(size)/24f;
                 c.translate((getWidth()-dp(size))/2f,(getHeight()-dp(size))/2f);c.scale(f,f);

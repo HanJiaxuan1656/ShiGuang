@@ -2,7 +2,7 @@
 
 用中文描述一个画面，找回手机里的照片和视频。拾光也能搜索手写标签、图片文字和视频对白，支持批量补上微信收图后缺失的拍摄时间和地点。
 
-**[下载 Android 完整版 v0.2.0](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.2.0/ShiGuang-0.2.0.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.2.0/ShiGuang-0.2.0.apk.sha256)
+**[下载 Android 完整版 v0.2.1](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.2.1/ShiGuang-0.2.1.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.2.1/ShiGuang-0.2.1.apk.sha256)
 
 Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装包约 292 MB，含离线 AI 模型，无需账号、API Key 或个人服务器。
 
@@ -15,7 +15,7 @@ Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装�
 
 ## 应用更新
 
-在「工具 → 应用更新」点击「手动检查更新」，或从首次授权页直接打开「应用更新」。从 v0.1.0 升级需要先手动安装一次 v0.2.0。
+在「工具 → 应用更新」点击「手动检查更新」，或从首次授权页直接打开「应用更新」。如果你使用 v0.1.0，或 v0.2.0 的首页空白、无法打开工具页，请从 [GitHub Releases](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) 下载最新版 APK 直接覆盖安装，无需卸载。
 
 | 方式 | 行为 |
 |---|---|
