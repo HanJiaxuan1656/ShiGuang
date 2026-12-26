@@ -1,0 +1,77 @@
+package cn.shiguang.gallery;
+
+import android.content.*;
+import android.database.*;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import android.media.*;
+import android.graphics.*;
+import android.provider.OpenableColumns;
+import java.io.*;
+import java.util.*;
+import java.nio.ByteBuffer;
+
+/** Only random, read-only derivatives are served here. No filesystem paths from a caller. */
+public class ShareFiles extends ContentProvider {
+    static File folder(Context c){File d=new File(c.getCacheDir(),"sharing");d.mkdirs();return d;}
+    static void sweep(Context c){File[] files=folder(c).listFiles();if(files!=null)for(File f:files)if(System.currentTimeMillis()-f.lastModified()>3600000L)f.delete();}
+    private File resolve(Uri uri){
+        String name=uri.getLastPathSegment();
+        if(name==null||!name.matches("[a-f0-9-]{36}\\.(jpg|mp4)"))throw new SecurityException();
+        return new File(folder(getContext()),name);
+    }
+    public boolean onCreate(){return true;}
+    public String getType(Uri uri){return resolve(uri).getName().endsWith(".mp4")?"video/mp4":"image/jpeg";}
+    public ParcelFileDescriptor openFile(Uri uri,String mode)throws FileNotFoundException{
+        if(!"r".equals(mode))throw new SecurityException();
+        return ParcelFileDescriptor.open(resolve(uri),ParcelFileDescriptor.MODE_READ_ONLY);
+    }
+    public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
+        File f=resolve(uri);
+        if(fields==null)fields=new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE};
+        MatrixCursor c=new MatrixCursor(fields);MatrixCursor.RowBuilder row=c.newRow();
+        for(String k:fields)row.add(k.equals(OpenableColumns.SIZE)?Long.valueOf(f.length()):k.equals(OpenableColumns.DISPLAY_NAME)?f.getName():null);
+        return c;
+    }
+    public Uri insert(Uri u,ContentValues v){throw new UnsupportedOperationException();}
+    public int update(Uri u,ContentValues v,String f,String[] a){throw new UnsupportedOperationException();}
+    public int delete(Uri u,String f,String[] a){throw new UnsupportedOperationException();}
+    static Uri clean(Context c,Media m)throws Exception{
+        File f=new File(folder(c),UUID.randomUUID()+(m.video?".mp4":".jpg"));
+        try{
+            if(m.video)remux(c,m,f);
+            else{
+                Bitmap b=Engine.photo(c,m,5120);
+                try(FileOutputStream s=new FileOutputStream(f)){if(!b.compress(Bitmap.CompressFormat.JPEG,96,s))throw new IOException();}
+                finally{b.recycle();}
+            }
+            return Uri.parse("content://cn.shiguang.gallery.out/"+f.getName());
+        }catch(Exception e){f.delete();throw e;}
+    }
+    static void remux(Context c,Media m,File f)throws Exception{
+        MediaExtractor ex=new MediaExtractor();
+        MediaMuxer mux=new MediaMuxer(f.getPath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        try{
+            ex.setDataSource(c,m.uri,null);
+            Map<Integer,Integer> tracks=new HashMap<>();
+            int cap=4*1024*1024;boolean video=false;
+            for(int i=0;i<ex.getTrackCount();i++){
+                MediaFormat a=ex.getTrackFormat(i);String type=a.getString(MediaFormat.KEY_MIME);
+                if(type.startsWith("video/")){video=true;mux.setOrientationHint(a.getInteger("rotation-degrees",0));}
+                else if(!type.startsWith("audio/"))continue;
+                ex.selectTrack(i);tracks.put(i,mux.addTrack(a));cap=Math.min(32<<20,Math.max(cap,a.getInteger("max-input-size",cap)));
+            }
+            if(!video)throw new IOException();
+            mux.start();
+            ByteBuffer buf=ByteBuffer.allocateDirect(cap);
+            MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+            while(ex.getSampleTrackIndex()>=0){
+                if(ex.getSampleSize()>cap)throw new IOException("帧过大");
+                buf.clear();int n=ex.readSampleData(buf,0);if(n<0)break;
+                info.set(0,n,ex.getSampleTime(),ex.getSampleFlags()&1);
+                mux.writeSampleData(tracks.get(ex.getSampleTrackIndex()),buf,info);ex.advance();
+            }mux.stop();
+        }finally{ex.release();mux.release();}
+        Metadata.verifyMovie(f);
+    }
+}

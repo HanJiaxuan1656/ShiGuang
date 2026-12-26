@@ -1,0 +1,18 @@
+拾光 · 本地相册
+
+本应用的联网请求仅用于检查和下载本项目的 GitHub 正式发行版。自动检查与自动更新可在「工具 → 应用更新」中关闭。查询时 GitHub 可见网络地址和常规请求信息。照片、视频、标签、定位和本地索引均不会随更新请求上传。
+
+本应用不申请麦克风和实时定位权限。相册位置来自文件，视频对白来自已有音轨。所有模型都在本机运行。主动打开外部地图或系统分享目标时，相应内容会交给其他应用。
+
+覆盖前的原件保存在应用私有目录，可在「工具 → 原件备份」中恢复。清除应用数据或卸载会删除这些备份、本地索引、人物命名、虚拟相册和仅本机编辑。兼容文件中写入的拾光 XMP 需要通过原文件迁移。
+
+本地组件
+• Chinese-CLIP ViT-B/16，OFA-Sys。采用 i-dj/chinese-clip-onnx 图文编码器并在本机量化。词表来自原模型。
+• ONNX Runtime 1.22.0，Microsoft，MIT。
+• RapidOCR / PaddleOCR PP-OCRv4 中文移动端模型与字典，Apache 2.0。
+• OpenCV Zoo SFace 2021dec int8，Apache 2.0。
+• Vosk Android 0.3.75，vosk-model-small-cn-0.22，Alpha Cephei，Apache 2.0。
+• JNA 5.18.1，Apache 2.0。
+• AndroidX ExifInterface 1.4.1，Android Open Source Project，Apache 2.0。
+
+组件出处与许可文件随安装包收录于 assets/licenses/。

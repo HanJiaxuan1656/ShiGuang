@@ -1,0 +1,145 @@
+package cn.shiguang.gallery;
+
+import android.graphics.*;
+import android.graphics.drawable.*;
+import android.net.Uri;
+import android.view.*;
+import android.widget.*;
+import java.util.*;
+import java.io.*;
+import static cn.shiguang.gallery.Media.*;
+import static cn.shiguang.gallery.Ui.*;
+
+final class Viewer {
+    final Main a;
+    Media m;
+    VideoView video;
+    File temp;
+    FrameLayout stage;
+    LinearLayout dock,top;
+    boolean visible=true;
+    int serial;
+    Viewer(Main a){this.a=a;}
+    void stop(){
+        serial++;
+        if(video!=null){video.stopPlayback();video=null;}
+        if(temp!=null){temp.delete();temp=null;}
+    }
+    void close(){stop();a.showing=false;a.render();}
+    void next(int by){
+        int i=a.shown.indexOf(m)+by;if(i>=0&&i<a.shown.size())show(a.shown.get(i));else a.toast(by>0?"已经是最后一项":"已经是第一项");
+    }
+    void show(Media item){
+        stop();int token=serial;
+        m=item;a.showing=true;visible=true;
+        a.root.removeAllViews();a.window(true);top=a.row();a.pad(top,5,6);
+        top.addView(a.icon("back","返回",Color.WHITE,this::close));
+        LinearLayout l=a.col();l.setGravity(Gravity.CENTER_HORIZONTAL);
+        l.addView(a.txt(fmt(m.date(),"yyyy年M月d日"),16,Color.WHITE,true),WRAP,WRAP);
+        TextView caption=a.txt(fmt(m.date(),"HH:mm")+(m.place().isEmpty()?"":"   ·   "+m.place()),12,0xffbbcac6,false);caption.setSingleLine();l.addView(caption,WRAP,WRAP);
+        top.addView(l,a.weight());top.addView(a.icon("more","更多",Color.WHITE,this::more));a.root.addView(top);
+        stage=new FrameLayout(a);a.fill(a.root,stage);
+        ImageView img=new ImageView(a);img.setScaleType(ImageView.ScaleType.FIT_CENTER);stage.addView(img,MATCH,MATCH);
+        img.setImageBitmap(a.images.get(m.key+m.stamp()));
+        if(!m.video){
+            a.thumbs.execute(()->{
+                try{
+                    Bitmap b=Engine.photo(a,item,3500);
+                    a.ui.post(()->{if(token==serial){img.setImageBitmap(b);gestures(img);}else b.recycle();});
+                }catch(Throwable e){a.toast("原图暂不可用");}
+            });
+        }
+        if(m.motion()){
+            TextView live=a.pill("◉  播放动态",true,()->motion(item,token));
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP|Gravity.START);
+            lp.setMargins(a.dp(16),a.dp(18),0,0);stage.addView(live,lp);
+        }
+        if(m.video){
+            Search.Hit hit=a.hits.get(m);play(m.uri,hit==null?0:(int)hit.ms);
+        }
+        dock=a.col();a.root.addView(dock);actions();
+    }
+    void play(Uri u,int offset){
+        video=new VideoView(a);stage.addView(video,new FrameLayout.LayoutParams(MATCH,MATCH,Gravity.CENTER));
+        MediaController controls=new MediaController(a);video.setMediaController(controls);controls.setAnchorView(video);
+        video.setOnPreparedListener(mp->{if(offset>0)mp.seekTo(offset);mp.start();});
+        video.setOnCompletionListener(mp->{if(m.motion()){stage.removeView(video);stopVideo();}});
+        video.setOnErrorListener((mp,x,y)->{a.toast("此片段暂不支持播放");if(video!=null){stage.removeView(video);stopVideo();}return true;});
+        video.setVideoURI(u);
+    }
+    void stopVideo(){if(video!=null)video.stopPlayback();video=null;}
+    void motion(Media source,int token){
+        if(video!=null)return;
+        a.work("读取动态片段…",()->{
+            File f=File.createTempFile("motion-",".mp4",a.getCacheDir());
+            try(InputStream s=source.open(a,a.has("ACCESS_MEDIA_LOCATION"));FileOutputStream o=new FileOutputStream(f)){
+                Metadata.skip(s,source.meta.getLong("motion"));Metadata.copy(s,o);
+            }
+            if(temp!=null)temp.delete();temp=f;
+        },()->{if(token==serial)play(Uri.fromFile(temp),0);});
+    }
+    void gestures(ImageView img){
+        GestureDetector g=new GestureDetector(a,new GestureDetector.SimpleOnGestureListener(){
+            public boolean onDown(MotionEvent e){return true;}
+            public boolean onSingleTapConfirmed(MotionEvent e){visible=!visible;top.setVisibility(visible?0:4);dock.setVisibility(visible?0:4);return true;}
+            public boolean onDoubleTap(MotionEvent e){
+                if(img.getScaleX()>1.01f)zoom(img,1);else{img.setPivotX(e.getX());img.setPivotY(e.getY());zoom(img,2.4f);}return true;
+            }
+            public boolean onScroll(MotionEvent down,MotionEvent now,float dx,float dy){
+                if(img.getScaleX()>1.01f){img.setTranslationX(img.getTranslationX()-dx);img.setTranslationY(img.getTranslationY()-dy);}return true;
+            }
+            public boolean onFling(MotionEvent start,MotionEvent end,float x,float y){
+                if(img.getScaleX()>1.01f||start==null)return false;
+                if(Math.abs(x)>Math.abs(y)&&Math.abs(x)>300)next(x<0?1:-1);
+                else if(y>500)close();else if(y< -500)info();
+                return true;
+            }
+        });
+        ScaleGestureDetector sg=new ScaleGestureDetector(a,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
+            public boolean onScale(ScaleGestureDetector d){zoom(img,img.getScaleX()*d.getScaleFactor());return true;}
+        });
+        img.setOnTouchListener((v,e)->{sg.onTouchEvent(e);g.onTouchEvent(e);return true;});
+    }
+    void zoom(ImageView v,float scale){
+        float s=Math.max(1,Math.min(6,scale));v.setScaleX(s);v.setScaleY(s);
+        if(s==1){v.setTranslationX(0);v.setTranslationY(0);v.setPivotX(v.getWidth()/2f);v.setPivotY(v.getHeight()/2f);}
+    }
+    void actions(){
+        dock.removeAllViews();a.pad(dock,6,8);
+        if(!m.tags().isEmpty()){
+            TextView text=a.txt("# "+m.tags().replace(" ","    # "),13,0xff9fdfd0,false);text.setSingleLine();a.pad(text,12,8);dock.addView(text);
+        }
+        LinearLayout r=a.row();dock.addView(r);int white=Color.WHITE;
+        List<Media> one=Collections.singletonList(m);
+        r.addView(a.action("share","分享",white,()->a.share(one)),a.weight());
+        r.addView(a.action("edit","编辑信息",white,()->new Editor(a,one).open()),a.weight());
+        r.addView(a.action(a.fav(m)?"heart":"favorite","收藏",a.fav(m)?0xffff866a:white,()->{
+            a.p.edit().putBoolean("fav:"+m.key,!a.fav(m)).apply();actions();
+        }),a.weight());
+        r.addView(a.action("info","详情",white,this::info),a.weight());
+        r.addView(a.action("trash","回收站",white,()->a.trash(one)),a.weight());
+    }
+    void more(){
+        Ui.Sheet s=a.new Sheet("更多");
+        s.option("albums","加入相册","虚拟相册或实体文件夹",()->new CollectionsPage(a).add(Collections.singletonList(m)));
+        s.option("edit","重命名","仅修改文件名",()->a.rename(Collections.singletonList(m)));
+        s.option("search","查找相似画面","使用本机画面索引",()->{
+            Search answer=new Search(a,a.library);
+            a.work("匹配相似画面…",()->answer.find("",m),()->{
+                if(answer.matches.isEmpty()){a.toast("请先在工具页分析画面");return;}
+                stop();a.showing=false;a.album("相似画面",answer.sorted());
+            });
+        });
+        s.option("back","上一项","",()->next(-1));s.option("next","下一项","",()->next(1));s.open();
+    }
+    void info(){
+        Ui.Sheet s=a.new Sheet("文件详情");
+        s.box.addView(a.body(m.name+"\n"+m.w+" × "+m.h+"   ·   "+size(m.size)+"   ·   "+m.mime+"\n"+m.dir+"   ·   "+fmt(m.date(),"yyyy年M月d日 HH:mm:ss")));
+        String[] keys={"title","tags","people","place","gps","note","model","author","stars"};
+        String[] labels={"标题","标签","人物","地点","坐标","描述","设备","摄影者","评分"};
+        for(int i=0;i<keys.length;i++)if(!m.str(keys[i]).isEmpty())s.box.addView(a.body(labels[i]+"    "+m.str(keys[i])));
+        if(m.meta.optBoolean("local"))s.box.addView(a.body("本次修改仅保存在拾光内"));
+        if(!m.str("gps").isEmpty()||!m.place().isEmpty())s.option("pin","外部地图查看","主动打开时向地图应用传递地点",()->new CollectionsPage(a).map(m));
+        s.confirm("编辑信息",()->{s.d.dismiss();new Editor(a,Collections.singletonList(m)).open();});s.open();
+    }
+}

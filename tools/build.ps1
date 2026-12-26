@@ -1,0 +1,89 @@
+param([string]$Kit="$env:LOCALAPPDATA\ShiGuangDev",[switch]$Quick)
+$ErrorActionPreference='Stop'
+Set-Location (Split-Path $PSScriptRoot)
+$root=$PWD.Path
+$version=([xml](Get-Content 'app/src/main/AndroidManifest.xml' -Raw -Encoding utf8)).manifest.versionName
+if($version -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid version name'}
+$sdk="$Kit\sdk"
+$bt="$sdk\build-tools\35.0.0"
+if(!(Test-Path $bt)){ $bt="$sdk\build-tools\android-15" }
+$jar="$sdk\platforms\android-35\android.jar"
+$env:JAVA_HOME=if(Test-Path "$env:USERPROFILE\.jdks\openjdk-22.0.1\bin\javac.exe"){"$env:USERPROFILE\.jdks\openjdk-22.0.1"}else{$env:JAVA_HOME}
+$env:PATH="$env:JAVA_HOME\bin;$bt;$env:PATH"
+function Assert-BuildStep($step){ if($LASTEXITCODE -ne 0){throw "$step failed (exit $LASTEXITCODE)"} }
+$out=Join-Path $Kit "compile"
+New-Item -ItemType Directory -Force $out,'out',"$out\classes","$out\dex","$out\lib" | Out-Null
+if(Test-Path "$out\classes\cn"){Get-ChildItem "$out\classes\cn" -Filter '*.class' -Recurse -File | Remove-Item -Force}
+$deps=@('exifinterface-1.4.1','onnxruntime-android-1.22.0','vosk-android-0.3.75','jna-5.18.1')
+$libs=@()
+foreach ($lib in $deps){
+ $dir="$Kit\deps\$lib"
+ if(!(Test-Path "$dir\classes.jar")){
+  New-Item -ItemType Directory -Force $dir|Out-Null
+  tar.exe -xf "$Kit\$lib.aar" -C $dir
+  Assert-BuildStep "extract $lib"
+ }
+ $libs+="$dir\classes.jar"
+ foreach($arch in 'arm64-v8a','armeabi-v7a','x86_64'){
+  if (Test-Path "$dir\jni\$arch"){
+   New-Item -ItemType Directory -Force "$out\lib\$arch"|Out-Null
+   Copy-Item "$dir\jni\$arch\*.so" "$out\lib\$arch" -Force
+  }
+ }
+}
+aapt2.exe compile --dir app/src/main/res -o "$out\res.zip"
+Assert-BuildStep 'resources'
+$assets=@()
+if(!$Quick){
+ foreach($pattern in 'visual.onnx','text.onnx','vocab.txt','vosk.zip','sface.onnx','det.onnx','rec.onnx','ppocr_keys_v1.txt'){
+  if(!(Test-Path "app\src\main\assets\$pattern")){throw "missing $pattern"}
+ }
+ $assets=@('-A','app/src/main/assets','-0','onnx','-0','zip')
+}
+aapt2.exe link -I $jar --manifest app/src/main/AndroidManifest.xml --java "$out\gen" -o "$out\app.apk" --min-sdk-version 29 --target-sdk-version 35 @assets "$out\res.zip"
+Assert-BuildStep 'link'
+$sources=(Get-ChildItem -Path 'app/src/main/java/',"$out\gen" -File -Recurse -Filter *.java).FullName
+javac.exe '-J-Duser.language=en' -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$jar;$bt\core-lambda-stubs.jar" -classpath ($libs -join ';') -d "$out\classes" @sources
+Assert-BuildStep 'compile'
+Push-Location $out
+try{
+ jar.exe cf own.jar -C classes .
+ java.exe -Xmx3g -cp "$bt\lib\d8.jar" com.android.tools.r8.D8 --min-api 29 --lib $jar --output dex own.jar @libs
+ Assert-BuildStep 'dex'
+ Copy-Item dex/classes*.dex . -Force
+ $files=@((Get-ChildItem -Filter 'classes*.dex').Name)+@((Get-ChildItem ./lib -Recurse -Filter *.so -File).FullName|ForEach-Object{$_.Substring($out.Length+1).Replace('\','/')})
+ if(!$Quick){
+  foreach($abi in 'arm64-v8a','armeabi-v7a','x86_64'){
+    foreach($name in 'libonnxruntime.so','libonnxruntime4j_jni.so','libvosk.so','libjnidispatch.so'){
+     if(!(Test-Path "lib\$abi\$name")){throw "missing $abi $name"}
+    }
+  }
+ }
+ aapt.exe add app.apk @files
+ Assert-BuildStep 'apk'
+ zipalign.exe -f -P 16 4 app.apk aligned.apk
+ Assert-BuildStep 'zipalign'
+ $key="$Kit\shiguang.p12"
+ $pwFile="$Kit\signing.dpapi"
+ if(!(Test-Path $key)){
+  $bytes=New-Object 'byte[]' 40
+  [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+  $env:SG_SIGN=[Convert]::ToBase64String($bytes)
+  ConvertTo-SecureString $env:SG_SIGN -AsPlainText -Force |ConvertFrom-SecureString|Set-Content $pwFile
+  keytool.exe -genkeypair -storetype PKCS12 -keystore $key -storepass:env SG_SIGN -alias shiguang -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=ShiGuang Local Android'
+  Assert-BuildStep 'keytool'
+ }else{
+  $pw=Get-Content $pwFile | ConvertTo-SecureString
+  $env:SG_SIGN=[System.Net.NetworkCredential]::new('', $pw).Password
+ }
+ $output=if($Quick){"$out\test.apk"}else{"$root\out\ShiGuang-$version.apk"}
+ java.exe -jar "$bt\lib\apksigner.jar" sign --ks $key --ks-pass env:SG_SIGN --v4-signing-enabled false --out $output aligned.apk
+ Assert-BuildStep 'signing'
+ java.exe -jar "$bt\lib\apksigner.jar" verify --verbose --print-certs $output
+ Assert-BuildStep 'verify'
+ zipalign.exe -c -P 16 4 $output
+ Assert-BuildStep 'verify alignment'
+ $sha=(Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash.ToLowerInvariant()
+ "$sha  $(Split-Path -Leaf $output)" | Set-Content -LiteralPath "$output.sha256" -Encoding ascii
+ Get-FileHash $output | Format-List
+}finally{Remove-Item Env:\SG_SIGN -ErrorAction SilentlyContinue; Pop-Location}

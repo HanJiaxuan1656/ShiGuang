@@ -1,0 +1,255 @@
+package cn.shiguang.gallery;
+
+import android.content.*;
+import android.graphics.*;
+import android.media.MediaMetadataRetriever;
+import android.net.Uri;
+import android.provider.MediaStore;
+import android.os.ParcelFileDescriptor;
+import android.util.Base64;
+import androidx.exifinterface.media.ExifInterface;
+import java.io.*;
+import java.util.*;
+import java.nio.charset.StandardCharsets;
+import java.security.*;
+import org.json.*;
+import static cn.shiguang.gallery.Media.*;
+
+final class Metadata {
+    static final String BEGIN="<!--sg-v1-->",END="<!--/sg-v1-->";
+    static final byte[] XMP_ID={-66,122,-49,-53,-105,-87,66,-24,-100,113,-103,-108,-111,-29,-81,-84};
+    static String xml(JSONObject o,byte[] old)throws Exception{
+        String x=old==null?"":new String(old,StandardCharsets.UTF_8).trim();
+        if(x.isEmpty())x="<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"></rdf:RDF></x:xmpmeta>";
+        int start=x.indexOf(BEGIN),end=x.indexOf(END);
+        if(start>=0&&end>start)x=x.substring(0,start)+x.substring(end+END.length());
+        int pos=x.lastIndexOf("</rdf:RDF>");
+        if(pos<0||x.contains("\uFFFD")||x.contains("\u0000"))throw new IOException("原 XMP 格式不兼容");
+        JSONObject exported=new JSONObject();
+        for(String key:new String[]{"tags","place","gps","title","note","author","model","stars","date","people"})
+            if(o.has(key))exported.put(key,o.get(key));
+        String data=Base64.encodeToString(exported.toString().getBytes(StandardCharsets.UTF_8),Base64.NO_WRAP);
+        StringBuilder node=new StringBuilder(BEGIN+"<rdf:Description rdf:about=\"\" xmlns:sg=\"urn:shiguang:1/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><sg:data>"+data+"</sg:data>");
+        if(!x.contains("dc:subject")&&!o.optString("tags").isEmpty()){
+            node.append("<dc:subject><rdf:Bag>");
+            for(String t:split(o.optString("tags")))node.append("<rdf:li>").append(android.text.TextUtils.htmlEncode(t)).append("</rdf:li>");
+            node.append("</rdf:Bag></dc:subject>");
+        }
+        node.append("</rdf:Description>").append(END);
+        x=x.substring(0,pos)+node+x.substring(pos);
+        // AndroidX writes ASCII for XMP byte attributes. XML numeric references keep Unicode intact.
+        StringBuilder ascii=new StringBuilder();
+        for(int i=0;i<x.length();){
+            int cp=x.codePointAt(i);i+=Character.charCount(cp);
+            if(cp>127){if(cp!=65279)ascii.append("&#").append(cp).append(";");}
+            else ascii.append((char)cp);
+        }
+        if(ascii.length()>60000)throw new IOException("元数据太长");
+        return ascii.toString();
+    }
+    static void decode(JSONObject result,byte[] data){
+        if(data==null)return;
+        String s=new String(data,StandardCharsets.UTF_8);
+        int a=s.lastIndexOf("<sg:data>"),b=s.lastIndexOf("</sg:data>");
+        if(a<0||b<=a+9||b-a>60000)return;
+        try{
+            JSONObject q=new JSONObject(new String(Base64.decode(s.substring(a+9,b),Base64.DEFAULT),StandardCharsets.UTF_8));
+            for(String k:new String[]{"tags","place","gps","title","note","author","model","stars","date","people"})
+                if(q.has(k))put(result,k,q.get(k));
+        }catch(Exception ignored){}
+    }
+    static void readPhoto(JSONObject q,ExifInterface e){
+        decode(q,e.getAttributeBytes(ExifInterface.TAG_XMP));
+        double[] xy=e.getLatLong();
+        if(xy!=null)put(q,"gps",String.format(Locale.ROOT,"%.6f,%.6f",xy[0],xy[1]));
+        if(!q.has("model"))put(q,"model",e.getAttribute(ExifInterface.TAG_MODEL));
+        if(!q.has("author"))put(q,"author",e.getAttribute(ExifInterface.TAG_ARTIST));
+    }
+    static double[] coords(String value){
+        String[] parts=value.trim().split("[,，\\s]+");
+        try{
+            double a=Double.parseDouble(parts[0]),b=Double.parseDouble(parts[1]);
+            if(parts.length==2&&Math.abs(a)<=90&&Math.abs(b)<=180)return new double[]{a,b};
+        }catch(Exception ignored){}
+        return null;
+    }
+    static JSONObject scan(Context ctx,Media m,boolean original)throws Exception{
+        JSONObject q=new JSONObject();
+        if(!m.video){
+            try(InputStream s=m.open(ctx,original)){readPhoto(q,new ExifInterface(s));}
+            if(m.mime.equals("image/jpeg"))try(InputStream s=m.open(ctx,original)){
+                long off=movieOffset(s,m.size);
+                if(off>0)put(q,"motion",off);
+            }
+        }else{
+            try(InputStream s=m.open(ctx,original)){
+                if(m.size>65536)skip(s,m.size-65536);
+                ByteArrayOutputStream buf=new ByteArrayOutputStream();copy(s,buf);
+                decode(q,buf.toByteArray());
+            }
+            if(!q.has("gps")&&original){
+                MediaMetadataRetriever r=new MediaMetadataRetriever();
+                try{r.setDataSource(ctx,MediaStore.setRequireOriginal(m.uri));
+                    String loc=r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION);
+                    if(loc!=null){
+                        java.util.regex.Matcher mt=java.util.regex.Pattern.compile("([+-][0-9.]+)([+-][0-9.]+)").matcher(loc);
+                        if(mt.find())put(q,"gps",mt.group(1)+","+mt.group(2));
+                    }
+                }catch(Exception ignored){}finally{r.release();}
+            }
+        }
+        if(m.meta.optBoolean("local"))return m.meta;
+        put(q,"stamp",m.stamp()+(original?"*":""));
+        return q;
+    }
+    static void skip(InputStream s,long n)throws IOException{
+        while(n>0){long a=s.skip(n);if(a<=0){if(s.read()<0)throw new EOFException();a=1;}n-=a;}
+    }
+    static long movieOffset(InputStream s,long size)throws IOException{
+        // Standard motion JPEG contains a trailing ISO BMFF movie. Scan in bounded blocks.
+        byte[] buf=new byte[65536+12];long start=Math.max(0,size-32L*1024*1024);
+        skip(s,start); int prev=0,n;
+        while((n=s.read(buf,prev,65536))>0){
+            for(int i=4;i+7<n+prev;i++)if(buf[i]=='f'&&buf[i+1]=='t'&&buf[i+2]=='y'&&buf[i+3]=='p'
+                    &&buf[i-4]==0&&buf[i-3]==0&&buf[i-2]==0&&(buf[i-1]&255)>=12)
+                return start+i-4;
+            int keep=Math.min(12,n+prev);System.arraycopy(buf,n+prev-keep,buf,0,keep);
+            start+=n+prev-keep;prev=keep;
+        }return 0;
+    }
+    static void copy(InputStream src,OutputStream dst)throws IOException{
+        byte[] b=new byte[65536];int n;while((n=src.read(b))!=-1)dst.write(b,0,n);
+    }
+    static String hash(InputStream s)throws Exception{
+        MessageDigest md=MessageDigest.getInstance("SHA-256");
+        try(InputStream in=s){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)md.update(b,0,n);}
+        return Base64.encodeToString(md.digest(),Base64.NO_WRAP);
+    }
+    static String tail(File f,long off)throws Exception{
+        try(InputStream s=new FileInputStream(f)){skip(s,off);return hash(s);}
+    }
+    static void verifyMovie(File f)throws Exception{
+        MediaMetadataRetriever mr=new MediaMetadataRetriever();
+        try{mr.setDataSource(f.getAbsolutePath());if(mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)==null)throw new IOException("视频校验失败");}finally{mr.release();}
+    }
+    static void mp4(File f,JSONObject meta)throws Exception{
+        byte[] payload=xml(meta,null).getBytes(StandardCharsets.US_ASCII);
+        try(RandomAccessFile r=new RandomAccessFile(f,"rw")){
+            long len=r.length(),p=0;
+            while(p<len){
+                r.seek(p);long sz=r.readInt()&0xffffffffL;int type=r.readInt();
+                if(sz==1)sz=r.readLong();
+                if(sz<8||sz>len-p)throw new IOException("不支持此视频封装");
+                if(type==0x75756964&&sz>=24&&sz<65536&&p+sz==len){
+                    byte[] uuid=new byte[16];r.readFully(uuid);
+                    if(Arrays.equals(XMP_ID,uuid)){
+                        byte[] old=new byte[(int)sz-24];r.readFully(old);
+                        if(new String(old,StandardCharsets.UTF_8).contains(BEGIN)){len=p;break;}
+                        throw new IOException("保留视频已有的 XMP");
+                    }
+                }
+                p+=sz;
+            }
+            r.setLength(len);r.seek(len);r.writeInt(payload.length+24);r.writeBytes("uuid");r.write(XMP_ID);r.write(payload);
+        }
+        verifyMovie(f);
+    }
+    static void prepare(File original,File staged,Media m,JSONObject q)throws Exception{
+        try(FileInputStream in=new FileInputStream(original);FileOutputStream o=new FileOutputStream(staged)){copy(in,o);}
+        JSONObject check=new JSONObject();
+        if(m.video){
+            mp4(staged,q);
+            try(RandomAccessFile r=new RandomAccessFile(staged,"r")){
+                byte[] b=new byte[(int)Math.min(65536,r.length())];r.seek(r.length()-b.length);r.readFully(b);decode(check,b);
+            }
+        }else{
+            try(InputStream header=new FileInputStream(original)){
+                byte[] prefix=new byte[131072];int n=header.read(prefix);
+                String first=new String(prefix,0,Math.max(n,0),StandardCharsets.ISO_8859_1);
+                if(first.contains("MPF\0")||m.mime.equals("image/webp")&&first.contains("ANIM")||
+                    m.mime.equals("image/png")&&first.contains("acTL"))
+                    throw new IOException("多帧或增益图格式，请选择仅保存在拾光内");
+            }
+            long off=0;
+            if(m.mime.equals("image/jpeg"))try(InputStream in=new FileInputStream(original)){off=movieOffset(in,original.length());}
+            ExifInterface e=new ExifInterface(staged);
+            byte[] old=e.getAttributeBytes(ExifInterface.TAG_XMP);
+            String x=old==null?"":new String(old,StandardCharsets.UTF_8);
+            if(x.contains("hdrgm:")||x.contains("GainMap")||x.contains("HasExtendedXMP")||
+                ((x.contains("MotionPhoto")||x.contains("MicroVideo")||m.motion())&&off<=0))
+                throw new IOException("保留特殊照片原件");
+            if(q.has("date")){
+                String dt=fmt(q.getLong("date"),"yyyy:MM:dd HH:mm:ss");
+                e.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,dt);
+                e.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED,dt);
+                e.setAttribute(ExifInterface.TAG_DATETIME,dt);
+                e.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL,fmt(q.getLong("date"),"XXX"));
+            }
+            double[] ll=coords(q.optString("gps"));if(ll!=null)e.setLatLong(ll[0],ll[1]);
+            for(String k:new String[]{"model","author"})if(q.has(k)&&q.getString(k).matches("[ -~]+"))
+                e.setAttribute(k.equals("model")?ExifInterface.TAG_MODEL:ExifInterface.TAG_ARTIST,q.getString(k));
+            e.setAttribute(ExifInterface.TAG_XMP,xml(q,old));e.saveAttributes();
+            if(off>0){
+                long now;try(InputStream in=new FileInputStream(staged)){now=movieOffset(in,staged.length());}
+                if(now<=0||!tail(original,off).equals(tail(staged,now)))throw new IOException("动态片段未通过校验");
+                put(q,"motion",now);
+            }
+            ExifInterface saved=new ExifInterface(staged); readPhoto(check,saved);
+            if(q.has("date")&&!fmt(q.getLong("date"),"yyyy:MM:dd HH:mm:ss").equals(saved.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)))throw new IOException("日期写入失败");
+            if(ll!=null){double[] v=saved.getLatLong();if(v==null||Math.abs(v[0]-ll[0])>0.00001||Math.abs(v[1]-ll[1])>0.00001)throw new IOException("坐标写入失败");}
+            BitmapFactory.Options opts=new BitmapFactory.Options();opts.inJustDecodeBounds=true;
+            BitmapFactory.decodeFile(staged.getPath(),opts);if(opts.outWidth<=0)throw new IOException("图像校验失败");
+        }
+        if(!check.has("tags")||!check.optString("tags").equals(q.optString("tags")))throw new IOException("标签未通过校验");
+    }
+    static void send(Context c,Media m,File source)throws Exception{
+        String expected=hash(new FileInputStream(source));
+        try(InputStream s=new FileInputStream(source);OutputStream out=c.getContentResolver().openOutputStream(m.uri,"rwt")){
+            if(out==null)throw new IOException("无法写入");copy(s,out);
+        }
+        if(!expected.equals(hash(m.open(c,true))))throw new IOException("文件回读失败");
+    }
+    static Uri duplicate(Context c,Media m,File file,String folder,String newName)throws Exception{
+        ContentResolver resolver=c.getContentResolver();ContentValues v=new ContentValues();
+        v.put("_display_name",newName);v.put("mime_type",m.mime);v.put("relative_path","DCIM/"+folder+"/");v.put("is_pending",1);
+        Uri dst=resolver.insert(m.video?MediaStore.Video.Media.getContentUri("external_primary"):MediaStore.Images.Media.getContentUri("external_primary"),v);
+        if(dst==null)throw new IOException("无法新建");
+        try{
+            try(InputStream in=file==null?m.open(c,true):new FileInputStream(file);OutputStream o=resolver.openOutputStream(dst)){
+                if(o==null)throw new IOException();copy(in,o);
+            }
+            v.clear();v.put("is_pending",0);resolver.update(dst,v,null,null);return dst;
+        }catch(Exception ex){resolver.delete(dst,null,null);throw ex;}
+    }
+    static File backupDir(Context c){File folder=new File(c.getFilesDir(),"backups");folder.mkdirs();return folder;}
+    static void edit(Context c,Media m,JSONObject q,boolean asCopy)throws Exception{
+        if(!m.writable())throw new IOException("暂不支持此格式");
+        File dir=backupDir(c);
+        if(dir.getUsableSpace()<m.size*3+67108864L)throw new IOException("空间不足");
+        File backup=File.createTempFile("sg-", ".bak",dir);
+        File tmp=File.createTempFile("stage-", ".tmp",c.getCacheDir());
+        boolean keep=false;
+        try{
+            try(InputStream s=m.open(c,true);FileOutputStream out=new FileOutputStream(backup)){copy(s,out);out.getFD().sync();}
+            if(backup.length()!=m.size)throw new IOException("文件已变化，刷新后重试");
+            prepare(backup,tmp,m,q);
+            if(asCopy){duplicate(c,m,tmp,"拾光","SG_"+m.name);return;}
+            if(!hash(new FileInputStream(backup)).equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
+            JSONObject record=new JSONObject().put("key",m.key).put("name",m.name).put("hash",hash(new FileInputStream(tmp))).put("old",m.meta).put("before",hash(new FileInputStream(backup)));
+            if(!c.getSharedPreferences("history",0).edit().putString(backup.getName(),record.toString()).commit())throw new IOException("备份记录失败");
+            keep=true;
+            try{send(c,m,tmp);}catch(Exception ex){
+                try{send(c,m,backup);}catch(Exception failed){throw new IOException("请从备份恢复原件");}throw ex;
+            }
+            q.remove("local");q.remove("stamp");m.meta=q;Store.get(c).save(m);
+        }finally{tmp.delete();if(!keep)backup.delete();}
+    }
+    static void restore(Context c,Media m,String id,JSONObject rec,boolean asCopy)throws Exception{
+        File backup=new File(backupDir(c),id);
+        if(!hash(new FileInputStream(backup)).equals(rec.getString("before")))throw new IOException("备份不完整");
+        if(asCopy){duplicate(c,m,backup,"拾光恢复","恢复_"+m.name);return;}
+        if(!hash(m.open(c,true)).equals(rec.getString("hash")))throw new IOException("原文件已有变化，请另存备份");
+        send(c,m,backup);m.meta=rec.getJSONObject("old");Store.get(c).save(m);
+        c.getSharedPreferences("history",0).edit().remove(id).apply();backup.delete();
+    }
+}

@@ -1,0 +1,115 @@
+package cn.shiguang.gallery;
+
+import android.content.*;
+import android.database.*;
+import android.database.sqlite.*;
+import android.net.Uri;
+import android.provider.MediaStore;
+import android.os.Build;
+import org.json.*;
+import java.util.*;
+import java.io.*;
+import java.nio.*;
+import java.text.SimpleDateFormat;
+
+final class Media {
+    Uri uri;
+    String key,name,dir,mime;
+    long time,size,duration,version;
+    int w,h;
+    boolean video;
+    volatile JSONObject meta=new JSONObject();
+    String str(String field){return meta.optString(field,"");}
+    String tags(){return str("tags");}
+    long date(){return meta.optLong("date",time);}
+    String place(){return str("place");}
+    boolean motion(){return meta.optLong("motion")>0;}
+    String stamp(){return size+"@"+version;}
+    static String fmt(long time,String pattern){return new SimpleDateFormat(pattern,Locale.CHINA).format(new Date(time));}
+    static String duration(long ms){return String.format(Locale.ROOT,"%d:%02d",ms/60000,ms/1000%60);}
+    static String size(long n){return String.format(Locale.ROOT,n>1073741824?"%.2f GB":"%.1f MB",n>1073741824?n/1073741824.0:n/1048576.0);}
+    static LinkedHashSet<String> split(String s){
+        LinkedHashSet<String> set=new LinkedHashSet<>();
+        for(String t:s.trim().split("[,，、;；\\s\u3000]+")) if(!t.isEmpty())set.add(t);
+        return set;
+    }
+    static String join(Collection<String> set){return String.join(" ",set);}
+    static void put(JSONObject obj,String k,Object value){
+        try{obj.put(k,value);}catch(JSONException ex){throw new IllegalArgumentException(ex);}
+    }
+    static JSONObject json(String s){
+        try{return new JSONObject(s);}catch(Exception e){return new JSONObject();}
+    }
+    static List<Media> list(Context ctx){
+        List<Media> result=new ArrayList<>();
+        Store store=Store.get(ctx);
+        Map<String,JSONObject> known=store.allMeta();
+        for(boolean video:new boolean[]{false,true}){
+            Uri collection=video?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            String[] fields={"_id","_display_name","bucket_display_name","mime_type","_size","datetaken","date_added","date_modified","width","height",video?"duration":"orientation","volume_name"};
+            try(Cursor c=ctx.getContentResolver().query(collection,fields,"_size>0",null,"date_added DESC")){
+                while(c!=null&&c.moveToNext()){
+                    Media m=new Media();
+                    m.video=video;
+                    m.uri=ContentUris.withAppendedId(video?MediaStore.Video.Media.getContentUri(c.getString(11)):MediaStore.Images.Media.getContentUri(c.getString(11)),c.getLong(0));
+                    m.key=m.uri.toString()+"#"+c.getLong(6);
+                    m.name=c.isNull(1)?"未命名":c.getString(1);m.dir=c.isNull(2)?"其他":c.getString(2);m.mime=c.isNull(3)?"":c.getString(3);
+                    m.size=c.getLong(4); m.time=c.getLong(5); if(m.time<=0)m.time=c.getLong(6)*1000;
+                    m.version=c.getLong(7);m.w=c.getInt(8);m.h=c.getInt(9);m.duration=video?c.getLong(10):0;
+                    if(known.containsKey(m.key))m.meta=known.get(m.key);
+                    result.add(m);
+                }
+            }catch(SecurityException ignore){}
+        }
+        sort(result);return result;
+    }
+    static void sort(List<Media> list){list.sort((a,b)->Long.compare(b.date(),a.date()));}
+    boolean writable(){return mime.equals("image/jpeg")||mime.equals("image/png")||mime.equals("image/webp")||mime.equals("video/mp4")||mime.equals("video/quicktime");}
+    InputStream open(Context ctx,boolean original)throws IOException{
+        Uri u=original?MediaStore.setRequireOriginal(uri):uri;
+        InputStream s=ctx.getContentResolver().openInputStream(u);
+        if(s==null)throw new IOException("无法读取文件");
+        return s;
+    }
+    static final class Store extends SQLiteOpenHelper {
+        static Store instance;
+        static synchronized Store get(Context c){if(instance==null)instance=new Store(c.getApplicationContext());return instance;}
+        Store(Context c){super(c,"gallery.sqlite",null,1);setWriteAheadLoggingEnabled(true);}
+        public void onCreate(SQLiteDatabase d){
+            d.execSQL("CREATE TABLE info (k TEXT PRIMARY KEY, v TEXT)");
+            d.execSQL("CREATE TABLE features (k TEXT,kind TEXT,ms INTEGER,v BLOB,words TEXT, PRIMARY KEY(k,kind,ms))");
+            d.execSQL("CREATE TABLE done (k TEXT,kind TEXT,stamp TEXT,PRIMARY KEY(k,kind))");
+        }
+        public void onUpgrade(SQLiteDatabase d,int old,int now){}
+        void save(Media m){getWritableDatabase().execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,m.meta.toString()});}
+        Map<String,JSONObject> allMeta(){
+            Map<String,JSONObject> map=new HashMap<>();
+            try(Cursor c=getReadableDatabase().rawQuery("SELECT * FROM info",null)){
+                while(c.moveToNext())map.put(c.getString(0),json(c.getString(1)));
+            }return map;
+        }
+        void begin(Media m,String kind){
+            getWritableDatabase().delete("features","k=? AND kind=?",new String[]{m.key,kind});
+            getWritableDatabase().delete("done","k=? AND kind=?",new String[]{m.key,kind});
+        }
+        void mark(Media m,String kind){
+            getWritableDatabase().execSQL("REPLACE INTO done VALUES (?,?,?)",new Object[]{m.key,kind,m.stamp()});
+        }
+        Map<String,String> done(String kind){
+            Map<String,String> result=new HashMap<>();
+            try(Cursor c=getReadableDatabase().rawQuery("SELECT k,stamp FROM done WHERE kind=?",new String[]{kind})){
+                while(c.moveToNext())result.put(c.getString(0),c.getString(1));
+            }return result;
+        }
+        void add(Media m,String kind,long ms,byte[] v,String words){
+            getWritableDatabase().execSQL("REPLACE INTO features VALUES (?,?,?,?,?)",new Object[]{m.key,kind,ms,v,words});
+        }
+        Cursor rows(String kind){return getReadableDatabase().rawQuery("SELECT k,ms,v,words FROM features WHERE kind=?",new String[]{kind});}
+        byte[] first(Media m,String kind){
+            try(Cursor c=getReadableDatabase().rawQuery("SELECT v FROM features WHERE k=? AND kind=? ORDER BY ms LIMIT 1",new String[]{m.key,kind})){
+                return c.moveToFirst()?c.getBlob(0):null;
+            }
+        }
+        void remove(Media m){for(String t:new String[]{"info","features","done"}) getWritableDatabase().delete(t,"k=?",new String[]{m.key});}
+    }
+}
