@@ -25,19 +25,35 @@ final class Viewer {
         if(video!=null){video.stopPlayback();video=null;}
         if(temp!=null){temp.delete();temp=null;}
     }
-    void close(){stop();a.showing=false;a.render();}
+    // Keep the search field, adapter, hit offsets and scroll position while viewing a result.
+    int retained;
+    void removeViewer(){
+        a.root.removeViews(retained,a.root.getChildCount()-retained);
+    }
+    void close(){
+        stop();a.showing=false;a.viewer=null;
+        if(retained==0){a.render();return;}
+        removeViewer();a.window(false);
+        for(int i=0;i<retained;i++)a.root.getChildAt(i).setVisibility(View.VISIBLE);
+        a.refreshSelection();
+    }
     void next(int by){
         int i=a.shown.indexOf(m)+by;if(i>=0&&i<a.shown.size())show(a.shown.get(i));else a.toast(by>0?"已经是最后一项":"已经是第一项");
     }
     void show(Media item){
         stop();int token=serial;
+        if(!a.showing&&a.tab==2&&a.subset==null&&a.grid!=null){
+            retained=a.root.getChildCount();
+            a.input.clearFocus();
+            for(int i=0;i<retained;i++)a.root.getChildAt(i).setVisibility(View.GONE);
+        }
         m=item;a.showing=true;visible=true;
-        a.root.removeAllViews();a.window(true);top=a.row();a.pad(top,5,6);
+        removeViewer();a.window(true);top=a.row();a.pad(top,5,6);
         top.addView(a.icon("back","返回",Color.WHITE,this::close));
         LinearLayout l=a.col();l.setGravity(Gravity.CENTER_HORIZONTAL);
         l.addView(a.txt(fmt(m.date(),"yyyy年M月d日"),16,Color.WHITE,true),WRAP,WRAP);
         TextView caption=a.txt(fmt(m.date(),"HH:mm")+(m.place().isEmpty()?"":"   ·   "+m.place()),12,0xffbbcac6,false);caption.setSingleLine();l.addView(caption,WRAP,WRAP);
-        top.addView(l,a.weight());top.addView(a.icon("more","更多",Color.WHITE,this::more));a.root.addView(top);
+        top.addView(l,a.weight());if(!a.inTrash)top.addView(a.icon("more","更多",Color.WHITE,this::more));a.root.addView(top);
         stage=new FrameLayout(a);a.fill(a.root,stage);
         ImageView img=new ImageView(a);img.setScaleType(ImageView.ScaleType.FIT_CENTER);stage.addView(img,MATCH,MATCH);
         img.setImageBitmap(a.images.get(m.key+m.stamp()));
@@ -46,7 +62,7 @@ final class Viewer {
                 try{
                     Bitmap b=Engine.photo(a,item,3500);
                     a.ui.post(()->{if(token==serial){img.setImageBitmap(b);gestures(img);}else b.recycle();});
-                }catch(Throwable e){a.toast("原图暂不可用");}
+                }catch(Throwable e){a.toast(item.trashed?"系统未提供预览，仍可尝试恢复":"原图暂不可用");}
             });
         }
         if(m.motion()){
@@ -91,7 +107,7 @@ final class Viewer {
             public boolean onFling(MotionEvent start,MotionEvent end,float x,float y){
                 if(img.getScaleX()>1.01f||start==null)return false;
                 if(Math.abs(x)>Math.abs(y)&&Math.abs(x)>300)next(x<0?1:-1);
-                else if(y>500)close();else if(y< -500)info();
+                else if(y>500)close();else if(y< -500&&!a.inTrash)info();
                 return true;
             }
         });
@@ -106,6 +122,11 @@ final class Viewer {
     }
     void actions(){
         dock.removeAllViews();a.pad(dock,6,8);
+        if(a.inTrash){
+            dock.addView(a.txt(m.name+" · "+m.remaining(System.currentTimeMillis()),14,Color.WHITE,false));
+            dock.addView(a.primary("恢复到原位置",()->a.trash(Collections.singletonList(m))));
+            return;
+        }
         if(!m.tags().isEmpty()){
             TextView text=a.txt("# "+m.tags().replace(" ","    # "),13,0xff9fdfd0,false);text.setSingleLine();a.pad(text,12,8);dock.addView(text);
         }
@@ -121,7 +142,7 @@ final class Viewer {
     }
     void more(){
         Ui.Sheet s=a.new Sheet("更多");
-        s.option("albums","加入相册","虚拟相册或实体文件夹",()->new CollectionsPage(a).add(Collections.singletonList(m)));
+        s.option("albums","加入相册","选择或新建虚拟相册",()->new CollectionsPage(a).add(Collections.singletonList(m)));
         s.option("edit","重命名","仅修改文件名",()->a.rename(Collections.singletonList(m)));
         s.option("search","查找相似画面","使用本机画面索引",()->{
             Search answer=new Search(a,a.library);

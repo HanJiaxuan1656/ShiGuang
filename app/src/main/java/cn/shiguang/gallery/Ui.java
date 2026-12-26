@@ -95,6 +95,7 @@ abstract class Ui extends Activity {
                     case "tools":for(int x=0;x<2;x++)for(int y=0;y<2;y++)c.drawRoundRect(3+x*11,3+y*11,10+x*11,10+y*11,2,2,p);break;
                     case "plus":c.drawLine(12,4,12,20,p);c.drawLine(4,12,20,12,p);break;
                     case "check":a.moveTo(4,12);a.lineTo(10,18);a.lineTo(20,6);break;
+                    case "empty":c.drawCircle(12,12,9.3f,p);break;
                     case "select":c.drawCircle(12,12,9.3f,p);a.moveTo(8,12);a.lineTo(11,15);a.lineTo(16.5f,9);break;
                     case "back":a.moveTo(15,4);a.lineTo(7,12);a.lineTo(15,20);break;
                     case "next":a.moveTo(9,6);a.lineTo(15,12);a.lineTo(9,18);break;
@@ -158,9 +159,24 @@ abstract class Ui extends Activity {
         thumbs.execute(()->{
             if(!key.equals(v.getTag()))return;
             try{
-                Bitmap b=getContentResolver().loadThumbnail(m.uri,new Size(390,390),null);
+                Bitmap b=thumbnail(m);
                 images.put(key,b);ui.post(()->{if(key.equals(v.getTag()))v.setImageBitmap(b);});
-            }catch(Exception ignored){}
+            }catch(Exception ignored){
+                if(m.trashed)ui.post(()->{
+                    if(key.equals(v.getTag())){
+                        v.setImageResource(R.drawable.logo);
+                        v.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                    }
+                });
+            }
         });
+    }
+    private Bitmap thumbnail(Media m)throws IOException{
+        try{return getContentResolver().loadThumbnail(m.uri,new Size(390,390),null);}
+        catch(IOException e){
+            // Some providers hide trashed files from their thumbnail cache.
+            if(!m.trashed||m.video)throw e;
+            return Engine.photo(this,m,390);
+        }
     }
 }

@@ -6,18 +6,18 @@ import android.database.sqlite.*;
 import android.net.Uri;
 import android.provider.MediaStore;
 import android.os.Build;
+import android.os.Bundle;
 import org.json.*;
 import java.util.*;
 import java.io.*;
-import java.nio.*;
 import java.text.SimpleDateFormat;
 
 final class Media {
     Uri uri;
     String key,name,dir,mime;
-    long time,size,duration,version;
+    long time,size,duration,version,expires;
     int w,h;
-    boolean video;
+    boolean video,trashed;
     volatile JSONObject meta=new JSONObject();
     String str(String field){return meta.optString(field,"");}
     String tags(){return str("tags");}
@@ -40,16 +40,30 @@ final class Media {
     static JSONObject json(String s){
         try{return new JSONObject(s);}catch(Exception e){return new JSONObject();}
     }
-    static List<Media> list(Context ctx){
+    static List<Media> list(Context ctx){return list(ctx,false);}
+    static List<Media> list(Context ctx,boolean trashed){
+        if(trashed&&Build.VERSION.SDK_INT<30)throw new UnsupportedOperationException();
         List<Media> result=new ArrayList<>();
         Store store=Store.get(ctx);
         Map<String,JSONObject> known=store.allMeta();
         for(boolean video:new boolean[]{false,true}){
             Uri collection=video?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             String[] fields={"_id","_display_name","bucket_display_name","mime_type","_size","datetaken","date_added","date_modified","width","height",video?"duration":"orientation","volume_name"};
-            try(Cursor c=ctx.getContentResolver().query(collection,fields,"_size>0",null,"date_added DESC")){
+            Bundle args=new Bundle();
+            args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_size>0");
+            if(trashed){
+                fields=Arrays.copyOf(fields,14);
+                fields[12]=MediaStore.MediaColumns.IS_TRASHED;
+                fields[13]=MediaStore.MediaColumns.DATE_EXPIRES;
+                args.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED,MediaStore.MATCH_ONLY);
+            }
+            try(Cursor c=ctx.getContentResolver().query(collection,fields,args,null)){
                 while(c!=null&&c.moveToNext()){
                     Media m=new Media();
+                    if(trashed){
+                        if(c.getInt(12)!=1)continue;
+                        m.trashed=true;m.expires=c.getLong(13)*1000L;
+                    }
                     m.video=video;
                     m.uri=ContentUris.withAppendedId(video?MediaStore.Video.Media.getContentUri(c.getString(11)):MediaStore.Images.Media.getContentUri(c.getString(11)),c.getLong(0));
                     m.key=m.uri.toString()+"#"+c.getLong(6);
@@ -61,7 +75,14 @@ final class Media {
                 }
             }catch(SecurityException ignore){}
         }
-        sort(result);return result;
+        if(trashed)result.sort((a,b)->Long.compare(b.expires,a.expires));
+        else sort(result);
+        return result;
+    }
+    String remaining(long now){
+        if(expires<=0)return "到期时间未知";
+        long days=(expires-now+86399999L)/86400000L;
+        return days<=0?"等待系统清理":"剩余 "+days+" 天";
     }
     static void sort(List<Media> list){list.sort((a,b)->Long.compare(b.date(),a.date()));}
     boolean writable(){return mime.equals("image/jpeg")||mime.equals("image/png")||mime.equals("image/webp")||mime.equals("video/mp4")||mime.equals("video/quicktime");}
@@ -88,11 +109,16 @@ final class Media {
                 while(c.moveToNext())map.put(c.getString(0),json(c.getString(1)));
             }return map;
         }
-        void begin(Media m,String kind){
+        // Never let an in-flight frame put a deleted item back into the index.
+        private final Set<String> removed=new HashSet<>();
+        synchronized void newSession(){removed.clear();}
+        synchronized boolean removed(Media m){return removed.contains(m.key);}
+        synchronized void begin(Media m,String kind){
             getWritableDatabase().delete("features","k=? AND kind=?",new String[]{m.key,kind});
             getWritableDatabase().delete("done","k=? AND kind=?",new String[]{m.key,kind});
         }
-        void mark(Media m,String kind){
+        synchronized void mark(Media m,String kind){
+            if(removed(m))return;
             getWritableDatabase().execSQL("REPLACE INTO done VALUES (?,?,?)",new Object[]{m.key,kind,m.stamp()});
         }
         Map<String,String> done(String kind){
@@ -101,7 +127,8 @@ final class Media {
                 while(c.moveToNext())result.put(c.getString(0),c.getString(1));
             }return result;
         }
-        void add(Media m,String kind,long ms,byte[] v,String words){
+        synchronized void add(Media m,String kind,long ms,byte[] v,String words){
+            if(removed(m))return;
             getWritableDatabase().execSQL("REPLACE INTO features VALUES (?,?,?,?,?)",new Object[]{m.key,kind,ms,v,words});
         }
         Cursor rows(String kind){return getReadableDatabase().rawQuery("SELECT k,ms,v,words FROM features WHERE kind=?",new String[]{kind});}
@@ -110,6 +137,18 @@ final class Media {
                 return c.moveToFirst()?c.getBlob(0):null;
             }
         }
-        void remove(Media m){for(String t:new String[]{"info","features","done"}) getWritableDatabase().delete(t,"k=?",new String[]{m.key});}
+        synchronized void removeAnalysis(Collection<String> keys){
+            if(keys.isEmpty())return;
+            removed.addAll(keys);
+            SQLiteDatabase d=getWritableDatabase();
+            d.beginTransaction();
+            try{
+                for(String key:keys){
+                    d.delete("features","k=?",new String[]{key});
+                    d.delete("done","k=?",new String[]{key});
+                }
+                d.setTransactionSuccessful();
+            }finally{d.endTransaction();}
+        }
     }
 }

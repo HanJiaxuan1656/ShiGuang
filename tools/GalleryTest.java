@@ -5,6 +5,9 @@ import android.content.*;
 import android.view.*;
 import android.widget.*;
 import android.net.Uri;
+import android.os.*;
+import android.database.*;
+import android.provider.MediaStore;
 import android.app.job.*;
 import java.net.URL;
 import androidx.exifinterface.media.ExifInterface;
@@ -50,7 +53,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.2.1",Updates.current(screen));
+        assertEquals("0.2.2",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -75,6 +78,7 @@ public class GalleryTest {
     @After public void closeDatabase(){
         // The JVM survives across test sandboxes, the shadow database connection does not.
         if(Media.Store.instance!=null){Media.Store.instance.close();Media.Store.instance=null;}
+        Indexer.stop=Indexer.active=false;Indexer.status="";Indexer.counts=null;
     }
     @Test public void bundledResources()throws Exception{
         Application app=RuntimeEnvironment.getApplication();
@@ -98,6 +102,18 @@ public class GalleryTest {
         assertEquals(Media.fmt(m.time,"HH:mm:ss"),Media.fmt(e.dateFor(m,0),"HH:mm:ss"));
         assertEquals(Media.fmt(e.day,"yyyy-MM-dd"),Media.fmt(e.dateFor(m,0),"yyyy-MM-dd"));
         e.step=30;assertEquals(60000,e.dateFor(m,2)-e.dateFor(m,0));
+    }
+    @Test public void standardXmpKeywordsReadAndReplaced()throws Exception{
+        String packet="<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+            +"<rdf:Description xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:subject><rdf:Bag>"
+            +"<rdf:li>original</rdf:li><rdf:li>旅行</rdf:li></rdf:Bag></dc:subject><dc:title>keep</dc:title>"
+            +"</rdf:Description></rdf:RDF>";
+        JSONObject q=new JSONObject();Metadata.readTags(q,packet.getBytes("UTF-8"));
+        assertEquals("original 旅行",q.getString("tags"));
+        String revised=Metadata.xml(q.put("tags","北京"),packet.getBytes("UTF-8"));
+        assertFalse(revised.contains("original"));assertTrue(revised.contains("<dc:title>keep</dc:title>"));
+        JSONObject out=new JSONObject();Metadata.readTags(out,revised.getBytes("UTF-8"));
+        assertEquals("北京",out.getString("tags"));
     }
     @Test public void metadataRoundTrip()throws Exception{
         File org=new File(System.getProperty("sample"));
@@ -157,6 +173,211 @@ public class GalleryTest {
         assertNull(Metadata.coords("91,112"));assertNull(Metadata.coords("NaN,10"));assertNotNull(Metadata.coords("-45.2,112"));
         assertTrue(Engine.sim(new byte[]{0,5},new byte[]{0,8})>.99);
     }
+    private static Media example(int index){
+        Media m=new Media();m.key="id"+index;m.name=index+".jpg";m.dir="test";m.mime="image/jpeg";
+        m.uri=Uri.parse("content://media/external/images/media/"+(index+1));m.time=1700000000000L;
+        return m;
+    }
+    private static Main gallery(int count){
+        Main main=Robolectric.buildActivity(Main.class).setup().get();
+        Shadows.shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+            android.Manifest.permission.READ_MEDIA_IMAGES,android.Manifest.permission.READ_MEDIA_VIDEO);
+        main.loaded=true;
+        for(int i=0;i<count;i++)main.library.add(example(i));
+        main.render();layoutPhone(main);return main;
+    }
+    private static void finish(Main main)throws Exception{
+        main.io.shutdown();main.thumbs.shutdown();main.searchThread.shutdown();main.scan.shutdown();
+        for(java.util.concurrent.ExecutorService pool:Arrays.asList(main.io,main.thumbs,main.searchThread,main.scan))
+            assertTrue(pool.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS));
+    }
+    private static void touch(PhotoGrid grid,int action,int row,int column){
+        ViewGroup line=(ViewGroup)grid.getChildAt(row);
+        View tile=line.getChildAt(column);
+        float x=line.getLeft()+tile.getLeft()+tile.getWidth()/2f,y=line.getTop()+tile.getTop()+tile.getHeight()/2f;
+        MotionEvent e=MotionEvent.obtain(0,SystemClock.uptimeMillis(),action,x,y,0);
+        grid.dispatchTouchEvent(e);e.recycle();
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void slideSelectAcrossRowsAndRetract()throws Exception{
+        Main a=gallery(90);PhotoGrid grid=a.grid;
+        assertFalse(grid.isFastScrollEnabled());assertFalse(grid.isVerticalScrollBarEnabled());
+        touch(grid,MotionEvent.ACTION_DOWN,1,1);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(ViewConfiguration.getLongPressTimeout()+80));
+        assertEquals(1,a.selected.size());layoutPhone(a);
+        touch(grid,MotionEvent.ACTION_MOVE,2,2);
+        assertEquals(new LinkedHashSet<>(a.shown.subList(1,6)),a.selected);
+        layoutPhone(a);touch(grid,MotionEvent.ACTION_MOVE,1,2);
+        assertEquals(new LinkedHashSet<>(a.shown.subList(1,3)),a.selected);
+        touch(grid,MotionEvent.ACTION_UP,1,2);assertEquals(2,a.selected.size());
+        assertFalse(a.showing);finish(a);
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void dayButtonSelectsAndDeselectsOnlyThatDay()throws Exception{
+        Main a=gallery(90);a.library.get(89).time-=86400000L;a.render();layoutPhone(a);
+        for(int expected:new int[]{89,0}){
+            ViewGroup header=(ViewGroup)a.grid.getChildAt(0);
+            int button=header.getChildCount()-1;
+            touch(a.grid,MotionEvent.ACTION_DOWN,0,button);touch(a.grid,MotionEvent.ACTION_UP,0,button);
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(120));
+            layoutPhone(a);assertEquals(header.getChildAt(button).toString(),expected,a.selected.size());assertEquals(0,a.grid.getFirstVisiblePosition());
+        }
+        finish(a);
+    }
+    @Test public void searchViewerBackKeepsResultsAndQuery()throws Exception{
+        Main a=gallery(65);a.navigate(2);a.input.setText("test");a.ui.removeCallbacks(a.delayed);
+        Search answer=new Search(a,a.library);
+        for(Media m:a.library)answer.hit(m,3,"标签",4000);
+        a.scrollRow=4;a.displayResults(answer);layoutPhone(a);
+        PhotoGrid grid=a.grid;int top=grid.getFirstVisiblePosition(),id=a.queryId;
+        assertTrue(top>0);Media m=a.shown.get(12);
+        a.viewer=new Viewer(a);a.viewer.show(m);layoutPhone(a);a.viewer.next(1);a.onBackPressed();layoutPhone(a);
+        assertSame(grid,a.grid);assertEquals(id,a.queryId);assertEquals(top,a.grid.getFirstVisiblePosition());
+        assertEquals("test",a.input.getText().toString());assertEquals(4000,a.hits.get(m).ms);
+        assertEquals(View.VISIBLE,a.results.getVisibility());finish(a);
+    }
+    @Test public void progressCountsEligibleAndUpToDateOnly(){
+        Media.Store db=Media.Store.get(RuntimeEnvironment.getApplication());
+        List<Media> list=new ArrayList<>();
+        for(int i=0;i<2007;i++){Media m=example(i);m.video=i<75;list.add(m);}
+        for(int i=0;i<9;i++)db.mark(list.get(i),"voice");
+        list.get(8).version++;db.mark(list.get(90),"voice");
+        Indexer.Progress progress=new Indexer.Progress(list,db);
+        assertTrue(progress.rows[3].contains("8 / 75 个视频"));assertEquals(67,progress.pending.get(3).size());
+        assertTrue(progress.rows[0].contains("0 / 2007"));
+        progress.finish(3,false);assertTrue(progress.rows[3].contains("8 / 75 个视频 · 失败 1"));
+        progress.finish(3,true);assertTrue(progress.rows[3].contains("9 / 75 个视频"));
+    }
+    @Test public void trashRemovesIndexAndBlocksLateFramesUntilNextRun()throws Exception{
+        Media.Store db=Media.Store.get(RuntimeEnvironment.getApplication());
+        Media m=example(0),other=example(1);m.meta.put("tags","保留");db.save(m);
+        for(String kind:Indexer.KINDS)for(Media item:Arrays.asList(m,other)){
+            db.add(item,kind,0,new byte[]{1},"example");db.mark(item,kind);
+        }
+        db.removeAnalysis(Collections.singleton(m.key));
+        db.add(m,"visual",1000,new byte[]{2},"stale");db.mark(m,"visual");
+        for(String kind:Indexer.KINDS){
+            assertNull(db.first(m,kind));assertFalse(db.done(kind).containsKey(m.key));
+            assertNotNull(db.first(other,kind));assertTrue(db.done(kind).containsKey(other.key));
+        }
+        assertEquals("保留",db.allMeta().get(m.key).getString("tags"));
+        db.newSession();db.mark(m,"visual");assertTrue(db.done("visual").containsKey(m.key));
+    }
+    @Test public void cancelledTrashKeepsIndexAndConfirmedTrashClearsIt()throws Exception{
+        Main a=gallery(1);Media m=a.library.get(0);
+        a.db.add(m,"visual",0,new byte[]{1},null);a.db.mark(m,"visual");
+        a.p.edit().putStringSet("trashRequest",Collections.singleton(m.key)).apply();
+        a.onActivityResult(45,Activity.RESULT_CANCELED,null);
+        assertTrue(a.db.done("visual").containsKey(m.key));assertEquals(1,a.library.size());
+        a.p.edit().putStringSet("trashRequest",Collections.singleton(m.key)).apply();
+        a.onActivityResult(45,Activity.RESULT_OK,null);finish(a);
+        assertFalse(a.db.done("visual").containsKey(m.key));assertNull(a.db.first(m,"visual"));
+        assertTrue(a.library.isEmpty());assertFalse(a.p.contains("trashRequest"));
+    }
+    public static class GalleryProvider extends ContentProvider {
+        int trashQueries;
+        long date=1690000000000L;
+        public boolean onCreate(){return true;}
+        public Uri insert(Uri uri,ContentValues values){throw new AssertionError();}
+        public int update(Uri uri,ContentValues values,String selection,String[] args){throw new AssertionError();}
+        public int delete(Uri uri,String selection,String[] args){throw new AssertionError();}
+        public String getType(Uri uri){return "image/jpeg";}
+        public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
+            MatrixCursor c=new MatrixCursor(fields);
+            if(fields.length==1)c.addRow(new Object[]{fields[0].equals(MediaStore.MediaColumns.DATA)?null:date});
+            return c;
+        }
+        public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
+            if(fields.length==1)return query(uri,fields,null,null,null);
+            MatrixCursor c=new MatrixCursor(fields);
+            if(args.getInt(MediaStore.QUERY_ARG_MATCH_TRASHED)==MediaStore.MATCH_ONLY){
+                trashQueries++;
+                c.addRow(new Object[]{3,"example.jpg","folder","image/jpeg",1000,date,1000,123,100,100,0,"external_primary",1,date/1000+30*86400});
+                c.addRow(new Object[]{4,"active.jpg","folder","image/jpeg",1000,date,1000,123,100,100,0,"external_primary",0,null});
+            }
+            return c;
+        }
+    }
+    @Test public void trashQueryAndExpiryRespectSystemValues(){
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        Context context=RuntimeEnvironment.getApplication();
+        assertTrue(Media.list(context).isEmpty());assertEquals(0,provider.trashQueries);
+        List<Media> list=Media.list(context,true);
+        assertEquals(2,provider.trashQueries);assertEquals(2,list.size());
+        assertFalse(list.get(0).video);assertTrue(list.get(1).video);
+        assertEquals("剩余 30 天",list.get(0).remaining(provider.date));
+        assertEquals("剩余 1 天",list.get(0).remaining(provider.date+30L*86400000-1));
+        assertEquals("等待系统清理",list.get(0).remaining(provider.date+30L*86400000));
+    }
+    @Test public void verifyMediaStoreCaptureDateDoesNotReportStaleValues(){
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        Context context=RuntimeEnvironment.getApplication();
+        assertFalse(Metadata.refreshPhoto(context,example(0).uri,"image/jpeg",provider.date+86400000));
+        assertTrue(Metadata.refreshPhoto(context,example(0).uri,"image/jpeg",provider.date));
+    }
+    @Test public void foregroundIndexCanRestartButNotAfterPause()throws Exception{
+        Indexer service=Robolectric.setupService(Indexer.class);
+        SharedPreferences prefs=service.getSharedPreferences("sg",0);
+        prefs.edit().putBoolean("indexRunning",true).commit();
+        assertEquals(Service.START_STICKY,service.onStartCommand(null,0,1));
+        assertEquals(23,Shadows.shadowOf(service).getLastForegroundNotificationId());
+        assertTrue(Indexer.active);
+        assertEquals(Service.START_NOT_STICKY,service.onStartCommand(new Intent("pause"),0,2));
+        assertTrue(Indexer.stop);assertFalse(prefs.getBoolean("indexRunning",true));
+        for(int i=0;i<200&&Indexer.active;i++){
+            Thread.sleep(10);Shadows.shadowOf(Looper.getMainLooper()).idle();
+        }
+        assertFalse(Indexer.active);assertTrue(Shadows.shadowOf(service).isForegroundStopped());
+        assertEquals(Service.START_NOT_STICKY,service.onStartCommand(null,0,3));
+    }
+    @Test public void editorPrefillsAndReplacesOnlyChangedFields()throws Exception{
+        Main a=gallery(2);Media m=a.library.get(0);
+        m.meta.put("tags","猫 夏天").put("place","洛阳").put("gps","34.62,112.45").put("title","游记")
+            .put("date",1680000000123L).put("stamp",Metadata.stamp(m,a.has("ACCESS_MEDIA_LOCATION")));
+        Editor e=new Editor(a,Collections.singletonList(m));e.open();
+        assertEquals("请添加标签，用空格分隔",e.fields.get("tags").getHint().toString());
+        for(String key:new String[]{"tags","place","gps","title"})assertEquals(m.str(key),e.fields.get(key).getText().toString());
+        assertEquals(Media.fmt(m.date(),"yyyy-MM-dd"),e.dateButton.getText().toString());
+        assertEquals(Media.fmt(m.date(),"HH:mm:ss"),e.timeButton.getText().toString());
+        assertTrue(e.changes().isEmpty());
+        e.fields.get("tags").setText("冬天 旅行 冬天");
+        assertEquals(Collections.singletonMap("tags","冬天 旅行"),e.changes());
+        JSONObject q=e.edited(m,0,m.meta,e.changes(),false);
+        assertEquals("冬天 旅行",q.getString("tags"));assertEquals(m.date(),q.getLong("date"));assertEquals(m.place(),q.getString("place"));
+        e.fields.get("tags").setText("");assertEquals("",e.changes().get("tags"));e.s.d.dismiss();
+        Editor batch=new Editor(a,a.library);batch.form();
+        assertTrue(batch.changes().isEmpty());batch.fields.get("place").setText("北京");
+        assertEquals("猫 夏天",batch.edited(m,0,m.meta,batch.changes(),false).getString("tags"));
+        batch.s.d.dismiss();finish(a);
+    }
+    @Test public void tagOnlyPreservesCaptureAndOffsetAndDateEditRewritesExif()throws Exception{
+        File original=new File(System.getProperty("sample")),source=File.createTempFile("source",".jpg");
+        try(FileInputStream in=new FileInputStream(original);FileOutputStream out=new FileOutputStream(source)){Metadata.copy(in,out);}
+        ExifInterface exif=new ExifInterface(source);
+        exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,"2018:01:02 03:04:05");
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL,"-04:00");
+        exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,"123");exif.setLatLong(32.345,114.123);exif.saveAttributes();
+        Media m=example(0);File tmp=File.createTempFile("staged",".jpg");
+        JSONObject q=new JSONObject().put("tags","旅行");
+        Metadata.prepare(source,tmp,m,q);
+        ExifInterface saved=new ExifInterface(tmp);
+        assertEquals("2018:01:02 03:04:05",saved.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL));
+        assertEquals("-04:00",saved.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL));
+        assertEquals(Long.valueOf(java.time.Instant.parse("2018-01-02T07:04:05.123Z").toEpochMilli()),Metadata.captureTime(saved));
+        assertEquals(32.345,saved.getLatLong()[0],0.00001);
+        q.put("date",1600000000456L);
+        Metadata.prepare(tmp,source,m,q);saved=new ExifInterface(source);
+        assertEquals(Long.valueOf(1600000000456L),Metadata.captureTime(saved));
+        assertNotNull(saved.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL));
+        assertEquals(Media.fmt(q.getLong("date"),"yyyy:MM:dd HH:mm:ss"),saved.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL));
+    }
+    @Test public void missingExifTimeUsesPriorTimelineOnTagEdit()throws Exception{
+        File original=new File(System.getProperty("sample")),source=File.createTempFile("source",".jpg");
+        try(FileInputStream in=new FileInputStream(original);FileOutputStream out=new FileOutputStream(source)){Metadata.copy(in,out);}
+        ExifInterface e=new ExifInterface(source);e.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,null);
+        e.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED,null);e.saveAttributes();
+        Media m=example(0);File tmp=File.createTempFile("staged",".jpg");
+        Metadata.prepare(source,tmp,m,new JSONObject().put("tags","新标签"));
+        assertEquals(Long.valueOf(m.date()),Metadata.captureTime(new ExifInterface(tmp)));
+    }
     private static void layoutPhone(Main main){
         int width=1272,height=2800;
         main.root.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
@@ -183,6 +404,7 @@ public class GalleryTest {
         assertTrue("Search results must have room below the field",main.results.getHeight()>main.root.getHeight()/2);
         main.navigate(3);main.navigate(0);
         Search test=new Search(main,main.library);test.find("洛阳",null);assertEquals(1,test.matches.size());
+        m.meta.put("stamp",Metadata.stamp(m,main.has("ACCESS_MEDIA_LOCATION")));
         Editor e=new Editor(main,main.library);e.open();e.s.d.dismiss();
         Viewer v=new Viewer(main);v.show(m);layoutPhone(main);
         assertTrue("Viewer must have room for the image",v.stage.getHeight()>main.root.getHeight()/2);

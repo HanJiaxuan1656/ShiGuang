@@ -1,0 +1,121 @@
+package cn.shiguang.gallery;
+
+import android.graphics.*;
+import android.view.*;
+import android.widget.*;
+import java.util.*;
+
+/** The grid owns a long-press gesture even when the adapter replaces the pressed tile. */
+final class PhotoGrid extends ListView {
+    private final Main a;
+    private final Set<Media> before=new LinkedHashSet<>();
+    private int anchor=-1,last=-1,pointer=-1,edge;
+    private float x,y;
+    private boolean cancelChild;
+    private final Paint marker=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private boolean drawMarker;
+    private final Runnable hideMarker=()->{drawMarker=false;invalidate();};
+
+    PhotoGrid(Main activity){
+        super(activity);a=activity;
+        setFastScrollEnabled(false);setVerticalScrollBarEnabled(false);
+        marker.setColor(a.accent);marker.setAlpha(185);
+        setOnScrollListener(new OnScrollListener(){
+            int first=-1,top;
+            boolean scrolling;
+            public void onScrollStateChanged(AbsListView v,int state){scrolling=state!=SCROLL_STATE_IDLE;}
+            public void onScroll(AbsListView v,int index,int count,int total){
+                if(count==0)return;
+                int next=v.getChildAt(0).getTop();
+                if(first>=0&&(scrolling||edge!=0)&&(first!=index||top!=next)){
+                    drawMarker=index>first||index==first&&next<top;
+                    removeCallbacks(hideMarker);
+                    if(drawMarker)postDelayed(hideMarker,600);
+                    invalidate();
+                }
+                first=index;top=next;
+            }
+        });
+    }
+    @Override protected void dispatchDraw(Canvas canvas){
+        super.dispatchDraw(canvas);
+        if(!drawMarker)return;
+        int range=computeVerticalScrollRange()-computeVerticalScrollExtent();
+        if(range<=0)return;
+        float portion=Math.max(0,Math.min(1,computeVerticalScrollOffset()/(float)range));
+        int height=a.dp(38),right=getWidth()-a.dp(3);
+        float start=a.dp(5)+portion*(getHeight()-height-a.dp(10));
+        canvas.drawRoundRect(right-a.dp(5),start,right,start+height,a.dp(3),a.dp(3),marker);
+    }
+    void beginSelection(int index){
+        if(a.grid!=this||index<0||index>=a.shown.size())return;
+        if(pointer==-1){a.toggle(a.shown.get(index));return;} // Accessibility long click.
+        before.addAll(a.selected);anchor=index;cancelChild=true;
+        selectThrough(index);
+    }
+    private void selectThrough(int index){
+        if(last==index)return;
+        last=index;
+        a.selected.clear();a.selected.addAll(before);
+        List<Media> range=a.shown.subList(Math.min(anchor,index),Math.max(anchor,index)+1);
+        if(before.contains(a.shown.get(anchor)))a.selected.removeAll(range);
+        else a.selected.addAll(range);
+        a.refreshSelection();
+    }
+    private void selectAtFinger(){
+        int row=pointToPosition((int)x,(int)Math.max(0,Math.min(y,getHeight()-1)));
+        View child=getChildAt(row-getFirstVisiblePosition());
+        if(!(child instanceof LinearLayout))return;
+        LinearLayout tiles=(LinearLayout)child;
+        for(int i=0;i<tiles.getChildCount();i++){
+            View tile=tiles.getChildAt(i);
+            if(tile.getTag() instanceof Integer&&x>=tile.getLeft()&&x<tile.getRight()){
+                selectThrough((Integer)tile.getTag());return;
+            }
+        }
+    }
+    private final Runnable scrollEdge=new Runnable(){
+        public void run(){
+            if(anchor<0||edge==0||!canScrollList(edge))return;
+            scrollListBy(edge*a.dp(7));selectAtFinger();postOnAnimation(this);
+        }
+    };
+    private void finishGesture(){
+        removeCallbacks(scrollEdge);edge=0;anchor=last=pointer=-1;before.clear();cancelChild=false;
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent event){
+        int action=event.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN){
+            finishGesture();pointer=event.getPointerId(0);
+        }
+        boolean end=action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_UP;
+        if(anchor<0){
+            boolean handled=super.dispatchTouchEvent(event);
+            if(end)finishGesture();
+            return handled;
+        }
+        if(cancelChild){
+            MotionEvent cancel=MotionEvent.obtain(event);cancel.setAction(MotionEvent.ACTION_CANCEL);
+            super.dispatchTouchEvent(cancel);cancel.recycle();cancelChild=false;
+        }
+        int index=event.findPointerIndex(pointer);
+        if(index<0||action==MotionEvent.ACTION_CANCEL||
+                action==MotionEvent.ACTION_POINTER_UP&&index==event.getActionIndex()){
+            finishGesture();return true;
+        }
+        x=event.getX(index);y=event.getY(index);
+        selectAtFinger();
+        if(end)finishGesture();
+        else{
+            int direction=y<a.dp(38)?-1:y>getHeight()-a.dp(38)?1:0;
+            if(direction!=edge){
+                edge=direction;removeCallbacks(scrollEdge);
+                if(edge!=0)postOnAnimation(scrollEdge);
+            }
+        }
+        return true;
+    }
+    @Override protected void onDetachedFromWindow(){
+        finishGesture();removeCallbacks(hideMarker);super.onDetachedFromWindow();
+    }
+}

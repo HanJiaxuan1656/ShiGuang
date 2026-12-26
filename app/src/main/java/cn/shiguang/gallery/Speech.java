@@ -42,7 +42,7 @@ final class Speech implements AutoCloseable {
             try(Recognizer rec=new Recognizer(model,16000f)){
                 MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
                 long ms=0;boolean end=false;int phase=0,stalls=0;
-                while(!Indexer.stop){
+                while(!Indexer.stop&&!db.removed(m)){
                     if(!end){
                         int slot=codec.dequeueInputBuffer(10000);
                         if(slot>=0){
