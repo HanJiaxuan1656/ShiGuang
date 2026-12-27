@@ -42,31 +42,65 @@ final class Media {
         try{return new JSONObject(s);}catch(Exception e){return new JSONObject();}
     }
     static List<Media> list(Context ctx){return list(ctx,false);}
+    static boolean missingItems(List<Media> old,List<Media> next){
+        if(Build.VERSION.SDK_INT<30)return false;
+        if(old.size()>next.size())return true;
+        Set<String> available=new HashSet<>();
+        for(Media m:next)available.add(m.key);
+        for(Media m:old)if(!available.contains(m.key))return true;
+        return false;
+    }
+    static boolean sameLibrary(List<Media> old,List<Media> next){
+        if(old.size()!=next.size())return false;
+        for(int i=0;i<old.size();i++){
+            Media a=old.get(i),b=next.get(i);
+            if(!a.key.equals(b.key)||a.time!=b.time||a.version!=b.version||a.size!=b.size||
+                    a.expires!=b.expires||a.w!=b.w||a.h!=b.h||a.duration!=b.duration||
+                    !Objects.equals(a.name,b.name)||!Objects.equals(a.dir,b.dir)||
+                    !Objects.equals(a.mime,b.mime)||a.inferredDate!=b.inferredDate)return false;
+        }
+        return true;
+    }
     static List<Media> list(Context ctx,boolean trashed){
         if(trashed&&Build.VERSION.SDK_INT<30)throw new UnsupportedOperationException();
         List<Media> result=new ArrayList<>();
         Store store=Store.get(ctx);
         Map<String,JSONObject> known=store.allMeta();
-        for(boolean video:new boolean[]{false,true}){
-            Uri collection=video?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-            String[] fields={"_id","_display_name","bucket_display_name","mime_type","_size","datetaken","date_added","date_modified","width","height",video?"duration":"orientation","volume_name"};
+        Set<Uri> seen=new HashSet<>();
+        int readable=0;
+        // 部分系统在分类集合中隐藏了已删除项，但仍通过文件集合公开它们。
+        // 两条查询路径都必须读到 IS_TRASHED=1，不能根据文件名或相册消失推断删除。
+        for(int source=0;source<(trashed?3:2);source++){
+            boolean files=source==2;
+            Uri collection=files?MediaStore.Files.getContentUri("external"):
+                    source==1?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            String[] fields={"_id","_display_name","bucket_display_name","mime_type","_size","datetaken","date_added","date_modified","width","height",source==0?"orientation":"duration","volume_name"};
             Bundle args=new Bundle();
-            args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_size>0");
             if(trashed){
-                fields=Arrays.copyOf(fields,14);
+                fields=Arrays.copyOf(fields,files?15:14);
                 fields[12]=MediaStore.MediaColumns.IS_TRASHED;
                 fields[13]=MediaStore.MediaColumns.DATE_EXPIRES;
-                args.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED,MediaStore.MATCH_ONLY);
-            }
+                if(files){
+                    fields[14]=MediaStore.Files.FileColumns.MEDIA_TYPE;
+                    args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"is_trashed=1 AND media_type IN (1,3)");
+                }
+                args.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED,files?MediaStore.MATCH_INCLUDE:MediaStore.MATCH_ONLY);
+            }else args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_size>0 AND is_pending=0");
             try(Cursor c=ctx.getContentResolver().query(collection,fields,args,null)){
-                while(c!=null&&c.moveToNext()){
+                if(c==null)continue;
+                while(c.moveToNext()){
+                    int type=files?c.getInt(14):source==1?3:1;
+                    if(type!=MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE&&type!=MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)continue;
+                    boolean video=type==MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO;
                     Media m=new Media();
                     if(trashed){
                         if(c.getInt(12)!=1)continue;
                         m.trashed=true;m.expires=c.getLong(13)*1000L;
                     }
+                    if(c.isNull(11)||c.isNull(0))continue;
                     m.video=video;
                     m.uri=ContentUris.withAppendedId(video?MediaStore.Video.Media.getContentUri(c.getString(11)):MediaStore.Images.Media.getContentUri(c.getString(11)),c.getLong(0));
+                    if(trashed&&!seen.add(m.uri))continue;
                     m.key=m.uri.toString()+"#"+c.getLong(6);
                     m.name=c.isNull(1)?"未命名":c.getString(1);m.dir=c.isNull(2)?"其他":c.getString(2);m.mime=c.isNull(3)?"":c.getString(3);
                     m.size=c.getLong(4); m.time=c.getLong(5); m.inferredDate=m.time<=0;
@@ -75,8 +109,12 @@ final class Media {
                     if(known.containsKey(m.key))m.meta=known.get(m.key);
                     result.add(m);
                 }
-            }catch(SecurityException ignore){}
+                readable++;
+            }catch(SecurityException ignore){
+                // 只授予照片权限时，视频集合可能不可读。
+            }catch(RuntimeException e){if(!trashed)throw e;}
         }
+        if(trashed&&readable==0)throw new IllegalStateException("无法读取回收站");
         if(trashed)result.sort((a,b)->Long.compare(b.expires,a.expires));
         else sort(result);
         return result;

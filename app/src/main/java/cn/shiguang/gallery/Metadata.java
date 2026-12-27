@@ -211,7 +211,11 @@ final class Metadata {
         }
         verifyMovie(f);
     }
+    enum DateWrite { KEEP, ONLY, WITH_FIELDS }
     static void prepare(File original,File staged,Media m,JSONObject q)throws Exception{
+        prepare(original,staged,m,q,DateWrite.KEEP);
+    }
+    static boolean prepare(File original,File staged,Media m,JSONObject q,DateWrite dates)throws Exception{
         try(FileInputStream in=new FileInputStream(original);FileOutputStream o=new FileOutputStream(staged)){copy(in,o);}
         JSONObject check=new JSONObject();
         if(m.video){
@@ -220,12 +224,20 @@ final class Metadata {
                 byte[] b=new byte[(int)Math.min(65536,r.length())];r.seek(r.length()-b.length);r.readFully(b);decode(check,b);
             }
         }else{
-            try(InputStream header=new FileInputStream(original)){
+            if(m.mime.equals("image/jpeg")){
+                JpegTime layout=JpegTime.inspect(original);
+                if(layout.protectedImage){
+                    if(dates!=DateWrite.ONLY||!q.has("date"))
+                        throw new IOException("多帧或增益图仅支持单独修改拍摄时间，其他信息可仅保存在拾光内");
+                    put(q,"date",layout.patch(original,staged,q.getLong("date")));
+                    return true;
+                }
+            }else try(InputStream header=new FileInputStream(original)){
                 byte[] prefix=new byte[131072];int n=header.read(prefix);
                 String first=new String(prefix,0,Math.max(n,0),StandardCharsets.ISO_8859_1);
-                if(first.contains("MPF\0")||m.mime.equals("image/webp")&&first.contains("ANIM")||
+                if(m.mime.equals("image/webp")&&first.contains("ANIM")||
                     m.mime.equals("image/png")&&first.contains("acTL"))
-                    throw new IOException("多帧或增益图格式，请选择仅保存在拾光内");
+                    throw new IOException("动画图片不能安全覆盖，请选择仅保存在拾光内");
             }
             long off=0;
             if(m.mime.equals("image/jpeg"))try(InputStream in=new FileInputStream(original)){off=movieOffset(in,original.length());}
@@ -238,10 +250,20 @@ final class Metadata {
             Long originalTime=captureTime(e);
             if(!q.has("date")&&originalTime!=null)put(q,"date",originalTime);
             if(!q.has("date")&&m.date()>0)put(q,"date",m.date());
-            if(q.has("date")&&(!Objects.equals(originalTime,q.getLong("date"))
+            if(q.has("date")&&(dates!=DateWrite.KEEP||!Objects.equals(originalTime,q.getLong("date"))
                     ||e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)==null)){
                 long date=q.getLong("date");
                 String dt=fmt(date,"yyyy:MM:dd HH:mm:ss"),offset=fmt(date,"XXX");
+                if(dates!=DateWrite.KEEP&&m.mime.equals("image/jpeg")){
+                    // AndroidX can serialize these as LONG after reading a device screenshot.
+                    // Use the preferred SHORT type for single values that fit without conversion loss.
+                    for(String tag:new String[]{ExifInterface.TAG_IMAGE_WIDTH,ExifInterface.TAG_IMAGE_LENGTH,ExifInterface.TAG_ORIENTATION}){
+                        byte[] raw=e.getAttributeBytes(tag);
+                        int value=e.getAttributeInt(tag,-1);
+                        if(raw!=null&&raw.length==4&&value>=0&&value<=65535)
+                            e.setAttribute(tag,Integer.toString(value));
+                    }
+                }
                 if("Z".equals(offset))offset="+00:00";
                 for(String tag:new String[]{ExifInterface.TAG_DATETIME_ORIGINAL,ExifInterface.TAG_DATETIME_DIGITIZED,ExifInterface.TAG_DATETIME})
                     e.setAttribute(tag,dt);
@@ -271,11 +293,22 @@ final class Metadata {
             }
             ExifInterface saved=new ExifInterface(staged); readPhoto(check,saved);
             if(q.has("date")&&!Objects.equals(captureTime(saved),q.getLong("date")))throw new IOException("日期写入失败");
+            if(dates!=DateWrite.KEEP){
+                String dt=fmt(q.getLong("date"),"yyyy:MM:dd HH:mm:ss");
+                for(String tag:new String[]{ExifInterface.TAG_DATETIME_ORIGINAL,ExifInterface.TAG_DATETIME_DIGITIZED,ExifInterface.TAG_DATETIME})
+                    if(!dt.equals(saved.getAttribute(tag)))throw new IOException("日期字段校验失败，已保留原图");
+                if(m.mime.equals("image/jpeg")){
+                    ExifInterface source=new ExifInterface(original);
+                    for(String tag:new String[]{ExifInterface.TAG_IMAGE_WIDTH,ExifInterface.TAG_IMAGE_LENGTH,ExifInterface.TAG_ORIENTATION})
+                        if(source.getAttributeInt(tag,-1)!=saved.getAttributeInt(tag,-1))throw new IOException("尺寸或方向校验失败，已保留原图");
+                }
+            }
             if(ll!=null){double[] v=saved.getLatLong();if(v==null||Math.abs(v[0]-ll[0])>0.00001||Math.abs(v[1]-ll[1])>0.00001)throw new IOException("坐标写入失败");}
             BitmapFactory.Options opts=new BitmapFactory.Options();opts.inJustDecodeBounds=true;
             BitmapFactory.decodeFile(staged.getPath(),opts);if(opts.outWidth<=0)throw new IOException("图像校验失败");
         }
         if(!check.has("tags")||!check.optString("tags").equals(q.optString("tags")))throw new IOException("标签未通过校验");
+        return false;
     }
     static void send(Context c,Media m,File source)throws Exception{
         String expected=hash(new FileInputStream(source));
@@ -297,6 +330,9 @@ final class Metadata {
         }catch(Exception ex){resolver.delete(dst,null,null);throw ex;}
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy)throws Exception{
+        return edit(c,m,q,asCopy,DateWrite.KEEP);
+    }
+    static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates)throws Exception{
         if(!m.writable())throw new IOException("暂不支持此格式");
         File dir=c.getCacheDir();
         if(dir.getUsableSpace()<m.size*3+67108864L)throw new IOException("空间不足");
@@ -307,7 +343,7 @@ final class Metadata {
             tmp=File.createTempFile("stage-", ".tmp",dir);
             try(InputStream s=m.open(c,true);FileOutputStream out=new FileOutputStream(source)){copy(s,out);out.getFD().sync();}
             if(source.length()!=m.size)throw new IOException("文件已变化，刷新后重试");
-            prepare(source,tmp,m,q);
+            boolean patched=prepare(source,tmp,m,q,dates);
             if(asCopy)return duplicate(c,m,tmp,"拾光","SG_"+m.name);
             if(!hash(new FileInputStream(source)).equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
             try{send(c,m,tmp);}catch(Exception ex){
@@ -316,7 +352,8 @@ final class Metadata {
                 }
                 throw ex;
             }
-            q.remove("local");q.remove("stamp");m.meta=q;Store.get(c).save(m);
+            if(!patched)q.remove("local");
+            q.remove("stamp");m.meta=q;Store.get(c).save(m);
             return m.uri;
         }finally{
             if(tmp!=null)tmp.delete();

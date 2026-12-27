@@ -171,7 +171,7 @@ final class Viewer {
                 a.ui.post(()->dates.setText(system.details()));
             });
             if(android.os.Build.VERSION.SDK_INT>=30&&!item.meta.optBoolean("local")&&item.writable())
-                s.option("photo","重新同步日期","使用原图拍摄时间更新文件修改时间并刷新系统媒体库",()->resync(item));
+                s.option("photo","重新同步日期","按拍摄时间同步，或使用当前修改时间刷新图库",()->resync(item));
         }
         String[] keys={"title","tags","people","place","gps","note","model","author","stars"};
         String[] labels={"标题","标签","人物","地点","坐标","描述","设备","摄影者","评分"};
@@ -184,19 +184,26 @@ final class Viewer {
         long[] time={0};
         a.work("读取原图拍摄时间…",()->time[0]=PhotoDates.fileCapture(a,item),()->{
             long expected=time[0];
-            new AlertDialog.Builder(a).setTitle("重新同步日期？")
-                .setMessage("原图拍摄时间为 "+PhotoDates.format(expected)+"。将尝试把文件修改时间设为相同时间，并重新扫描。系统添加时间不变。")
-                .setNegativeButton("取消",null).setPositiveButton("同步",(d,i)->a.authorize(Collections.singletonList(item),()->{
-                    PhotoDates[] result=new PhotoDates[1];
-                    a.work("正在同步日期…",()->{
-                        if(PhotoDates.fileCapture(a,item)!=expected)throw new IOException("原图拍摄时间已变化，请重新打开照片。");
-                        result[0]=PhotoDates.sync(a,item.uri,item.mime,expected,expected);
-                    },()->{
-                        String warning=result[0].warning(expected,expected);
-                        a.showText(warning.isEmpty()?"系统拍摄时间和修改时间已同步":"日期同步结果",
-                            result[0].details()+"\n\n"+(warning.isEmpty()?"按添加时间排列的图库仍会显示原位置。":warning));
-                    });
-                })).show();
+            Ui.Sheet s=a.new Sheet("重新同步日期");
+            s.box.addView(a.body("原图拍摄时间为 "+PhotoDates.format(expected)+"。以下操作只调整文件修改时间并请求重新扫描，保留图片内容和拍摄时间。"));
+            s.option("photo","按拍摄时间同步","将文件修改时间设为拍摄时间",()->refreshDate(item,expected,false));
+            s.option("albums","用当前时间刷新图库","若图库仍显示旧日期，可将文件修改时间设为现在。按修改时间排序时会排到今天。",()->refreshDate(item,expected,true));
+            s.open();
+        });
+    }
+    void refreshDate(Media item,long expected,boolean useNow){
+        a.authorize(Collections.singletonList(item),()->{
+            PhotoDates[] result=new PhotoDates[1];long[] modified={expected};
+            a.work("正在刷新系统媒体库…",()->{
+                if(PhotoDates.fileCapture(a,item)!=expected)throw new IOException("原图拍摄时间已变化，请重新打开照片。");
+                if(useNow)modified[0]=System.currentTimeMillis();
+                result[0]=PhotoDates.sync(a,item.uri,item.mime,expected,modified[0]);
+            },()->{
+                String warning=result[0].warning(expected,modified[0]);
+                if(result[0].modified!=null)item.version=result[0].modified/1000L;
+                a.showText(warning.isEmpty()?"已核对系统媒体库":"日期同步结果",
+                        result[0].details()+"\n\n"+(warning.isEmpty()?"请在系统图库中查看这张照片的位置。":warning));
+            });
         });
     }
 }

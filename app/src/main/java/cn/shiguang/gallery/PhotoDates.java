@@ -1,6 +1,8 @@
 package cn.shiguang.gallery;
 
 import android.content.Context;
+import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -56,34 +58,56 @@ final class PhotoDates {
             return "系统拍摄时间已同步，文件修改时间"+(modified==null?"未读取到":"为 "+format(modified))+"。按修改时间排序时位置可能不同。";
         return "";
     }
-    private static void scan(Context ctx,String path,String mime)throws InterruptedException{
-        if(path==null||path.isEmpty())return;
+    private static void notifyItem(Context ctx,Uri uri){
+        int flags=android.os.Build.VERSION.SDK_INT>=30?ContentResolver.NOTIFY_UPDATE:0;
+        try{ctx.getContentResolver().notifyChange(uri,null,flags);}catch(RuntimeException ignored){}
+    }
+    private static void scan(Context ctx,Uri uri,String path,String mime)throws InterruptedException{
         CountDownLatch scanned=new CountDownLatch(1);
-        try{
-            MediaScannerConnection.scanFile(ctx,new String[]{path},new String[]{mime},(file,item)->scanned.countDown());
+        Uri[] result={null};
+        if(path!=null&&!path.isEmpty())try{
+            MediaScannerConnection.scanFile(ctx,new String[]{path},new String[]{mime},(file,item)->{
+                result[0]=item;scanned.countDown();
+            });
             scanned.await(1200,TimeUnit.MILLISECONDS);
         }catch(RuntimeException ignored){/* A provider can still rescan on close. */}
+        notifyItem(ctx,uri);
+        // Galleries may observe the combined external collection instead of this volume.
+        try{
+            long id=ContentUris.parseId(uri);
+            Uri external=ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,id);
+            if(!external.equals(uri))notifyItem(ctx,external);
+            notifyItem(ctx,MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+            Uri item=result[0];
+            if(item!=null&&MediaStore.AUTHORITY.equals(item.getAuthority())&&ContentUris.parseId(item)==id
+                    &&!uri.equals(item)&&!external.equals(item))notifyItem(ctx,item);
+        }catch(IllegalArgumentException ignored){}
     }
     // Both DATE_TAKEN and DATE_MODIFIED are derived, read-only MediaStore columns.
     // Work on the actual file after authorization, then verify the index by URI.
     static PhotoDates sync(Context ctx,Uri uri,String mime,long expected,Long targetModified){
+        return afterWrite(ctx,uri,mime,expected,targetModified,false);
+    }
+    static PhotoDates afterWrite(Context ctx,Uri uri,String mime,long expected,Long targetModified,boolean dateEdited){
         if(!MediaStore.AUTHORITY.equals(uri.getAuthority()))return UNKNOWN;
         PhotoDates current=read(ctx,uri);
         String path=current.path;
         boolean checkModified=targetModified!=null&&targetModified>=0&&path!=null;
         try{
             if(checkModified){
-                // If the size and timestamp end up unchanged, Android may skip indexing.
-                // Let it see the just-written file first in that case.
-                if(sameSecond(current.modified,targetModified)&&!sameSecond(current.taken,expected))
-                    scan(ctx,path,mime);
+                // First expose the freshly written file with its actual save time. Backdating
+                // it before the scan can hide this change from incremental gallery observers.
+                if(dateEdited||sameSecond(current.modified,targetModified)&&!sameSecond(current.taken,expected)){
+                    scan(ctx,uri,path,mime);
+                    current=read(ctx,uri);
+                    if(!path.equals(current.path))return current;
+                }
                 try{
                     File file=new File(path);
                     checkModified=file.isAbsolute()&&file.isFile()&&file.setLastModified(targetModified);
                 }catch(SecurityException ignored){checkModified=false;}
             }
-            scan(ctx,path,mime);
-            try{ctx.getContentResolver().notifyChange(uri,null,0);}catch(RuntimeException ignored){}
+            scan(ctx,uri,path,mime);
             // A scanner callback can arrive before the new row is visible to a reader.
             for(int delay:new int[]{0,100,250,450}){
                 if(delay>0)Thread.sleep(delay);

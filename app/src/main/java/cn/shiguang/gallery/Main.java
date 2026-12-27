@@ -63,6 +63,25 @@ public class Main extends Ui {
     Viewer viewer;
     Runnable afterWrite,delayed;
     final ExecutorService scan=Executors.newSingleThreadExecutor();
+    // 相机会分多次写入同一张照片，先合并通知，再在后台读取已经发布的媒体。
+    private boolean watching,foreground,refreshDue;
+    private volatile int libraryQuery;
+    private final ContentObserver changes=new ContentObserver(ui){
+        @Override public void onChange(boolean self){
+            if(!foreground)return;
+            ui.removeCallbacks(refreshMedia);
+            ui.postDelayed(refreshMedia,400);
+        }
+    };
+    private boolean deferRefresh(){
+        return busy||afterWrite!=null||showing||!selected.isEmpty()||grid!=null&&grid.selecting();
+    }
+    private final Runnable refreshMedia=()->{
+        if(!foreground||isDestroyed()||!access())return;
+        refreshDue=deferRefresh();
+        if(refreshDue)return;
+        if(inTrash)readTrash();else load(true);
+    };
     // 搜索模型只由 searchThread 访问，回收也在同一队列执行，避免在推理过程中关闭会话。
     private Engine textEngine;
     private final Runnable releaseSearch=()->{
@@ -72,6 +91,7 @@ public class Main extends Ui {
     };
     final Runnable tick=new Runnable(){
         public void run(){
+            if(foreground&&refreshDue&&!deferRefresh())refreshMedia.run();
             if(visible&&progress!=null&&tab==3&&!showing){
                 updateIndexPanel();
             }
@@ -108,29 +128,57 @@ public class Main extends Ui {
     }
     public void onConfigurationChanged(Configuration c){super.onConfigurationChanged(c);colors();if(!showing)root.post(this::render);}
     protected void onResume(){
-        super.onResume();visible=true;if(busy||afterWrite!=null)return;
+        super.onResume();visible=true;foreground=true;
         if(!access()){
+            refreshDue=false;
             if(showing)viewer.stop();
             epoch++;trashQuery++;showing=false;loaded=false;inTrash=false;trashItems=null;similar=null;
             library=new ArrayList<>();shown=new ArrayList<>();hits.clear();selected.clear();images.evictAll();render();
         }
-        else if(inTrash&&!showing&&selected.isEmpty())recentlyDeleted();
-        else if(!loaded||!showing&&selected.isEmpty()&&tab==0&&subset==null)load();
+        else{
+            if(!watching)try{
+                // 同时覆盖 external、external_primary 和可移除存储卷的图片、视频及文件通知。
+                getContentResolver().registerContentObserver(Uri.parse("content://media"),true,changes);
+                watching=true;
+            }catch(RuntimeException ignored){/* 部分系统只支持返回应用时重读。 */}
+            refreshMedia.run();
+            // 某些相机在切回拾光后才结束写入，且未发送第二次通知。
+            if(loaded)ui.postDelayed(refreshMedia,2000);
+        }
     }
-    protected void onPause(){visible=false;super.onPause();if(viewer!=null&&viewer.video!=null)viewer.video.pause();}
+    protected void onPause(){
+        visible=false;foreground=false;ui.removeCallbacks(refreshMedia);
+        if(watching){getContentResolver().unregisterContentObserver(changes);watching=false;}
+        super.onPause();if(viewer!=null&&viewer.video!=null)viewer.video.pause();
+    }
     protected void onDestroy(){epoch++;queryId++;scan.shutdownNow();if(viewer!=null)viewer.stop();super.onDestroy();}
-    void load(){
+    void load(){load(false);}
+    private void load(boolean automatic){
         if(!access()){render();return;}
-        int token=++epoch;
+        int request=++libraryQuery,started=epoch;
         io.execute(()->{
+            if(request!=libraryQuery)return;
             List<Media> list;
             try{list=Media.list(this);}catch(Exception e){toast("媒体库读取失败，请检查权限后重试");return;}
             ui.post(()->{
-                if(token!=epoch||isDestroyed())return;
+                if(request!=libraryQuery||started!=epoch||isDestroyed())return;
+                if(automatic){
+                    if(!foreground||deferRefresh()||inTrash){refreshDue=true;return;}
+                    if(loaded&&Media.sameLibrary(library,list))return;
+                }
+                boolean checkRemoved=automatic&&loaded&&Media.missingItems(library,list);
+                int token=++epoch;
                 if(grid!=null)remember();
-                loaded=true;library=list;selected.clear();if(!showing)render();
+                loaded=true;library=list;selected.clear();
+                if(!showing&&(!automatic||tab!=3&&similar==null))render();
                 if(scan.isShutdown())return;
                 scan.execute(()->{
+                    // 权限缩小或存储卡卸载也会造成项目消失，只清理系统明确标为已删除的项目。
+                    if(checkRemoved)try{
+                        Set<String> trashed=new HashSet<>();
+                        for(Media m:Media.list(this,true))trashed.add(m.key);
+                        if(token==epoch)db.removeAnalysis(trashed);
+                    }catch(RuntimeException ignored){}
                     boolean full=has("ACCESS_MEDIA_LOCATION");int updates=0;
                     for(Media m:list){
                         if(token!=epoch||isDestroyed())return;
@@ -152,9 +200,11 @@ public class Main extends Ui {
         if(grid!=null){scrollRow=grid.getFirstVisiblePosition();scrollY=grid.getChildCount()==0?0:grid.getChildAt(0).getTop();}
     }
     void navigate(int page){
+        boolean leavingTrash=inTrash;
         inTrash=false;trashItems=null;similar=null;
         selected.clear();category="";subset=null;query="";hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
         hideKeyboard();render();
+        if(leavingTrash)refreshMedia.run();
     }
     void album(String title,Collection<Media> items){
         similar=null;
@@ -572,20 +622,24 @@ public class Main extends Ui {
                         "已确认删除 "+deleted.size()+" 项，其余项目请检查系统回收站");
             },this::recentlyDeleted);
         }else if(request==45||request==47){
-            Set<String> keys=p.getStringSet("trashRequest",Collections.emptySet());
+            Set<String> keys=new HashSet<>(p.getStringSet("trashRequest",Collections.emptySet()));
             p.edit().remove("trashRequest").apply();
             if(result!=RESULT_OK)return;
             epoch++;
             if(showing)viewer.stop();
             viewer=null;showing=false;selected.clear();
             if(request==45){
-                // A background metadata scan may still be iterating the old list.
-                library=new ArrayList<>(library);library.removeIf(m->keys.contains(m.key));
+                navigate(0);
                 io.execute(()->{
-                    try{db.removeAnalysis(keys);}catch(RuntimeException e){toast("已移入回收站，但清理索引失败");}
+                    try{
+                        Set<String> confirmed=new HashSet<>();
+                        for(Media item:Media.list(this,true))if(keys.contains(item.key))confirmed.add(item.key);
+                        db.removeAnalysis(confirmed);
+                        toast(!confirmed.isEmpty()&&confirmed.size()==keys.size()?"已移入 Android 回收站":
+                                "回收站已确认 "+confirmed.size()+" / "+keys.size()+" 项，请查看最近删除");
+                    }catch(RuntimeException e){toast("暂时无法核对回收站，请在相册中查看");}
                 });
-                toast("已移入「相册 → 最近删除」");
-                navigate(0);load();
+                load();
             }else{
                 toast("已恢复，请重新分析恢复的项目");
                 navigate(1);load();
@@ -676,9 +730,43 @@ public class Main extends Ui {
         edit.apply();
     }
     void trash(List<Media> items){
+        if(items.isEmpty())return;
+        if(inTrash){requestTrash(items);return;}
+        List<Media> targets=new ArrayList<>(items);
+        Sheet s=new Sheet("移到最近删除");
+        boolean single=targets.size()==1;
+        s.option("albums",single?"在系统图库中删除":"打开系统图库",
+                single?"打开这项后，在图库确认删除，可从图库的最近删除恢复。":"请在图库中重新选择并删除，使用图库自己的最近删除。",
+                ()->openGallery(single?targets.get(0):null));
+        if(Build.VERSION.SDK_INT>=30)s.option("trash","移到 Android 回收站（"+targets.size()+" 项）",
+                "可在拾光的最近删除中恢复。部分厂商图库不显示这些项目。",()->requestTrash(targets));
+        s.open();
+    }
+    // 由图库执行原生删除，不能用永久删除请求来赌厂商会把文件拦截进回收站。
+    void openGallery(Media item){
+        Intent home=Intent.makeMainSelectorActivity(Intent.ACTION_MAIN,Intent.CATEGORY_APP_GALLERY);
+        try{
+            if(item==null)startActivity(home);
+            else{
+                Intent review=new Intent(MediaStore.ACTION_REVIEW,item.uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try{startActivity(review);}
+                catch(ActivityNotFoundException|SecurityException unsupported){
+                    Intent view=new Intent(Intent.ACTION_VIEW).setDataAndType(item.uri,item.mime)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(view,"选择系统图库"));
+                }
+            }
+            if(showing)viewer.close();
+            if(!selected.isEmpty()){selected.clear();refreshSelection();}
+        }catch(ActivityNotFoundException|SecurityException e){toast("无法直接打开，请从桌面进入系统图库");}
+    }
+    private void requestTrash(List<Media> items){
         if(Build.VERSION.SDK_INT<30){toast("请在系统图库中操作回收站");return;}
         ArrayList<Uri> uris=new ArrayList<>();Set<String> keys=new HashSet<>();
-        for(Media m:items){uris.add(m.uri);keys.add(m.key);}
+        for(Media m:items){
+            if(m.trashed!=inTrash)return;
+            uris.add(m.uri);keys.add(m.key);
+        }
         try{
             PendingIntent action=MediaStore.createTrashRequest(getContentResolver(),uris,!inTrash);
             p.edit().putStringSet("trashRequest",keys).apply();
@@ -690,20 +778,33 @@ public class Main extends Ui {
     }
     void recentlyDeleted(){
         tab=1;inTrash=true;trashItems=null;trashError=null;scrollRow=scrollY=0;hits.clear();render();
+        readTrash();
+    }
+    private void readTrash(){
         int id=++trashQuery;
         io.execute(()->{
             try{
                 List<Media> list=Media.list(this,true);
                 Set<String> keys=new HashSet<>();for(Media m:list)keys.add(m.key);
                 db.removeAnalysis(keys);
-                ui.post(()->{if(inTrash&&id==trashQuery){trashItems=list;render();}});
+                ui.post(()->{
+                    if(!inTrash||id!=trashQuery||isDestroyed())return;
+                    if(deferRefresh()){refreshDue=true;return;}
+                    if(trashError==null&&trashItems!=null&&Media.sameLibrary(trashItems,list))return;
+                    remember();trashItems=list;trashError=null;render();
+                });
             }catch(RuntimeException ex){
-                ui.post(()->{if(inTrash&&id==trashQuery){trashError="无法读取系统回收站，请检查相册权限";render();}});
+                ui.post(()->{
+                    if(!inTrash||id!=trashQuery||isDestroyed())return;
+                    if(deferRefresh()){refreshDue=true;return;}
+                    trashItems=null;trashError="无法读取 Android 回收站，请检查相册权限";render();
+                });
             }
         });
     }
     void trashPage(){
-        TextView hint=body("系统通常保留 30 天，实际以系统到期时间为准。这里只显示拾光有权读取的项目，厂商图库的回收站可能不同。");
+        root.addView(menu("albums","打开系统图库","图库专属项目请到「相册 → 最近删除」查看",()->openGallery(null)));
+        TextView hint=body("Android 回收站 · 仅显示已授权项目，通常保留 30 天。");
         pad(hint,18,8);root.addView(hint);
         shown=trashItems==null?Collections.emptyList():trashItems;
         if(shown.isEmpty())fill(root,center(trashError!=null?trashError:trashItems==null?"正在读取…":"暂无可见的已删除项目"));

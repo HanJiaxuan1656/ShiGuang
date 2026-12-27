@@ -47,6 +47,7 @@ final class PhotoGrid extends ListView {
         float start=a.dp(5)+portion*(getHeight()-height-a.dp(10));
         canvas.drawRoundRect(right-a.dp(5),start,right,start+height,a.dp(3),a.dp(3),marker);
     }
+    boolean selecting(){return anchor>=0;}
     void beginSelection(int index){
         if(a.grid!=this||index<0||index>=a.shown.size())return;
         if(pointer==-1){a.toggle(a.shown.get(index));return;} // Accessibility long click.

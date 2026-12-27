@@ -55,7 +55,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.3.0",Updates.current(screen));
+        assertEquals("0.3.1",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -64,16 +64,16 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.2.0",Updates.current(screen),"0.3.1"}){
+        for(String v:new String[]{"0.2.0",Updates.current(screen),"0.3.2"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.3.1"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.3.2"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
         Application app=RuntimeEnvironment.getApplication();
         File test=File.createTempFile("update",".apk");
         try(FileOutputStream s=new FileOutputStream(test)){s.write(new byte[]{1,2,3});}
-        Updates.Release r=new Updates.Release("0.3.1","",String.join("",Collections.nCopies(64,"b")),3,"");
+        Updates.Release r=new Updates.Release("0.3.2","",String.join("",Collections.nCopies(64,"b")),3,"");
         assertThrows(SecurityException.class,()->Updates.verify(app,test,r));
         assertFalse(Updates.sameApp(new android.content.pm.PackageInfo(),null,r));
     }
@@ -531,14 +531,27 @@ public class GalleryTest {
     }
     @Test public void cancelledTrashKeepsIndexAndConfirmedTrashClearsIt()throws Exception{
         Main a=gallery(1);Media m=a.library.get(0);
+        Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        m.key=Media.list(a,true).get(0).key;
         a.db.add(m,"visual",0,new byte[]{1},null);a.db.mark(m,"visual");
         a.p.edit().putStringSet("trashRequest",Collections.singleton(m.key)).apply();
         a.onActivityResult(45,Activity.RESULT_CANCELED,null);
         assertTrue(a.db.done("visual").containsKey(m.key));assertEquals(1,a.library.size());
         a.p.edit().putStringSet("trashRequest",Collections.singleton(m.key)).apply();
-        a.onActivityResult(45,Activity.RESULT_OK,null);finish(a);
+        a.onActivityResult(45,Activity.RESULT_OK,null);settle(a);finish(a);
         assertFalse(a.db.done("visual").containsKey(m.key));assertNull(a.db.first(m,"visual"));
         assertTrue(a.library.isEmpty());assertFalse(a.p.contains("trashRequest"));
+    }
+    private static void settle(Main a)throws Exception{
+        a.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+    @Test public void approvedButUnconfirmedTrashKeepsAnalysis()throws Exception{
+        Main a=gallery(1);Media m=a.library.get(0);
+        Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        a.db.mark(m,"visual");
+        a.p.edit().putStringSet("trashRequest",Collections.singleton(m.key)).apply();
+        a.onActivityResult(45,Activity.RESULT_OK,null);settle(a);
+        assertTrue(a.db.done("visual").containsKey(m.key));finish(a);
     }
     public static class GalleryProvider extends ContentProvider {
         int trashQueries,dateQueries,staleReads;
@@ -587,6 +600,83 @@ public class GalleryTest {
             }
             return c;
         }
+    }
+    public static class ChangingProvider extends GalleryProvider {
+        volatile int count,reads;
+        volatile boolean deleted;
+        public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
+            MatrixCursor c=new MatrixCursor(fields);
+            if(uri.equals(MediaStore.Files.getContentUri("external"))){
+                assertEquals(MediaStore.MATCH_INCLUDE,args.getInt(MediaStore.QUERY_ARG_MATCH_TRASHED));
+                if(deleted){
+                    for(int i=0;i<2;i++)c.addRow(new Object[]{3,"example.jpg","folder","image/jpeg",1000,date,1000,123,100,100,0,"external_primary",1,date/1000+86400,1});
+                    c.addRow(new Object[]{4,"active.jpg","folder","image/jpeg",1000,date,1000,123,100,100,0,"external_primary",0,null,1});
+                    c.addRow(new Object[]{5,"song.mp3","audio","audio/mpeg",1000,date,1000,123,0,0,20,"external_primary",1,null,2});
+                }
+            }else if(!args.containsKey(MediaStore.QUERY_ARG_MATCH_TRASHED)&&uri.equals(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)){
+                reads++;
+                for(int i=0;i<count;i++)c.addRow(new Object[]{3+i,"example.jpg","folder","image/jpeg",1000,date+i,1000,123,100,100,0,"external_primary"});
+            }
+            return c;
+        }
+    }
+    private void changed(Main a)throws Exception{
+        for(int i=0;i<3;i++)a.getContentResolver().notifyChange(Uri.parse("content://media/external_primary/images/media/3"),null,0);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500));settle(a);
+    }
+    @Test public void liveCameraChangesAreMergedAndDoNotBreakSelection()throws Exception{
+        Main a=gallery(0);ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+        a.onPause();a.onResume();settle(a);
+        int reads=p.reads;p.count=1;changed(a);
+        assertEquals(reads+1,p.reads);assertEquals(1,a.shown.size());
+        a.toggle(a.shown.get(0));p.count=2;changed(a);
+        assertEquals(1,a.selected.size());assertEquals(1,a.shown.size());
+        a.onBackPressed();Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(950));
+        settle(a);assertEquals(2,a.shown.size());
+        a.onPause();p.count=3;changed(a);assertEquals(2,a.shown.size());
+        a.onResume();settle(a);assertEquals(3,a.shown.size());a.onPause();finish(a);
+    }
+    @Test public void trashFollowsFilesCollectionAndExternalRestore()throws Exception{
+        Main a=gallery(0);ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+        a.onPause();a.onResume();settle(a);a.recentlyDeleted();settle(a);
+        assertTrue(a.shown.isEmpty());p.deleted=true;changed(a);
+        assertEquals(1,a.shown.size());assertTrue(a.shown.get(0).trashed);
+        assertEquals("content://media/external_primary/images/media/3",a.shown.get(0).uri.toString());
+        p.deleted=false;p.count=1;changed(a);assertTrue(a.shown.isEmpty());
+        a.navigate(0);settle(a);assertEquals(1,a.shown.size());assertFalse(a.shown.get(0).trashed);
+        a.onPause();finish(a);
+    }
+    @Test public void returnFromCameraRechecksLateSaveWithoutNotification()throws Exception{
+        Main a=gallery(0);ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+        a.onPause();a.onResume();settle(a);assertTrue(a.library.isEmpty());p.count=1;
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2100));settle(a);
+        assertEquals(1,a.library.size());a.onPause();finish(a);
+    }
+    @Test public void reviewInGalleryOnlyGrantsReadAccessAndDoesNotDelete()throws Exception{
+        Main a=gallery(1);Media item=a.library.get(0);
+        a.toggle(item);a.openGallery(item);
+        Intent started=Shadows.shadowOf(a).getNextStartedActivity();
+        assertEquals(MediaStore.ACTION_REVIEW,started.getAction());
+        assertEquals(item.uri,started.getData());
+        assertNotEquals(0,started.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        assertEquals(0,started.getFlags()&Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        assertTrue(a.selected.isEmpty());assertFalse(a.p.contains("trashRequest"));
+        assertEquals(1,a.library.size());finish(a);
+    }
+    @Test public void honorDateCompatibilityIsOptionalAndOnlyForPhotoDates()throws Exception{
+        String old=Build.MANUFACTURER;
+        try{
+            org.robolectric.shadows.ShadowBuild.setManufacturer("HONOR");
+            Main a=gallery(1);Editor e=new Editor(a,a.library);
+            e.form();e.day=a.library.get(0).date()-86400000L;e.preview();
+            AlertDialog dialog=ShadowAlertDialog.getLatestAlertDialog();
+            CheckBox option=(CheckBox)Shadows.shadowOf(dialog).getView();
+            assertTrue(option.isChecked());option.performClick();assertFalse(option.isChecked());
+            dialog.dismiss();e.day=-1;e.fields.get("tags").setText("测试");e.preview();
+            AlertDialog tagDialog=ShadowAlertDialog.getLatestAlertDialog();
+            assertNotSame(dialog,tagDialog);assertNull(Shadows.shadowOf(tagDialog).getView());
+            tagDialog.dismiss();e.s.d.dismiss();finish(a);
+        }finally{org.robolectric.shadows.ShadowBuild.setManufacturer(old);}
     }
     @Test public void trashQueryAndExpiryRespectSystemValues(){
         GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");

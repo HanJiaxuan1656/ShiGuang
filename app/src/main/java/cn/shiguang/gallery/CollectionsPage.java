@@ -26,7 +26,7 @@ final class CollectionsPage {
         LinearLayout row=a.row();l.addView(row);a.pad(row,0,9);
         row.addView(tile("heart","收藏",favs),a.weight());a.space(row,8);row.addView(tile("play","视频",videos),a.weight());a.space(row,8);row.addView(tile("photo","动态",motion),a.weight());
         if(android.os.Build.VERSION.SDK_INT>=30)
-            l.addView(a.menu("trash","最近删除","系统回收站 · 通常保留 30 天",a::recentlyDeleted));
+            l.addView(a.menu("trash","最近删除","Android 回收站 · 打开系统图库",a::recentlyDeleted));
         l.addView(a.menu("select","全部标签",tags.size()+" 个标签",()->{
             Ui.Sheet s=a.new Sheet("全部标签");
             if(tags.isEmpty())s.box.addView(a.body("在照片详情中添加标签后，这里就会出现对应相册。"));
