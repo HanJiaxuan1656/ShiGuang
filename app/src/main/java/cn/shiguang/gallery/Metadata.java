@@ -3,13 +3,9 @@ package cn.shiguang.gallery;
 import android.content.*;
 import android.graphics.*;
 import android.media.MediaMetadataRetriever;
-import android.media.MediaScannerConnection;
-import android.database.Cursor;
 import android.net.Uri;
 import android.provider.MediaStore;
 import java.text.SimpleDateFormat;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import org.xmlpull.v1.XmlPullParser;
 import android.util.Base64;
 import androidx.exifinterface.media.ExifInterface;
@@ -299,26 +295,6 @@ final class Metadata {
             }
             v.clear();v.put("is_pending",0);resolver.update(dst,v,null,null);return dst;
         }catch(Exception ex){resolver.delete(dst,null,null);throw ex;}
-    }
-    /** DATE_TAKEN is a read-only MediaStore index. Re-scan the written file, then check it. */
-    static boolean refreshPhoto(Context c,Uri uri,String mime,long expected){
-        ContentResolver resolver=c.getContentResolver();
-        try{
-            String path=null;
-            try(Cursor cursor=resolver.query(uri,new String[]{MediaStore.MediaColumns.DATA},null,null,null)){
-                if(cursor!=null&&cursor.moveToFirst())path=cursor.getString(0);
-            }
-            if(path!=null&&!path.isEmpty()){
-                CountDownLatch scanned=new CountDownLatch(1);
-                MediaScannerConnection.scanFile(c,new String[]{path},new String[]{mime},(file,item)->scanned.countDown());
-                scanned.await(2,TimeUnit.SECONDS);
-            }
-            resolver.notifyChange(uri,null,0);
-            try(Cursor cursor=resolver.query(uri,new String[]{MediaStore.MediaColumns.DATE_TAKEN},null,null,null)){
-                return cursor!=null&&cursor.moveToFirst()&&!cursor.isNull(0)&&Math.abs(expected-cursor.getLong(0))<1000;
-            }
-        }catch(InterruptedException e){Thread.currentThread().interrupt();return false;}
-        catch(RuntimeException e){return false;}
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy)throws Exception{
         if(!m.writable())throw new IOException("暂不支持此格式");

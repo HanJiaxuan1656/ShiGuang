@@ -179,6 +179,12 @@ final class Editor {
         if(save==0)text.append("将直接覆盖原文件，保存后无法撤销。\n");
         if(save==2)text.append("仅在拾光内显示，系统图库不会改变。\n");
         if(dateChange){
+            if(save!=2){
+                boolean photos=false,videos=false;
+                for(Media item:eligible){if(item.video)videos=true;else photos=true;}
+                if(photos)text.append("照片将写入拍摄时间，并尝试将文件修改时间同步到同一时刻。系统添加时间不变。\n");
+                if(videos)text.append("视频日期写入拾光扩展信息，系统图库可能仍显示原日期。\n");
+            }
             text.append("首项  "+fmt(dateFor(eligible.get(0),0),"yyyy-MM-dd HH:mm:ss")+"\n");
             if(eligible.size()>1)text.append("末项  "+fmt(dateFor(eligible.get(eligible.size()-1),eligible.size()-1),"yyyy-MM-dd HH:mm:ss")+"\n");
         }
@@ -210,14 +216,26 @@ final class Editor {
                     if(save==2){put(q,"local",true);m.meta=q;a.db.save(m);}
                     else{
                         Uri written=Metadata.edit(a,m,q,save==1);
-                        if(!m.video&&!Metadata.refreshPhoto(a,written,m.mime,q.optLong("date")))unconfirmed[0]++;
+                        if(!m.video){
+                            long expected=q.optLong("date");
+                            Long modified=dates?Long.valueOf(expected):null;
+                            if(!dates&&save==0&&m.version>0)modified=m.version*1000L;
+                            PhotoDates system=PhotoDates.sync(a,written,m.mime,expected,modified);
+                            String warning=system.warning(expected,modified);
+                            if(!warning.isEmpty()){
+                                unconfirmed[0]++;
+                                if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · ").append(warning);
+                            }
+                        }
                     }
                     ok[0]++;
                 }catch(Exception e){if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · ").append(e.getMessage()==null?"请检查读写权限":e.getMessage());}
             }
         },()->{
             a.reset();String title="已保存 "+ok[0]+" 项，跳过 "+(items.size()-ok[0])+" 项";
-            if(unconfirmed[0]>0)warnings.append("\n有 "+unconfirmed[0]+" 张照片已写入，但系统媒体库尚未确认拍摄时间，请稍后按拍摄时间查看。");
+            if(unconfirmed[0]>0)warnings.append("\n共 "+unconfirmed[0]+" 张照片已写入，部分时间未能确认同步。");
+            else if(dates&&save!=2&&ok[0]>0&&items.size()==1&&!list.get(0).video)
+                title="已保存，系统拍摄时间已同步";
             if(warnings.length()>0)a.showText(title,warnings.toString());else a.toast(title);
         });
     }

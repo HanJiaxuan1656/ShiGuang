@@ -1,5 +1,6 @@
 package cn.shiguang.gallery;
 
+import android.app.AlertDialog;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.net.Uri;
@@ -124,7 +125,8 @@ final class Viewer {
         dock.removeAllViews();a.pad(dock,6,8);
         if(a.inTrash){
             dock.addView(a.txt(m.name+" · "+m.remaining(System.currentTimeMillis()),14,Color.WHITE,false));
-            dock.addView(a.primary("恢复到原位置",()->a.trash(Collections.singletonList(m))));
+            LinearLayout buttons=a.row();dock.addView(buttons);
+            a.trashActions(buttons,Collections.singletonList(m));
             return;
         }
         if(!m.tags().isEmpty()){
@@ -155,12 +157,42 @@ final class Viewer {
     }
     void info(){
         Ui.Sheet s=a.new Sheet("文件详情");
-        s.box.addView(a.body(m.name+"\n"+m.w+" × "+m.h+"   ·   "+size(m.size)+"   ·   "+m.mime+"\n"+m.dir+"   ·   "+fmt(m.date(),"yyyy年M月d日 HH:mm:ss")));
+        s.box.addView(a.body(m.name+"\n"+m.w+" × "+m.h+"   ·   "+size(m.size)+"   ·   "+m.mime+"\n"+m.dir+"\n拾光时间    "+PhotoDates.format(m.date())));
+        if(!m.video){
+            Media item=m;
+            TextView dates=a.body("正在读取系统时间…\n\n");
+            s.box.addView(dates);
+            a.io.execute(()->{
+                PhotoDates system=PhotoDates.read(a,item.uri);
+                a.ui.post(()->dates.setText(system.details()));
+            });
+            if(android.os.Build.VERSION.SDK_INT>=30&&!item.meta.optBoolean("local")&&item.writable())
+                s.option("photo","重新同步日期","使用原图拍摄时间更新文件修改时间并刷新系统媒体库",()->resync(item));
+        }
         String[] keys={"title","tags","people","place","gps","note","model","author","stars"};
         String[] labels={"标题","标签","人物","地点","坐标","描述","设备","摄影者","评分"};
         for(int i=0;i<keys.length;i++)if(!m.str(keys[i]).isEmpty())s.box.addView(a.body(labels[i]+"    "+m.str(keys[i])));
         if(m.meta.optBoolean("local"))s.box.addView(a.body("本次修改仅保存在拾光内"));
         if(!m.str("gps").isEmpty()||!m.place().isEmpty())s.option("pin","外部地图查看","主动打开时向地图应用传递地点",()->new CollectionsPage(a).map(m));
         s.confirm("编辑信息",()->{s.d.dismiss();new Editor(a,Collections.singletonList(m)).open();});s.open();
+    }
+    void resync(Media item){
+        long[] time={0};
+        a.work("读取原图拍摄时间…",()->time[0]=PhotoDates.fileCapture(a,item),()->{
+            long expected=time[0];
+            new AlertDialog.Builder(a).setTitle("重新同步日期？")
+                .setMessage("原图拍摄时间为 "+PhotoDates.format(expected)+"。将尝试把文件修改时间设为相同时间，并重新扫描。系统添加时间不变。")
+                .setNegativeButton("取消",null).setPositiveButton("同步",(d,i)->a.authorize(Collections.singletonList(item),()->{
+                    PhotoDates[] result=new PhotoDates[1];
+                    a.work("正在同步日期…",()->{
+                        if(PhotoDates.fileCapture(a,item)!=expected)throw new IOException("原图拍摄时间已变化，请重新打开照片。");
+                        result[0]=PhotoDates.sync(a,item.uri,item.mime,expected,expected);
+                    },()->{
+                        String warning=result[0].warning(expected,expected);
+                        a.showText(warning.isEmpty()?"系统拍摄时间和修改时间已同步":"日期同步结果",
+                            result[0].details()+"\n\n"+(warning.isEmpty()?"按添加时间排列的图库仍会显示原位置。":warning));
+                    });
+                })).show();
+        });
     }
 }

@@ -21,6 +21,8 @@ import java.util.concurrent.*;
 import static cn.shiguang.gallery.Media.*;
 
 public class Main extends Ui {
+    static final int DELETE_FOREVER=48;
+    static final String DELETE_KEYS="pendingPermanentDelete";
     static volatile boolean visible,changingFiles;
     SharedPreferences p;
     Media.Store db;
@@ -189,7 +191,7 @@ public class Main extends Ui {
             boolean all=selected.containsAll(shown);
             toolbar.addView(pill(all?"全不选":"全选",false,()->{selected.clear();if(!all)selected.addAll(shown);refreshSelection();}));
             if(inTrash){
-                nav.addView(primary("恢复所选 "+selected.size()+" 项",()->trash(new ArrayList<>(selected))),weight());
+                trashActions(nav,new ArrayList<>(selected));
                 return;
             }
             toolbar.addView(icon("more","文件操作",ink,()->fileActions(new ArrayList<>(selected))));
@@ -469,6 +471,27 @@ public class Main extends Ui {
         if(request==44){
             Runnable next=afterWrite;afterWrite=null;
             if(result==RESULT_OK&&next!=null)next.run();else toast("已取消，没有改动原件");
+        }else if(request==DELETE_FOREVER){
+            Set<String> keys=new HashSet<>(p.getStringSet(DELETE_KEYS,Collections.emptySet()));
+            p.edit().remove(DELETE_KEYS).apply();
+            if(result!=RESULT_OK)return;
+            epoch++;trashQuery++;
+            if(showing)viewer.stop();
+            viewer=null;showing=false;selected.clear();images.evictAll();
+            if(keys.isEmpty()){recentlyDeleted();return;}
+            work("正在核对删除结果…",()->{
+                Set<String> deleted=Media.confirmDeleted(this,keys);
+                if(!deleted.isEmpty()){
+                    try{
+                        db.removePermanently(deleted);
+                        forgetMemberships(deleted);
+                    }catch(RuntimeException e){
+                        toast("系统删除已完成，部分本地记录未清理");return;
+                    }
+                }
+                toast(deleted.size()==keys.size()?"已永久删除 "+deleted.size()+" 项":
+                        "已确认删除 "+deleted.size()+" 项，其余项目请检查系统回收站");
+            },this::recentlyDeleted);
         }else if(request==45||request==47){
             Set<String> keys=p.getStringSet("trashRequest",Collections.emptySet());
             p.edit().remove("trashRequest").apply();
@@ -520,6 +543,58 @@ public class Main extends Ui {
             },()->{toast("已重命名 "+count[0]+" / "+items.size()+" 项");reset();}));
         });
         s.open();
+    }
+    void trashActions(LinearLayout row,List<Media> items){
+        row.addView(primary("恢复到原位置",()->trash(items)),weight());
+        space(row,10);
+        TextView delete=primary("永久删除",()->confirmDeletion(items));
+        delete.setBackground(bg(0xffad3329,18));row.addView(delete,weight());
+    }
+    void confirmDeletion(List<Media> items){
+        if(!inTrash||items.isEmpty()||Build.VERSION.SDK_INT<30)return;
+        List<Media> targets=new ArrayList<>(items);
+        for(Media m:targets)if(!m.trashed)return;
+        String what=targets.size()==1?"「"+targets.get(0).name+"」":"选中的 "+targets.size()+" 项";
+        AlertDialog confirm=new AlertDialog.Builder(this).setTitle("永久删除"+what+"？")
+            .setMessage("照片或视频将从设备中永久删除，无法再从最近删除恢复。")
+            .setNegativeButton("取消",null).setPositiveButton("永久删除",(d,i)->requestDeletion(targets)).show();
+        confirm.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(warm);
+    }
+    void requestDeletion(List<Media> items){
+        if(!inTrash||items.isEmpty()||Build.VERSION.SDK_INT<30)return;
+        // A different gallery may have restored a selection while this screen was open.
+        Set<String> keys=new LinkedHashSet<>();
+        ArrayList<Uri> uris=new ArrayList<>();
+        work("正在核对回收站…",()->{
+            Map<String,Media> current=new HashMap<>();
+            for(Media m:Media.list(this,true))current.put(m.key,m);
+            for(Media target:items){
+                Media item=current.get(target.key);
+                if(!target.trashed||item==null||!item.uri.equals(target.uri)||item.expires!=target.expires
+                        ||!item.stamp().equals(target.stamp())||!keys.add(item.key))
+                    throw new IOException("回收站内容已变化，请重新打开最近删除并选择。");
+                uris.add(item.uri);
+            }
+        },()->{
+            if(!inTrash)return;
+            try{
+                PendingIntent action=MediaStore.createDeleteRequest(getContentResolver(),uris);
+                p.edit().putStringSet(DELETE_KEYS,keys).apply();
+                startIntentSenderForResult(action.getIntentSender(),DELETE_FOREVER,null,0,0,0);
+            }catch(RuntimeException|IntentSender.SendIntentException e){
+                p.edit().remove(DELETE_KEYS).apply();
+                toast("无法申请永久删除，请尝试分批选择或用系统图库操作");
+            }
+        });
+    }
+    void forgetMemberships(Set<String> keys){
+        SharedPreferences.Editor edit=p.edit();
+        for(String k:keys)edit.remove("fav:"+k);
+        for(String album:p.getAll().keySet())if(album.startsWith("album:")){
+            Set<String> members=new LinkedHashSet<>(p.getStringSet(album,Collections.emptySet()));
+            if(members.removeAll(keys))edit.putStringSet(album,members);
+        }
+        edit.apply();
     }
     void trash(List<Media> items){
         if(Build.VERSION.SDK_INT<30){toast("请在系统图库中操作回收站");return;}

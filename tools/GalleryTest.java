@@ -8,6 +8,8 @@ import android.net.Uri;
 import android.os.*;
 import android.database.*;
 import android.provider.MediaStore;
+import android.media.MediaScannerConnection;
+import org.robolectric.shadows.ShadowAlertDialog;
 import android.app.job.*;
 import java.net.URL;
 import androidx.exifinterface.media.ExifInterface;
@@ -53,7 +55,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.2.2",Updates.current(screen));
+        assertEquals("0.2.3",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -273,8 +275,23 @@ public class GalleryTest {
         assertTrue(a.library.isEmpty());assertFalse(a.p.contains("trashRequest"));
     }
     public static class GalleryProvider extends ContentProvider {
-        int trashQueries;
+        int trashQueries,dateQueries,staleReads;
         long date=1690000000000L;
+        File photo;
+        ClipData deleteRequest;
+        final Set<Uri> remaining=new HashSet<>();
+        public Bundle call(String method,String arg,Bundle extras){
+            if(!"create_delete_request".equals(method))return super.call(method,arg,extras);
+            deleteRequest=extras.getParcelable("clip_data");
+            Bundle result=new Bundle();
+            result.putParcelable("result",PendingIntent.getActivity(getContext(),0,
+                    new Intent(getContext(),Main.class),PendingIntent.FLAG_IMMUTABLE));
+            return result;
+        }
+        public ParcelFileDescriptor openFile(Uri uri,String mode)throws FileNotFoundException{
+            if(photo==null)throw new FileNotFoundException();
+            return ParcelFileDescriptor.open(photo,ParcelFileDescriptor.parseMode(mode));
+        }
         public boolean onCreate(){return true;}
         public Uri insert(Uri uri,ContentValues values){throw new AssertionError();}
         public int update(Uri uri,ContentValues values,String selection,String[] args){throw new AssertionError();}
@@ -282,12 +299,21 @@ public class GalleryTest {
         public String getType(Uri uri){return "image/jpeg";}
         public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
             MatrixCursor c=new MatrixCursor(fields);
-            if(fields.length==1)c.addRow(new Object[]{fields[0].equals(MediaStore.MediaColumns.DATA)?null:date});
+            if(fields.length==4&&fields[0].equals(MediaStore.MediaColumns.DATE_TAKEN)){
+                dateQueries++;
+                c.addRow(new Object[]{dateQueries<=staleReads?date-86400000:date,
+                    photo==null?null:photo.lastModified()/1000,1000,photo==null?null:photo.getPath()});
+            }
             return c;
         }
         public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
-            if(fields.length==1)return query(uri,fields,null,null,null);
+            if(fields.length==4)return query(uri,fields,null,null,null);
             MatrixCursor c=new MatrixCursor(fields);
+            if(fields.length==1&&MediaStore.MediaColumns.DATE_ADDED.equals(fields[0])){
+                assertEquals(MediaStore.MATCH_INCLUDE,args.getInt(MediaStore.QUERY_ARG_MATCH_TRASHED));
+                if(remaining.contains(uri))c.addRow(new Object[]{1000});
+                return c;
+            }
             if(args.getInt(MediaStore.QUERY_ARG_MATCH_TRASHED)==MediaStore.MATCH_ONLY){
                 trashQueries++;
                 c.addRow(new Object[]{3,"example.jpg","folder","image/jpeg",1000,date,1000,123,100,100,0,"external_primary",1,date/1000+30*86400});
@@ -310,8 +336,103 @@ public class GalleryTest {
     @Test public void verifyMediaStoreCaptureDateDoesNotReportStaleValues(){
         GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
         Context context=RuntimeEnvironment.getApplication();
-        assertFalse(Metadata.refreshPhoto(context,example(0).uri,"image/jpeg",provider.date+86400000));
-        assertTrue(Metadata.refreshPhoto(context,example(0).uri,"image/jpeg",provider.date));
+        PhotoDates result=PhotoDates.sync(context,example(0).uri,"image/jpeg",provider.date+86400000,null);
+        assertTrue(result.warning(provider.date+86400000,null).contains("系统拍摄时间仍为"));
+        assertTrue(result.warning(provider.date,provider.date).contains("文件修改时间未读取到"));
+        assertEquals("",result.warning(provider.date,null));
+        assertFalse(PhotoDates.sameSecond(provider.date,provider.date-1));
+    }
+    @Test public void delayedProviderEventuallyShowsTheNewCaptureTime(){
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        provider.staleReads=3;
+        PhotoDates result=PhotoDates.sync(RuntimeEnvironment.getApplication(),example(0).uri,"image/jpeg",provider.date,null);
+        assertEquals(4,provider.dateQueries);
+        assertEquals(Long.valueOf(1000000),result.added);assertEquals("",result.warning(provider.date,null));
+    }
+    @Implements(MediaScannerConnection.class)
+    public static class TestScanner {
+        static int scans;
+        @Implementation public static void scanFile(Context ctx,String[] paths,String[] mime,
+                MediaScannerConnection.OnScanCompletedListener callback){
+            assertEquals(1,paths.length);assertEquals("image/jpeg",mime[0]);
+            scans++;callback.onScanCompleted(paths[0],example(0).uri);
+        }
+    }
+    @Test @Config(shadows=TestScanner.class) public void overwriteAndResyncChangeFileTimeWithoutRewritingImageAgain()throws Exception{
+        Context c=RuntimeEnvironment.getApplication();
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        File photo=provider.photo=File.createTempFile("capture",".jpg");
+        try(FileInputStream in=new FileInputStream(System.getProperty("sample"));FileOutputStream out=new FileOutputStream(photo)){
+            Metadata.copy(in,out);
+        }
+        Media m=example(0);m.size=photo.length();long expected=provider.date=1524567890123L;
+        JSONObject q=new JSONObject().put("tags","原图").put("date",expected);
+        Uri written=Metadata.edit(c,m,q,false);
+        assertEquals(m.uri,written);assertEquals(expected,PhotoDates.fileCapture(c,m));
+        String hash=Metadata.hash(new FileInputStream(photo));
+        PhotoDates result=PhotoDates.sync(c,written,m.mime,expected,expected);
+        assertEquals("",result.warning(expected,expected));assertTrue(PhotoDates.sameSecond(photo.lastModified(),expected));
+        assertEquals(hash,Metadata.hash(new FileInputStream(photo)));assertTrue(TestScanner.scans>0);
+    }
+    @Test public void permanentDeleteOfferedOnlyInTrashAndRequiresConfirmation()throws Exception{
+        Main a=gallery(1);Media m=a.library.get(0);
+        a.confirmDeletion(Collections.singletonList(m));assertNull(ShadowAlertDialog.getLatestAlertDialog());
+        a.tab=1;a.inTrash=true;m.trashed=true;a.trashItems=Collections.singletonList(m);a.render();a.toggle(m);
+        TextView delete=(TextView)a.nav.getChildAt(2);
+        assertEquals("永久删除",delete.getText().toString());delete.performClick();
+        AlertDialog confirm=ShadowAlertDialog.getLatestAlertDialog();assertTrue(confirm.isShowing());
+        confirm.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertFalse(a.p.contains(Main.DELETE_KEYS));assertTrue(a.selected.contains(m));
+        a.selected.clear();a.viewer=new Viewer(a);a.viewer.show(m);
+        ViewGroup controls=(ViewGroup)a.viewer.dock.getChildAt(1);
+        assertEquals("永久删除",((TextView)controls.getChildAt(2)).getText().toString());
+        assertEquals("恢复到原位置",((TextView)controls.getChildAt(0)).getText().toString());finish(a);
+    }
+    @Test public void restoredItemCannotEnterPermanentDeleteRequest()throws Exception{
+        Main a=gallery(1);Media m=a.library.get(0);m.trashed=true;
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        a.inTrash=true;a.requestDeletion(Collections.singletonList(m));
+        a.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull(provider.deleteRequest);
+        assertFalse(a.p.contains(Main.DELETE_KEYS));assertFalse(a.busy);finish(a);
+    }
+    @Test public void permanentDeleteAsksSystemForExactlyTheConfirmedTrashUris()throws Exception{
+        Main a=gallery(0);
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        List<Media> trash=Media.list(a,true);a.inTrash=true;
+        a.confirmDeletion(trash);assertNull(provider.deleteRequest);
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        a.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNotNull(provider.deleteRequest);
+        assertEquals(2,provider.deleteRequest.getItemCount());
+        for(int i=0;i<2;i++)assertEquals(trash.get(i).uri,provider.deleteRequest.getItemAt(i).getUri());
+        finish(a);
+    }
+    @Test public void onlyConfirmedPermanentDeletesLoseMetadataFavoritesAndAlbumLinks()throws Exception{
+        Main a=gallery(0);
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        List<Media> trash=Media.list(a,true);
+        Media deleted=trash.get(0),remaining=trash.get(1);
+        provider.remaining.add(remaining.uri);
+        Set<String> keys=new HashSet<>(Arrays.asList(deleted.key,remaining.key));
+        for(Media m:trash){
+            m.meta.put("tags","保留");a.db.save(m);a.db.mark(m,"visual");
+            a.p.edit().putBoolean("fav:"+m.key,true).apply();
+        }
+        a.p.edit().putStringSet("album:A",keys).putStringSet(Main.DELETE_KEYS,keys).apply();
+        a.onActivityResult(Main.DELETE_FOREVER,Activity.RESULT_CANCELED,null);
+        assertTrue(a.fav(deleted));assertTrue(a.db.allMeta().containsKey(deleted.key));
+        assertEquals(keys,a.p.getStringSet("album:A",null));assertFalse(a.p.contains(Main.DELETE_KEYS));
+        a.p.edit().putStringSet(Main.DELETE_KEYS,keys).apply();
+        a.onActivityResult(Main.DELETE_FOREVER,Activity.RESULT_OK,null);
+        a.io.submit(()->{}).get();
+        assertFalse(a.fav(deleted));assertTrue(a.fav(remaining));
+        assertEquals(Collections.singleton(remaining.key),a.p.getStringSet("album:A",null));
+        assertFalse(a.db.allMeta().containsKey(deleted.key));assertTrue(a.db.allMeta().containsKey(remaining.key));
+        assertFalse(a.db.done("visual").containsKey(deleted.key));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();finish(a);assertTrue(a.inTrash);
     }
     @Test public void foregroundIndexCanRestartButNotAfterPause()throws Exception{
         Indexer service=Robolectric.setupService(Indexer.class);

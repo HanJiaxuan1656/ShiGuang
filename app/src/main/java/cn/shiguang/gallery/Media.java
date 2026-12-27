@@ -79,6 +79,23 @@ final class Media {
         else sort(result);
         return result;
     }
+    /** A system approval can still leave individual items in the trash. Include restored items too. */
+    static Set<String> confirmDeleted(Context context,Set<String> requested){
+        Set<String> gone=new HashSet<>();
+        if(Build.VERSION.SDK_INT<30)return gone;
+        Bundle args=new Bundle();
+        args.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED,MediaStore.MATCH_INCLUDE);
+        for(String key:requested){
+            int cut=key.lastIndexOf('#');
+            if(cut<=0)continue;
+            Uri uri=Uri.parse(key.substring(0,cut));
+            if(!MediaStore.AUTHORITY.equals(uri.getAuthority()))continue;
+            try(Cursor c=context.getContentResolver().query(uri,new String[]{MediaStore.MediaColumns.DATE_ADDED},args,null)){
+                if(c!=null&&(!c.moveToFirst()||!key.equals(uri+"#"+c.getLong(0))))gone.add(key);
+            }catch(RuntimeException unavailable){/* Keep local data if the provider cannot be queried. */}
+        }
+        return gone;
+    }
     String remaining(long now){
         if(expires<=0)return "到期时间未知";
         long days=(expires-now+86399999L)/86400000L;
@@ -137,7 +154,9 @@ final class Media {
                 return c.moveToFirst()?c.getBlob(0):null;
             }
         }
-        synchronized void removeAnalysis(Collection<String> keys){
+        void removeAnalysis(Collection<String> keys){remove(keys,false);}
+        void removePermanently(Collection<String> keys){remove(keys,true);}
+        private synchronized void remove(Collection<String> keys,boolean permanent){
             if(keys.isEmpty())return;
             removed.addAll(keys);
             SQLiteDatabase d=getWritableDatabase();
@@ -146,6 +165,7 @@ final class Media {
                 for(String key:keys){
                     d.delete("features","k=?",new String[]{key});
                     d.delete("done","k=?",new String[]{key});
+                    if(permanent)d.delete("info","k=?",new String[]{key});
                 }
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}
