@@ -149,7 +149,12 @@ final class Media {
         return days<=0?"等待系统清理":"剩余 "+days+" 天";
     }
     static void sort(List<Media> list){list.sort((a,b)->Long.compare(b.date(),a.date()));}
-    boolean writable(){return mime.equals("image/jpeg")||mime.equals("image/png")||mime.equals("image/webp")||mime.equals("video/mp4")||mime.equals("video/quicktime");}
+    boolean writable(){
+        if(video)return "video/mp4".equals(mime)||"video/quicktime".equals(mime);
+        // 这里只决定编辑入口是否可用。真正写入时仍要重新核对本次读到的原件，不能信任缓存。
+        String type=meta.optString("imageMime",mime);
+        return "image/jpeg".equals(type)||"image/png".equals(type)||"image/webp".equals(type);
+    }
     // 多选期间不会刷新网格。相机可能在此时完成 HDR 合成，导致选中时的大小过期。
     // 仅在原记录、名称、类型和实际读取长度都能对上时接受新大小。
     boolean matchesCompletedPhoto(Context ctx,long bytes)throws InterruptedException{

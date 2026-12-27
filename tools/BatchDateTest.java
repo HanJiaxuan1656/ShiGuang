@@ -3,6 +3,7 @@ package cn.shiguang.gallery;
 import android.app.*;
 import android.content.*;
 import android.database.*;
+import android.graphics.ImageDecoder;
 import android.net.Uri;
 import android.os.*;
 import androidx.exifinterface.media.ExifInterface;
@@ -34,8 +35,10 @@ public class BatchDateTest {
         // 789 仅指本次另存的新行，和原片使用不同文件；发布失败只能清理该行。
         final Uri copyUri=Uri.parse("content://media/external_primary/images/media/789");
         boolean rejectPublication,pending,cleaned;
+        String copyMime,copyName;
         @Override public Uri insert(Uri uri,ContentValues values){
             assertTrue(photos.containsKey(789L));assertEquals(1,(int)values.getAsInteger("is_pending"));
+            copyMime=values.getAsString("mime_type");copyName=values.getAsString("_display_name");
             pending=true;return copyUri;
         }
         @Override public int update(Uri uri,ContentValues values,String where,String[] args){
@@ -226,6 +229,126 @@ public class BatchDateTest {
     }
     private static JSONObject readDisk(File file)throws Exception{
         JSONObject result=new JSONObject();Metadata.readPhoto(result,new ExifInterface(file));return result;
+    }
+    // 两张 16×16 单色图片，故意沿用 .jpg 文件名和 MediaStore 的 image/jpeg。
+    private static final String PNG="iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAG0lEQVR4nGNk+P+fgRTAQpJqBoZRDaMahpAGAHc/Ajyvc5q/AAAAAElFTkSuQmCC";
+    private static final String WEBP="UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoQABAAAgA0JaACdLoB+AADsAD+8EXf/xu3GG/Bd/8jj+Rx/I4/+QyAAAA=";
+    private void replace(int i,byte[] bytes)throws Exception{
+        try(OutputStream out=new FileOutputStream(files.get(i))){out.write(bytes);}
+        Media m=items.get(i);m.size=bytes.length;m.meta=Metadata.scan(main,m,true);
+    }
+    private File newCopy()throws Exception{
+        File file=File.createTempFile("sg-still-",".tmp");files.add(file);provider.photos.put(789L,file);return file;
+    }
+    private void disguised(String base64,PhotoFormat format)throws Exception{
+        select(1);replace(0,Base64.getDecoder().decode(base64));File original=files.get(0),copy=newCopy();
+        Editor.Batch batch=write(0,Collections.singletonMap("tags","收图"),true);
+        assertTrue(batch.errors.toString(),batch.errors.isEmpty());assertEquals(format,PhotoFormat.detect(original));
+        assertEquals(batch.targets[0],readDisk(original).getLong("date"));assertEquals("收图",readDisk(original).getString("tags"));
+        items.get(0).size=original.length();batch=write(1,Collections.singletonMap("tags","另存"),false);
+        assertTrue(batch.errors.toString(),batch.errors.isEmpty());assertEquals(format,PhotoFormat.detect(copy));
+        assertEquals(format.mime,provider.copyMime);assertEquals("SG_IMG_0"+format.extension,provider.copyName);
+        assertEquals("另存",readDisk(copy).getString("tags"));assertEquals("收图",readDisk(original).getString("tags"));
+    }
+    @Test public void jpgNameButPngContent()throws Exception{disguised(PNG,PhotoFormat.PNG);}
+    @Test public void jpgNameButWebpContent()throws Exception{disguised(WEBP,PhotoFormat.WEBP);}
+    @Test public void animationsAndBrokenHeadersCannotBeOverwritten()throws Exception{
+        select(1);
+        // 在普通 PNG 的 IHDR 后加大块数据，把动画标记推到旧的 128 KiB 检测范围之外。
+        byte[] png=Base64.getDecoder().decode(PNG);ByteArrayOutputStream buffer=new ByteArrayOutputStream();
+        DataOutputStream data=new DataOutputStream(buffer);data.write(png,0,33);
+        data.writeInt(140000);data.writeBytes("iCCP");data.write(new byte[140004]);
+        data.writeInt(8);data.writeBytes("acTL");data.write(new byte[12]);data.write(png,33,png.length-33);
+        byte[] webp=Base64.getDecoder().decode(WEBP);System.arraycopy("ANIM".getBytes("US-ASCII"),0,webp,12,4);
+        for(byte[] bytes:new byte[][]{buffer.toByteArray(),webp,new byte[]{-1,-40,-1,-31,1,0,42},new byte[]{1,2}}){
+            replace(0,bytes);
+            Editor.Batch b=write(0,Collections.emptyMap(),true);
+            assertEquals(b.errors.toString(),Editor.Alternative.LOCAL,b.pending.get(0));
+            assertTrue(provider.attempts.isEmpty());assertArrayEquals(bytes,java.nio.file.Files.readAllBytes(files.get(0).toPath()));
+        }
+    }
+    private void protect(int i,boolean date)throws Exception{
+        if(!date){
+            ExifInterface e=new ExifInterface(files.get(i));e.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,null);e.saveAttributes();
+        }
+        byte[] src=java.nio.file.Files.readAllBytes(files.get(i).toPath());
+        ByteArrayOutputStream mpf=new ByteArrayOutputStream();mpf.write(src,0,2);
+        mpf.write(new byte[]{-1,-30,0,6,'M','P','F',0});mpf.write(src,2,src.length-2);replace(i,mpf.toByteArray());
+    }
+    private void choose(int button)throws Exception{
+        ShadowAlertDialog.getLatestAlertDialog().getButton(button).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        for(int i=0;i<2;i++){main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();}
+    }
+    @Test public void mixedBatchWaitsForConsentAndOnlyRetriesSpecialImages()throws Exception{
+        select(3);protect(1,true);protect(2,false);
+        String old=Metadata.hash(new FileInputStream(files.get(2)));
+        Editor e=new Editor(main,items);e.form();e.day=START-86400000L;e.step=4;
+        Editor.Batch batch=e.new Batch(items,Collections.singletonMap("tags","北京"),true,false);batch.start();
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(Collections.singletonMap(7L,1),provider.attempts);assertEquals(2,batch.pending.size());
+        assertNotEquals("北京",items.get(1).tags());assertNotEquals("北京",items.get(2).tags());
+        choose(AlertDialog.BUTTON_POSITIVE);
+        assertTrue(batch.errors.toString(),batch.errors.isEmpty());assertEquals(Integer.valueOf(1),provider.attempts.get(7L));
+        assertEquals(Integer.valueOf(1),provider.attempts.get(8L));assertFalse(provider.attempts.containsKey(9L));
+        assertEquals("北京",readDisk(files.get(0)).getString("tags"));
+        assertEquals(batch.targets[1],readDisk(files.get(1)).getLong("date"));assertTrue(JpegTime.inspect(files.get(1)).protectedImage);
+        assertNotEquals("北京",readDisk(files.get(1)).optString("tags"));assertFalse(Metadata.localChanges(items.get(1)).has("date"));
+        assertEquals(old,Metadata.hash(new FileInputStream(files.get(2))));
+        for(int i=1;i<3;i++){
+            JSONObject merged=Metadata.scan(main,items.get(i),true);
+            assertEquals(batch.targets[i],merged.getLong("date"));assertEquals("北京",merged.getString("tags"));
+        }
+    }
+    @Test public void unknownImageNeverOverwritesAndLocalSaveKeepsInput()throws Exception{
+        select(1);replace(0,"GIF89a-not-a-jpeg".getBytes("US-ASCII"));
+        Editor e=new Editor(main,items);e.form();e.day=START-86400000L;
+        Editor.Batch b=e.new Batch(items,Collections.singletonMap("tags","留在拾光"),true,false);b.start();
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(Editor.Alternative.LOCAL,b.pending.get(0));assertTrue(provider.attempts.isEmpty());
+        choose(AlertDialog.BUTTON_POSITIVE);assertTrue(b.errors.isEmpty());assertTrue(provider.attempts.isEmpty());
+        assertEquals("留在拾光",items.get(0).tags());assertEquals(b.targets[0],items.get(0).date());
+    }
+    @Test public void skippingCompatibilityPromptLeavesOriginalAndLocalDataAlone()throws Exception{
+        select(1);protect(0,true);Media m=items.get(0);
+        String before=m.meta.toString();Editor e=new Editor(main,items);e.form();e.day=START-86400000L;
+        Editor.Batch b=e.new Batch(items,Collections.singletonMap("tags","不保存"),true,false);b.start();
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();choose(AlertDialog.BUTTON_NEGATIVE);
+        assertEquals(1,b.errors.size());assertTrue(b.confirmed.isEmpty());assertTrue(provider.attempts.isEmpty());
+        assertEquals(before,m.meta.toString());assertFalse(main.db.allMeta().containsKey(m.key));
+    }
+    @Test public void compatibleWriteRetriesOnlyDeniedTimeAndKeepsOtherFieldsPrivate()throws Exception{
+        select(2);protect(1,true);provider.denyWrites.add(8L);
+        Editor e=new Editor(main,items);e.form();e.day=START-86400000L;e.step=7;
+        Editor.Batch b=e.new Batch(items,Collections.singletonMap("tags","新标签"),true,false);b.start();
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();choose(AlertDialog.BUTTON_POSITIVE);
+        assertEquals(1,b.errors.size());assertNotEquals("新标签",items.get(1).tags());
+        choose(AlertDialog.BUTTON_POSITIVE);assertEquals(Collections.singletonList(items.get(1).uri),provider.requested);
+        provider.denyWrites.clear();approve();assertTrue(b.errors.toString(),b.errors.isEmpty());
+        assertEquals(Integer.valueOf(1),provider.attempts.get(7L));assertEquals(Integer.valueOf(2),provider.attempts.get(8L));
+        assertEquals(b.targets[1],readDisk(files.get(1)).getLong("date"));assertEquals("新标签",items.get(1).tags());
+        assertNotEquals("新标签",readDisk(files.get(1)).optString("tags"));
+    }
+    // Windows Robolectric 不支持从 Android 文件描述符解码。仅替换来源适配，仍由原生图形库解码和压缩。
+    @Implements(value=ImageDecoder.class,callNativeMethodsByDefault=true)
+    public static class ImageSource extends org.robolectric.shadows.ShadowNativeImageDecoder {
+        @Implementation protected static ImageDecoder.Source createSource(ContentResolver resolver,Uri uri)throws IOException{
+            try(InputStream in=resolver.openInputStream(uri);ByteArrayOutputStream bytes=new ByteArrayOutputStream()){
+                Metadata.copy(in,bytes);return ImageDecoder.createSource(bytes.toByteArray());
+            }
+        }
+    }
+    @Config(shadows={ImageSource.class,PhotoDateTest.Scanner.class}) @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test public void staticCopyNeverChangesProtectedOriginalOrExportsLocalFields()throws Exception{
+        select(1);protect(0,true);File copy=newCopy();String hash=Metadata.hash(new FileInputStream(files.get(0)));
+        assertTrue(write(2,Collections.singletonMap("note","不导出"),false).errors.isEmpty());
+        Editor e=new Editor(main,items);e.form();e.day=START-86400000L;
+        Editor.Batch b=e.new Batch(items,Collections.singletonMap("tags","普通副本"),true,false);b.start();
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();choose(AlertDialog.BUTTON_NEUTRAL);
+        assertTrue(b.errors.toString(),b.errors.isEmpty());assertEquals("image/jpeg",provider.copyMime);
+        assertFalse(JpegTime.inspect(copy).protectedImage);assertEquals("普通副本",readDisk(copy).getString("tags"));
+        assertEquals(b.targets[0],readDisk(copy).getLong("date"));assertNotEquals("不导出",readDisk(copy).optString("note"));
+        assertEquals(hash,Metadata.hash(new FileInputStream(files.get(0))));assertFalse(provider.attempts.containsKey(7L));
     }
     @Test public void dateOnlyKeepsLocalFieldsOffDiskAndInTheDatabase()throws Exception{
         select(1);Media m=items.get(0);File file=files.get(0);

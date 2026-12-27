@@ -16,6 +16,8 @@ import android.text.*;
 import android.database.*;
 import android.Manifest;
 import java.io.*;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.*;
 import static cn.shiguang.gallery.Media.*;
@@ -171,10 +173,10 @@ public class Main extends Ui {
                 }
                 boolean checkRemoved=automatic&&loaded&&Media.missingItems(library,list);
                 int token=++epoch;
-                if(grid!=null)remember();
+                Timeline.Position position=capturePosition(Collections.emptyList());
                 loaded=true;library=list;selected.clear();
                 if(similar!=null){similar.refreshSimilar(list);syncSimilarKeys();}
-                if(!showing&&(!automatic||tab!=3||similar!=null))render();
+                if(!showing&&(!automatic||tab!=3||similar!=null))renderAt(position);
                 if(scan.isShutdown())return;
                 scan.execute(()->{
                     // 权限缩小或存储卡卸载也会造成项目消失，只清理系统明确标为已删除的项目。
@@ -194,14 +196,44 @@ public class Main extends Ui {
                         }catch(Exception ignored){}
                     }
                     if(updates>0)ui.post(()->{
-                        if(token==epoch&&!showing&&tab==0&&selected.isEmpty()){sort(library);remember();render();}
+                        if(token==epoch&&!showing&&(tab==0||subset!=null)&&selected.isEmpty()){
+                            Timeline.Position current=capturePosition(Collections.emptyList());
+                            sort(library);renderAt(current);
+                        }
                     });
                 });
             });
         });
     }
     void remember(){
-        if(grid!=null){scrollRow=grid.getFirstVisiblePosition();scrollY=grid.getChildCount()==0?0:grid.getChildAt(0).getTop();}
+        // 刚重绘但尚未布局的 ListView 会报告第 0 行，不能用它覆盖待恢复的位置。
+        if(grid!=null&&grid.getChildCount()>0&&!showing){
+            scrollRow=grid.getFirstVisiblePosition();scrollY=grid.getChildAt(0).getTop()-grid.getListPaddingTop();
+        }
+    }
+    Timeline.Position capturePosition(Collection<Media> moving){
+        remember();
+        Timeline.Position result=new Timeline.Position(scrollRow,scrollY);
+        // 本来就在最上方时继续显示最新照片，不能让自动刷新把新增的整天藏在屏幕上方。
+        if(scrollRow==0&&scrollY==0)return result;
+        if(grid!=null&&grid.getAdapter() instanceof Tiles){
+            Tiles tiles=(Tiles)grid.getAdapter();
+            if(!tiles.days.isEmpty())result.capture(tiles.rows,shown,moving,Math.max(3,grid.getChildCount()));
+        }
+        return result;
+    }
+    private void renderAt(Timeline.Position position){
+        scrollRow=position.row;scrollY=position.offset;render();
+        if(grid==null||!(grid.getAdapter() instanceof Tiles))return;
+        Tiles tiles=(Tiles)grid.getAdapter();
+        scrollRow=position.restore(tiles.rows,shown);
+        grid.setSelectionFromTop(scrollRow,scrollY);
+    }
+    void afterEdit(Timeline.Position position){
+        if(showing)viewer.stop();
+        showing=false;viewer=null;selected.clear();hideKeyboard();
+        // 保持当前相册和筛选。先就地排序，系统回查和元数据二次排序也分别保留当时的位置。
+        sort(library);renderAt(position);load();
     }
     void navigate(int page){
         boolean leavingTrash=inTrash;
@@ -287,6 +319,7 @@ public class Main extends Ui {
         if(similar!=null){
             toolbar.addView(icon("search","搜索",ink,()->navigate(2)));
         }else if(subset!=null||tab==0){
+            toolbar.addView(icon("calendar","跳转到日期",ink,this::dateJump));
             toolbar.addView(icon("search","搜索",ink,()->navigate(2)));
             toolbar.addView(icon("select","多选",ink,()->{if(!shown.isEmpty())toggle(shown.get(0));else toast("暂无可选媒体");}));
             toolbar.addView(icon("filter","显示选项",ink,this::options));
@@ -298,9 +331,33 @@ public class Main extends Ui {
             LinearLayout b=action(icons[i],labels[i],i==tab?accent:muted,()->navigate(index));
             if(i==tab)b.getChildAt(0).setBackground(bg(tint,15));nav.addView(b,weight());}
     }
+    void dateJump(){
+        Sheet sheet=new Sheet("跳转到日期");
+        EditText field=field("例如 2026年6月、2024年 或 20260615","");
+        field.setImeOptions(EditorInfo.IME_ACTION_GO);sheet.box.addView(field);
+        sheet.box.addView(body("只填年份从 1 月 1 日开始，只填年月从当月 1 日开始。当天没有内容时，顺延到当前列表中下一个有内容的日期。"));
+        Runnable go=()->{
+            LocalDate target=Timeline.parse(field.getText().toString());
+            if(target==null){field.setError("请输入有效的年份、年月或日期");return;}
+            if(!jumpTo(target)){field.setError("当前列表在这天及之后没有照片或视频");return;}
+            sheet.d.dismiss();
+        };
+        field.setOnEditorActionListener((v,id,event)->{go.run();return true;});
+        sheet.confirm("跳转",go);sheet.open();field.requestFocus();
+        field.post(()->{if(sheet.d.isShowing())getSystemService(InputMethodManager.class).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);});
+    }
+    boolean jumpTo(LocalDate target){
+        if(grid==null||!(grid.getAdapter() instanceof Tiles))return false;
+        // 时间线是倒序，但顺延按日历向未来找；只查当前筛选后的日期标题。
+        Map.Entry<LocalDate,Integer> match=((Tiles)grid.getAdapter()).days.ceilingEntry(target);
+        if(match==null)return false;
+        scrollRow=match.getValue();scrollY=0;grid.setSelectionFromTop(scrollRow,0);
+        toast((match.getKey().equals(target)?"已定位到 ":"当天没有内容，已顺延到 ")+match.getKey());
+        return true;
+    }
     void options(){
         Sheet s=new Sheet("浏览方式");
-        for(int v:new int[]{2,3,4,5})s.option("tools",v+" 列"+(v==span?"  ✓":""),"",()->{span=v;p.edit().putInt("span",v).apply();scrollRow=0;render();});
+        for(int v:new int[]{2,3,4,5})s.option("tools",v+" 列"+(v==span?"  ✓":""),"",()->{span=v;p.edit().putInt("span",v).apply();scrollRow=scrollY=0;render();});
         s.option("albums","刷新媒体库","重新读取系统图库",this::load);
         s.option("select","管理可见范围","授权更多照片或视频",this::grant);s.open();
     }
@@ -346,13 +403,15 @@ public class Main extends Ui {
     }
     class Tiles extends BaseAdapter {
         List<int[]> rows=new ArrayList<>();
+        final NavigableMap<LocalDate,Integer> days=new TreeMap<>();
         Tiles(boolean groups){
+            ZoneId zone=ZoneId.systemDefault();
             for(int i=0;i<shown.size();){
                 int j=i+1;
                 if(groups){
-                    String day=fmt(shown.get(i).date(),"yyyyMMdd");
-                    while(j<shown.size()&&fmt(shown.get(j).date(),"yyyyMMdd").equals(day))j++;
-                    rows.add(new int[]{i,j,1});
+                    LocalDate day=Timeline.day(shown.get(i),zone);
+                    while(j<shown.size()&&Timeline.day(shown.get(j),zone).equals(day))j++;
+                    days.putIfAbsent(day,rows.size());rows.add(new int[]{i,j,1});
                 }else j=shown.size();
                 for(int k=i;k<j;k+=span)rows.add(new int[]{k,Math.min(j,k+span),0});
                 i=j;
@@ -415,7 +474,7 @@ public class Main extends Ui {
     LinearLayout results;
     void search(){
         LinearLayout l=row();l.setBackground(bg(faint,20));space(l,14);l.addView(glyph("search",21,muted));
-        input=field("试试“去年夏天 海边”或“猫的视频”",query);input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);input.setSelection(query.length());
+        input=field(null,query);input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);input.setSelection(query.length());
         input.setOnEditorActionListener((v,a,e)->{hideKeyboard();runSearch(true);return true;});
         l.addView(input,weight());l.addView(icon("close","清空",muted,()->{input.setText("");input.requestFocus();}));
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(MATCH,WRAP);lp.setMargins(dp(17),dp(6),dp(17),dp(8));root.addView(l,lp);

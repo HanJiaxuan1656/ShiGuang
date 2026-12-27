@@ -211,6 +211,7 @@ final class Editor {
         else if(!q.has("date")&&!m.inferredDate&&m.time>0)put(q,"date",m.time);
         return q;
     }
+    enum Alternative { LOCAL, SPLIT, STILL }
     // 每张照片固定对应最初确认的目标时间。补授权时保留原来的顺序和间隔，
     // 已写入的项目（包括只剩系统日期待刷新的项目）不会再次覆盖。
     final class Batch {
@@ -220,55 +221,111 @@ final class Editor {
         final long[] targets;
         final Map<Integer,String> errors=new LinkedHashMap<>();
         final Deque<Integer> denied=new ArrayDeque<>();
+        final Map<Integer,Alternative> pending=new LinkedHashMap<>(),confirmed=new LinkedHashMap<>();
         final StringBuilder warnings=new StringBuilder();
         int unconfirmed;
+        Timeline.Position position;
         Batch(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
             this.list=list;this.changes=changes;this.dates=dates;this.syncModified=syncModified;
             targets=new long[list.size()];
             if(dates)for(int i=0;i<list.size();i++)targets[i]=dateFor(list.get(i),i);
         }
         void start(){
+            position=a.capturePosition(dates?list:Collections.emptyList());
             s.d.dismiss();a.epoch++;
             a.work("正在逐项保存，请保持应用在前台…",()->{
                 for(int i=0;i<list.size();i++)write(i,true);
             },this::afterBatch);
         }
+        void local(int i,boolean includeDate){
+            Media m=list.get(i);
+            // 仅记录用户真的改过的字段，包括主动清空的空字符串。已写入原件的日期不再覆盖。
+            JSONObject local=Metadata.localChanges(m);
+            for(String key:changes.keySet())put(local,key,changes.get(key));
+            if(includeDate)put(local,"date",targets[i]);
+            JSONObject before=m.meta;
+            m.meta=Metadata.withLocal(before,local);
+            try{a.db.save(m);}catch(RuntimeException failure){m.meta=before;throw failure;}
+        }
         void write(int i,boolean first){
             Media m=list.get(i);
+            Alternative choice=confirmed.get(i);
+            boolean split=choice==Alternative.SPLIT,still=choice==Alternative.STILL;
+            boolean timeSaved=false;
             try{
-                if(save==2){
-                    // 仅记录用户真的改过的字段，包括主动清空的空字符串。
-                    JSONObject local=Metadata.localChanges(m);
-                    for(String key:changes.keySet())put(local,key,changes.get(key));
-                    if(dates)put(local,"date",targets[i]);
-                    m.meta=Metadata.withLocal(m.meta,local);a.db.save(m);
-                }else{
-                    JSONObject q=edited(m,Metadata.readFile(a,m,true),changes,dates?targets[i]:null);
+                if(save==2||choice==Alternative.LOCAL)local(i,dates);
+                else{
+                    // 分开保存时重新读原件，不把本机标签、坐标或本次扩展字段交给文件写入器。
+                    Map<String,String> fields=split?Collections.emptyMap():changes;
+                    JSONObject q=edited(m,Metadata.readFile(a,m,true),fields,dates?targets[i]:null);
                     Metadata.DateWrite mode=!dates?Metadata.DateWrite.KEEP:
-                            changes.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
-                    Uri written=Metadata.edit(a,m,q,save==1,mode,changes.keySet());
+                            fields.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
+                    Uri written;
+                    try{written=still?Metadata.staticCopy(a,m,q,mode):Metadata.edit(a,m,q,save==1,mode,fields.keySet());}
+                    catch(Metadata.UnsupportedPhoto unsafe){
+                        if(!split)throw unsafe;
+                        // 兼容保存已明确征得同意：若连时间都无法安全替换，就把这项全部保存在本机。
+                        confirmed.put(i,Alternative.LOCAL);local(i,true);errors.remove(i);return;
+                    }
+                    timeSaved=split;
                     if(!m.video){
                         Long expected=q.has("date")?q.getLong("date"):null;
                         Long modified=dates&&syncModified?expected:null;
-                        if(!dates&&save==0&&m.version>0)modified=m.version*1000L;
-                        PhotoDates system=PhotoDates.afterWrite(a,written,m.mime,expected,modified,dates);
+                        if(!dates&&!still&&save==0&&m.version>0)modified=m.version*1000L;
+                        PhotoDates system=PhotoDates.afterWrite(a,written,q.optString("imageMime",m.mime),expected,modified,dates);
                         String warning=system.warning(expected,modified);
                         if(!warning.isEmpty()){
                             unconfirmed++;
                             if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · ").append(warning);
                         }
                     }
+                    if(split)local(i,false);
                 }
                 errors.remove(i);
             }catch(Metadata.WriteDenied e){
                 errors.put(i,e.getMessage());
-                if(first&&save==0&&list.size()>1)denied.add(i);
+                if(first&&save==0&&(list.size()>1||split))denied.add(i);
+            }catch(Metadata.UnsupportedPhoto e){
+                errors.put(i,e.getMessage());
+                pending.put(i,!still&&save==0&&e.canSplit?Alternative.SPLIT:Alternative.LOCAL);
             }catch(Exception e){
                 String reason=e.getMessage();
-                errors.put(i,reason==null||reason.trim().isEmpty()?"请检查读写权限":reason);
+                errors.put(i,timeSaved?"原件时间已写入，其他信息未保存":
+                        reason==null||reason.trim().isEmpty()?"请检查读写权限":reason);
             }
         }
         void afterBatch(){
+            if(!pending.isEmpty()){
+                boolean split=pending.containsValue(Alternative.SPLIT);
+                boolean offerStill=!confirmed.containsValue(Alternative.STILL);
+                StringBuilder message=new StringBuilder();
+                for(int i:pending.keySet()){
+                    if(message.length()>360){message.append("…\n");break;}
+                    message.append(list.get(i).name).append(" · ").append(errors.get(i)).append("\n");
+                }
+                message.append(split?"\n兼容保存：多帧或增益图只将可安全修改的时间写入原件，其他改动仅保存在拾光内。无法安全改时间的图片，所有改动仅保存在拾光内。":
+                        "\n仅本机：将这些改动保存在拾光内，原件和系统图库不变。");
+                if(offerStill)message.append("\n\n另存静态图：生成普通 JPEG，不更改原件。可能缩小尺寸，丢失 HDR、动画或透明度。副本可能包含原图的定位信息。");
+                AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle(pending.size()+" 项需要换种方式保存").setMessage(message)
+                        .setPositiveButton(split?"兼容保存":"仅本机",(d,i)->savePending(false))
+                        .setNegativeButton("跳过",(d,i)->checkDenied()).setOnCancelListener(d->checkDenied());
+                if(offerStill)dialog.setNeutralButton("另存静态图",(d,i)->savePending(true));
+                dialog.show();
+                return;
+            }
+            checkDenied();
+        }
+        void savePending(boolean still){
+            a.work("正在保存特殊图片…",()->{
+                // 先清空上一轮队列。静态图也无法解码时，仅询问这些未保存项是否改存本机。
+                Map<Integer,Alternative> batch=new LinkedHashMap<>(pending);pending.clear();
+                for(int i:batch.keySet()){
+                    confirmed.put(i,still?Alternative.STILL:batch.get(i));
+                    write(i,true);
+                }
+            },this::afterBatch);
+        }
+        void checkDenied(){
             if(denied.isEmpty()){finish();return;}
             new AlertDialog.Builder(a).setTitle(denied.size()+" 项需要单独授权")
                     .setMessage("系统未允许写入部分原件。可以逐张申请权限继续保存，已保存的项目不会重复修改。")
@@ -283,10 +340,22 @@ final class Editor {
                     ()->a.work("正在保存 "+list.get(i).name,()->write(i,false),this::retryNext),this::finish);
         }
         void finish(){
-            a.reset();
+            a.afterEdit(position);
             int ok=list.size()-errors.size(),unsupported=items.size()-list.size();
             String title="已保存 "+ok+" / "+items.size()+" 项";
             StringBuilder details=new StringBuilder();
+            if(!confirmed.isEmpty()){
+                int local=0,split=0,still=0;
+                for(int i:confirmed.keySet())if(!errors.containsKey(i))switch(confirmed.get(i)){
+                    case LOCAL:local++;break;
+                    case SPLIT:split++;break;
+                    case STILL:still++;break;
+                }
+                if(ok>local+split+still)details.append(METHODS[save]).append(" ").append(ok-local-split-still).append(" 项。\n");
+                if(split>0)details.append(split).append(" 项已写入原件时间，其他改动仅保存在拾光内。\n");
+                if(local>0)details.append(local).append(" 项仅保存在拾光内，原件未修改。\n");
+                if(still>0)details.append(still).append(" 项已另存静态 JPEG，原件未修改。\n");
+            }
             if(unsupported>0)details.append("格式不支持写入，跳过 ").append(unsupported).append(" 项。\n");
             if(!errors.isEmpty()){
                 details.append("未保存 ").append(errors.size()).append(" 项");

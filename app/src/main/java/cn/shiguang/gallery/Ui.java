@@ -92,6 +92,8 @@ abstract class Ui extends Activity {
                     case "photo":c.drawRoundRect(3,3,21,21,4,4,p);c.drawCircle(8.5f,8.5f,1.7f,p);
                         a.moveTo(4,18);a.lineTo(9,13);a.lineTo(12,16);a.lineTo(17,10);a.lineTo(21,14);break;
                     case "albums":c.drawRoundRect(2,8,22,21,3,3,p);c.drawLine(5,5,19,5,p);c.drawLine(8,2,16,2,p);break;
+                    case "calendar":c.drawRoundRect(3,5,21,21,3,3,p);c.drawLine(3,10,21,10,p);
+                        c.drawLine(8,3,8,7,p);c.drawLine(16,3,16,7,p);c.drawLine(9,15,15,15,p);break;
                     case "search":c.drawCircle(10.5f,10.5f,7.3f,p);c.drawLine(16,16,21,21,p);break;
                     case "tools":for(int x=0;x<2;x++)for(int y=0;y<2;y++)c.drawRoundRect(3+x*11,3+y*11,10+x*11,10+y*11,2,2,p);break;
                     case "plus":c.drawLine(12,4,12,20,p);c.drawLine(4,12,20,12,p);break;

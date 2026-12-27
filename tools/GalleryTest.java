@@ -21,6 +21,8 @@ import org.robolectric.annotation.*;
 import static org.junit.Assert.*;
 import java.util.*;
 import java.io.*;
+import java.time.LocalDate;
+import java.time.ZoneId;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk=35)
@@ -55,7 +57,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.3.4",Updates.current(screen));
+        assertEquals("0.3.5",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -64,9 +66,9 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.3.3",Updates.current(screen),"0.3.5"}){
+        for(String v:new String[]{"0.3.4",Updates.current(screen),"0.3.6"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.3.5"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.3.6"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
@@ -877,6 +879,75 @@ public class GalleryTest {
                 View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));
         main.root.layout(0,0,width,height);
     }
+    @Test public void calendarInputDefaultsToFirstDayAndRejectsImpossibleDates(){
+        for(String value:new String[]{"2024年","2024","２０２４ 年"})assertEquals(LocalDate.of(2024,1,1),Timeline.parse(value));
+        for(String value:new String[]{"2026年6月","2026-06","202606","2026/6"})assertEquals(LocalDate.of(2026,6,1),Timeline.parse(value));
+        for(String value:new String[]{"2024年2月29日","20240229","2024.2.29"})assertEquals(LocalDate.of(2024,2,29),Timeline.parse(value));
+        for(String value:new String[]{"","明天","0000年","2023年2月29日","20260431","2026-00","2026-13","2026年6月0日"})
+            assertNull(value,Timeline.parse(value));
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void dateJumpUsesVisibleDaysAndCalendarOrder()throws Exception{
+        Main a=gallery(55);
+        try{
+            LocalDate target=Timeline.parse("2026年6月");
+            for(int i=0;i<a.library.size();i++){
+                Media m=a.library.get(i);
+                m.time=target.plusDays(i<=20?22-i:20-i).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                m.video=i==20;
+            }
+            a.render();layoutPhone(a);
+            a.toolbar.getChildAt(a.toolbar.getChildCount()-4).performClick();
+            Dialog dialog=org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            EditText field=(EditText)dialog.getCurrentFocus();assertNotNull(field);
+            View go=byLabel(dialog.getWindow().getDecorView(),"跳转");
+            field.setText("2026年2月29日");go.performClick();assertTrue(dialog.isShowing());assertNotNull(field.getError());
+            field.setText("2026年6月");go.performClick();assertFalse(dialog.isShowing());layoutPhone(a);
+            assertEquals(40,a.grid.getFirstVisiblePosition());assertEquals(0,a.grid.getChildAt(0).getTop());
+            assertEquals(40,(int)((Main.Tiles)a.grid.getAdapter()).days.get(target.plusDays(2)));
+            assertFalse(a.jumpTo(target.plusYears(1)));assertEquals(40,a.scrollRow);
+            byLabel(a.root,"照片 54").performClick();layoutPhone(a);
+            assertTrue(a.jumpTo(target));layoutPhone(a);assertEquals(38,a.grid.getFirstVisiblePosition());
+            assertTrue(a.jumpTo(Timeline.parse("2024年")));layoutPhone(a);
+            assertTrue(a.grid.getLastVisiblePosition()>=a.grid.getCount()-2);
+            byLabel(a.root,"收藏").performClick();assertFalse(a.jumpTo(target));
+        }finally{finish(a);}
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void viewerDateEditRestoresNeighborsAfterReload()throws Exception{
+        Main a=gallery(0);
+        try{
+            ChangingProvider provider=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+            provider.count=150;a.load();settle(a);layoutPhone(a);
+            byLabel(a.root,"照片 150").performClick();layoutPhone(a);
+            a.grid.setSelectionFromTop(21,-39);layoutPhone(a);
+            assertEquals(21,a.grid.getFirstVisiblePosition());
+            Media edited=a.shown.get(60),neighbor=a.shown.get(61);
+            ((ViewGroup)a.grid.getChildAt(0)).getChildAt(0).performClick();assertTrue(a.showing);
+            Editor editor=new Editor(a,Collections.singletonList(edited));editor.form();editor.save=2;editor.day=edited.date()+86400000L;
+            editor.new Batch(editor.items,Collections.emptyMap(),true,false).start();
+            settle(a);settle(a);a.scan.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();layoutPhone(a);
+            assertFalse(a.showing);assertEquals(1,a.filter);assertEquals(edited.key,a.shown.get(0).key);
+            assertEquals(23,a.grid.getFirstVisiblePosition());assertEquals(-39,a.grid.getChildAt(0).getTop());
+            int[] first=(int[])a.grid.getAdapter().getItem(23);assertEquals(neighbor.key,a.shown.get(first[0]).key);
+            provider.count+=3;a.load();settle(a);layoutPhone(a);
+            first=(int[])a.grid.getAdapter().getItem(a.grid.getFirstVisiblePosition());
+            assertEquals(neighbor.key,a.shown.get(first[0]).key);assertEquals(-39,a.grid.getChildAt(0).getTop());
+        }finally{finish(a);}
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void albumBatchKeepsLocationEvenWhenWholeFirstRowMoves()throws Exception{
+        Main a=gallery(0);
+        try{
+            ChangingProvider provider=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+            provider.count=120;a.load();settle(a);a.navigate(1);a.album("旅行",a.library,Main.AlbumKind.FIXED);layoutPhone(a);
+            a.grid.setSelectionFromTop(15,-42);layoutPhone(a);
+            List<Media> picks=new ArrayList<>(a.shown.subList(42,45));String next=a.shown.get(45).key;
+            for(Media m:picks)a.toggle(m);layoutPhone(a);
+            Editor editor=new Editor(a,picks);editor.form();editor.save=2;editor.day=picks.get(0).date()-86400000L;
+            editor.new Batch(picks,Collections.emptyMap(),true,false).start();settle(a);settle(a);layoutPhone(a);
+            assertEquals(1,a.tab);assertEquals("旅行",a.category);assertTrue(a.selected.isEmpty());
+            assertEquals(14,a.grid.getFirstVisiblePosition());assertEquals(-42,a.grid.getChildAt(0).getTop());
+            assertEquals(next,a.shown.get(((int[])a.grid.getAdapter().getItem(15))[0]).key);
+        }finally{finish(a);}
+    }
     @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void screens()throws Exception{
         Application app=RuntimeEnvironment.getApplication();
         Main main=Robolectric.buildActivity(Main.class).create().get();
@@ -887,6 +958,10 @@ public class GalleryTest {
         m.meta.put("tags","洛阳 旅行");m.time=1700000000000L;main.library.add(m);
         main.root.setPadding(0,main.dp(46),0,main.dp(30));
         main.render();assertNotNull(main.grid);layoutPhone(main);
+        View calendar=main.toolbar.getChildAt(main.toolbar.getChildCount()-4);
+        assertEquals("跳转到日期",calendar.getContentDescription());
+        assertTrue(calendar.getWidth()>=main.dp(44));assertTrue(byLabel(main.toolbar,"拾光").getWidth()>=main.dp(55));
+        assertTrue(main.toolbar.getChildAt(main.toolbar.getChildCount()-1).getRight()<=main.toolbar.getWidth());
         assertTrue("Timeline must have space for photos",main.grid.getHeight()>main.root.getHeight()/2);
         assertTrue("Date and first photo row must be visible",main.grid.getChildCount()>=2);
         assertTrue("Bottom navigation must be on screen",main.nav.getBottom()<=main.root.getHeight()-main.root.getPaddingBottom());
@@ -894,6 +969,7 @@ public class GalleryTest {
         main.toggle(m);assertEquals(1,main.selected.size());
         main.toggle(m);main.navigate(1);main.navigate(2);layoutPhone(main);
         assertTrue("Search icons must leave room to type",main.input.getWidth()>main.root.getWidth()/2);
+        assertTrue(android.text.TextUtils.isEmpty(main.input.getHint()));
         assertTrue("Search results must have room below the field",main.results.getHeight()>main.root.getHeight()/2);
         main.navigate(3);main.navigate(0);
         Search test=new Search(main,main.library);test.find("洛阳",null);assertEquals(1,test.matches.size());

@@ -130,8 +130,13 @@ final class Metadata {
     static JSONObject readFile(Context ctx,Media m,boolean original)throws Exception{
         JSONObject q=new JSONObject();
         if(!m.video){
-            try(InputStream s=m.open(ctx,original)){readPhoto(q,new ExifInterface(s));}
-            if(m.mime.equals("image/jpeg"))try(InputStream s=m.open(ctx,original)){
+            PhotoFormat format;
+            try(BufferedInputStream s=new BufferedInputStream(m.open(ctx,original))){
+                format=PhotoFormat.detect(s);
+                if(format!=PhotoFormat.UNKNOWN)put(q,"imageMime",format.mime);
+                readPhoto(q,new ExifInterface(s));
+            }
+            if(format==PhotoFormat.JPEG)try(InputStream s=m.open(ctx,original)){
                 long off=movieOffset(s,m.size);
                 if(off>0)put(q,"motion",off);
             }
@@ -238,6 +243,11 @@ final class Metadata {
         verifyMovie(f);
     }
     enum DateWrite { KEEP, ONLY, WITH_FIELDS }
+    // 只对写入流打开之前确认的格式问题提供替代保存。权限、文件替换和回滚失败另行处理。
+    static final class UnsupportedPhoto extends IOException {
+        final boolean canSplit;
+        UnsupportedPhoto(String message,boolean canSplit){super(message);this.canSplit=canSplit;}
+    }
     static void prepare(File original,File staged,Media m,JSONObject q)throws Exception{
         prepare(original,staged,m,q,DateWrite.KEEP);
     }
@@ -250,29 +260,30 @@ final class Metadata {
                 byte[] b=new byte[(int)Math.min(65536,r.length())];r.seek(r.length()-b.length);r.readFully(b);decode(check,b);
             }
         }else{
-            if(m.mime.equals("image/jpeg")){
-                JpegTime layout=JpegTime.inspect(original);
-                if(layout.protectedImage){
-                    if(dates!=DateWrite.ONLY||!q.has("date"))
-                        throw new IOException("多帧或增益图仅支持单独修改拍摄时间，其他信息可仅保存在拾光内");
-                    put(q,"date",layout.patch(original,staged,q.getLong("date")));
-                    return true;
-                }
-            }else try(InputStream header=new FileInputStream(original)){
-                byte[] prefix=new byte[131072];int n=header.read(prefix);
-                String first=new String(prefix,0,Math.max(n,0),StandardCharsets.ISO_8859_1);
-                if(m.mime.equals("image/webp")&&first.contains("ANIM")||
-                    m.mime.equals("image/png")&&first.contains("acTL"))
-                    throw new IOException("动画图片不能安全覆盖，请选择仅保存在拾光内");
-            }
+            PhotoFormat format=PhotoFormat.detect(original);
+            if(format==PhotoFormat.UNKNOWN)throw new UnsupportedPhoto("实际图片格式不支持安全写入",false);
+            // 此字段仅用于后续系统扫描，不在写入 XMP 的 EDITABLE 白名单中。
+            put(q,"imageMime",format.mime);
+            try{
+                if(format==PhotoFormat.JPEG){
+                    JpegTime layout=JpegTime.inspect(original);
+                    if(layout.protectedImage){
+                        if(dates!=DateWrite.ONLY||!q.has("date"))
+                            throw new UnsupportedPhoto("多帧或增益图不能直接改写扩展信息",dates==DateWrite.WITH_FIELDS);
+                        put(q,"date",layout.patch(original,staged,q.getLong("date")));
+                        return true;
+                    }
+                }else format.checkStatic(original);
+            }catch(UnsupportedPhoto special){throw special;}
+            catch(IOException unsafe){throw new UnsupportedPhoto(unsafe.getMessage()==null?"图片结构不完整":unsafe.getMessage(),false);}
             long off=0;
-            if(m.mime.equals("image/jpeg"))try(InputStream in=new FileInputStream(original)){off=movieOffset(in,original.length());}
+            if(format==PhotoFormat.JPEG)try(InputStream in=new FileInputStream(original)){off=movieOffset(in,original.length());}
             ExifInterface e=new ExifInterface(staged);
             byte[] old=e.getAttributeBytes(ExifInterface.TAG_XMP);
             String x=old==null?"":new String(old,StandardCharsets.UTF_8);
             if(x.contains("hdrgm:")||x.contains("GainMap")||x.contains("HasExtendedXMP")||
                 ((x.contains("MotionPhoto")||x.contains("MicroVideo")||m.motion())&&off<=0))
-                throw new IOException("保留特殊照片原件");
+                throw new UnsupportedPhoto("特殊照片的附加内容无法安全改写",false);
             Long originalTime=captureTime(e);
             if(!q.has("date")&&originalTime!=null)put(q,"date",originalTime);
             if(!q.has("date")&&!m.inferredDate&&m.time>0)put(q,"date",m.time);
@@ -280,7 +291,7 @@ final class Metadata {
                     ||e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)==null)){
                 long date=q.getLong("date");
                 String dt=fmt(date,"yyyy:MM:dd HH:mm:ss"),offset=fmt(date,"XXX");
-                if(dates!=DateWrite.KEEP&&m.mime.equals("image/jpeg")){
+                if(dates!=DateWrite.KEEP&&format==PhotoFormat.JPEG){
                     // AndroidX can serialize these as LONG after reading a device screenshot.
                     // Use the preferred SHORT type for single values that fit without conversion loss.
                     for(String tag:new String[]{ExifInterface.TAG_IMAGE_WIDTH,ExifInterface.TAG_IMAGE_LENGTH,ExifInterface.TAG_ORIENTATION}){
@@ -312,6 +323,7 @@ final class Metadata {
             for(String k:new String[]{"model","author"})if(q.has(k)&&q.getString(k).matches("[ -~]*"))
                 e.setAttribute(k.equals("model")?ExifInterface.TAG_MODEL:ExifInterface.TAG_ARTIST,q.getString(k).isEmpty()?null:q.getString(k));
             e.setAttribute(ExifInterface.TAG_XMP,xml(q,old));e.saveAttributes();
+            if(format!=PhotoFormat.JPEG)format.checkStatic(staged);
             if(off>0){
                 long now;try(InputStream in=new FileInputStream(staged)){now=movieOffset(in,staged.length());}
                 if(now<=0||!tail(original,off).equals(tail(staged,now)))throw new IOException("动态片段未通过校验");
@@ -323,7 +335,7 @@ final class Metadata {
                 String dt=fmt(q.getLong("date"),"yyyy:MM:dd HH:mm:ss");
                 for(String tag:new String[]{ExifInterface.TAG_DATETIME_ORIGINAL,ExifInterface.TAG_DATETIME_DIGITIZED,ExifInterface.TAG_DATETIME})
                     if(!dt.equals(saved.getAttribute(tag)))throw new IOException("日期字段校验失败，已保留原图");
-                if(m.mime.equals("image/jpeg")){
+                if(format==PhotoFormat.JPEG){
                     ExifInterface source=new ExifInterface(original);
                     for(String tag:new String[]{ExifInterface.TAG_IMAGE_WIDTH,ExifInterface.TAG_IMAGE_LENGTH,ExifInterface.TAG_ORIENTATION})
                         if(source.getAttributeInt(tag,-1)!=saved.getAttributeInt(tag,-1))throw new IOException("尺寸或方向校验失败，已保留原图");
@@ -360,7 +372,13 @@ final class Metadata {
     }
     static Uri duplicate(Context c,Media m,File file,String folder,String newName)throws Exception{
         ContentResolver resolver=c.getContentResolver();ContentValues v=new ContentValues();
-        v.put("_display_name",newName);v.put("mime_type",m.mime);v.put("relative_path","DCIM/"+folder+"/");v.put("is_pending",1);
+        String mime=m.mime;
+        if(!m.video){
+            PhotoFormat format=PhotoFormat.detect(file);
+            if(format==PhotoFormat.UNKNOWN)throw new IOException("无法确认副本格式");
+            mime=format.mime;newName=format.copyName(newName);
+        }
+        v.put("_display_name",newName);v.put("mime_type",mime);v.put("relative_path","DCIM/"+folder+"/");v.put("is_pending",1);
         Uri dst=resolver.insert(m.video?MediaStore.Video.Media.getContentUri("external_primary"):MediaStore.Images.Media.getContentUri("external_primary"),v);
         if(dst==null)throw new IOException("无法新建");
         try{
@@ -379,6 +397,27 @@ final class Metadata {
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy)throws Exception{
         return edit(c,m,q,asCopy,DateWrite.KEEP);
+    }
+    // 只有用户明确选择后才把主画面转成普通 JPEG；绝不把重新编码的画面写回原件。
+    static Uri staticCopy(Context c,Media m,JSONObject q,DateWrite mode)throws Exception{
+        if(m.video||q.optBoolean("local")||q.has("overrides"))throw new IOException("请重新读取原件后再另存");
+        File plain=File.createTempFile("still-",".jpg",c.getCacheDir()),staged=null;
+        try{
+            staged=File.createTempFile("still-edit-",".jpg",c.getCacheDir());
+            Bitmap image;
+            try{image=Engine.photo(c,m,5120,16000000);}
+            catch(IOException|IllegalArgumentException e){throw new UnsupportedPhoto("无法解码静态画面",false);}
+            try(FileOutputStream out=new FileOutputStream(plain)){
+                if(android.os.Build.VERSION.SDK_INT>=34&&image.hasGainmap())image.setGainmap(null);
+                if(!image.compress(Bitmap.CompressFormat.JPEG,96,out))throw new IOException("不能生成静态照片");
+            }finally{image.recycle();}
+            q.remove("motion");
+            Media still=new Media();still.mime="image/jpeg";
+            prepare(plain,staged,still,q,mode);
+            return duplicate(c,still,staged,"拾光","SG_"+m.name);
+        }finally{
+            plain.delete();if(staged!=null)staged.delete();
+        }
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates)throws Exception{
         return edit(c,m,q,asCopy,dates,Collections.emptySet());

@@ -200,7 +200,7 @@ final class Viewer {
                 if(PhotoDates.fileCapture(a,item)!=expected)throw new IOException("原图拍摄时间已变化，请重新打开照片。");
                 if(mode==RefreshMode.NOW)modified[0]=System.currentTimeMillis();
                 if(mode==RefreshMode.CAPTURE)modified[0]=expected;
-                result[0]=PhotoDates.sync(a,item.uri,item.mime,expected,modified[0]);
+                result[0]=PhotoDates.sync(a,item.uri,item.meta.optString("imageMime",item.mime),expected,modified[0]);
             },()->{
                 String warning=result[0].warning(expected,modified[0]);
                 if(result[0].modified!=null)item.version=result[0].modified/1000L;
