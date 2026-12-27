@@ -17,7 +17,7 @@ final class Media {
     String key,name,dir,mime;
     long time,size,duration,version,expires;
     int w,h;
-    boolean video,trashed;
+    boolean video,trashed,inferredDate;
     volatile JSONObject meta=new JSONObject();
     String str(String field){return meta.optString(field,"");}
     String tags(){return str("tags");}
@@ -25,6 +25,7 @@ final class Media {
     String place(){return str("place");}
     boolean motion(){return meta.optLong("motion")>0;}
     String stamp(){return size+"@"+version;}
+    boolean needsFullFrame(){return w>0&&h>0&&Math.max(w,h)>=1.25*Math.min(w,h);}
     static String fmt(long time,String pattern){return new SimpleDateFormat(pattern,Locale.CHINA).format(new Date(time));}
     static String duration(long ms){return String.format(Locale.ROOT,"%d:%02d",ms/60000,ms/1000%60);}
     static String size(long n){return String.format(Locale.ROOT,n>1073741824?"%.2f GB":"%.1f MB",n>1073741824?n/1073741824.0:n/1048576.0);}
@@ -68,7 +69,8 @@ final class Media {
                     m.uri=ContentUris.withAppendedId(video?MediaStore.Video.Media.getContentUri(c.getString(11)):MediaStore.Images.Media.getContentUri(c.getString(11)),c.getLong(0));
                     m.key=m.uri.toString()+"#"+c.getLong(6);
                     m.name=c.isNull(1)?"未命名":c.getString(1);m.dir=c.isNull(2)?"其他":c.getString(2);m.mime=c.isNull(3)?"":c.getString(3);
-                    m.size=c.getLong(4); m.time=c.getLong(5); if(m.time<=0)m.time=c.getLong(6)*1000;
+                    m.size=c.getLong(4); m.time=c.getLong(5); m.inferredDate=m.time<=0;
+                    if(m.inferredDate)m.time=c.getLong(6)*1000;
                     m.version=c.getLong(7);m.w=c.getInt(8);m.h=c.getInt(9);m.duration=video?c.getLong(10):0;
                     if(known.containsKey(m.key))m.meta=known.get(m.key);
                     result.add(m);
@@ -112,13 +114,36 @@ final class Media {
     static final class Store extends SQLiteOpenHelper {
         static Store instance;
         static synchronized Store get(Context c){if(instance==null)instance=new Store(c.getApplicationContext());return instance;}
-        Store(Context c){super(c,"gallery.sqlite",null,1);setWriteAheadLoggingEnabled(true);}
+        Store(Context c){super(c,"gallery.sqlite",null,2);setWriteAheadLoggingEnabled(true);}
         public void onCreate(SQLiteDatabase d){
             d.execSQL("CREATE TABLE info (k TEXT PRIMARY KEY, v TEXT)");
             d.execSQL("CREATE TABLE features (k TEXT,kind TEXT,ms INTEGER,v BLOB,words TEXT, PRIMARY KEY(k,kind,ms))");
             d.execSQL("CREATE TABLE done (k TEXT,kind TEXT,stamp TEXT,PRIMARY KEY(k,kind))");
+            createFeedback(d);
         }
-        public void onUpgrade(SQLiteDatabase d,int old,int now){}
+        private void createFeedback(SQLiteDatabase d){
+            // 只保存主动反馈的查询和媒体引用，不复制照片或向量。更新原件后旧反馈不再生效。
+            d.execSQL("CREATE TABLE feedback (query TEXT,k TEXT,stamp TEXT,vote INTEGER,PRIMARY KEY(query,k))");
+        }
+        public void onUpgrade(SQLiteDatabase d,int old,int now){if(old<2)createFeedback(d);}
+        synchronized void vote(String query,Media m,int vote){
+            if(removed(m)||query.isEmpty())return;
+            if(vote==0)getWritableDatabase().delete("feedback","query=? AND k=?",new String[]{query,m.key});
+            else getWritableDatabase().execSQL("REPLACE INTO feedback VALUES (?,?,?,?)",new Object[]{query,m.key,m.stamp(),vote});
+        }
+        synchronized void resetVotes(String query){
+            getWritableDatabase().delete("feedback","query=?",new String[]{query});
+        }
+        Map<Media,Integer> votes(String query,Map<String,Media> library){
+            Map<Media,Integer> votes=new LinkedHashMap<>();
+            try(Cursor c=getReadableDatabase().rawQuery("SELECT k,stamp,vote FROM feedback WHERE query=? ORDER BY rowid DESC",new String[]{query})){
+                while(c.moveToNext()){
+                    Media m=library.get(c.getString(0));
+                    if(m!=null&&m.stamp().equals(c.getString(1)))votes.put(m,c.getInt(2));
+                }
+            }
+            return votes;
+        }
         void save(Media m){getWritableDatabase().execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,m.meta.toString()});}
         Map<String,JSONObject> allMeta(){
             Map<String,JSONObject> map=new HashMap<>();
@@ -148,11 +173,27 @@ final class Media {
             if(removed(m))return;
             getWritableDatabase().execSQL("REPLACE INTO features VALUES (?,?,?,?,?)",new Object[]{m.key,kind,ms,v,words});
         }
-        Cursor rows(String kind){return getReadableDatabase().rawQuery("SELECT k,ms,v,words FROM features WHERE kind=?",new String[]{kind});}
+        // 各通道都必须有完成标记，查询端再与当前媒体版本比对，避免搜到中断或已过期的数据。
+        Cursor rows(String kind){return getReadableDatabase().rawQuery("SELECT f.k,f.ms,f.v,f.words,d.stamp FROM features f "+
+                "JOIN done d ON d.k=f.k AND d.kind=f.kind WHERE f.kind=?",new String[]{kind});}
+        Cursor visualRows(){
+            // 按文件归并多视角，只保留一份最佳特征参与精排，避免视频帧数影响分布。
+            return getReadableDatabase().rawQuery("SELECT f.k,f.ms,f.v,d.stamp,f.kind FROM features f "+
+                    "JOIN done d ON d.k=f.k AND d.kind=f.kind WHERE f.kind IN ('visual','visualFull',?) ORDER BY f.k",new String[]{Indexer.DETAIL});
+        }
         byte[] first(Media m,String kind){
-            try(Cursor c=getReadableDatabase().rawQuery("SELECT v FROM features WHERE k=? AND kind=? ORDER BY ms LIMIT 1",new String[]{m.key,kind})){
+            try(Cursor c=getReadableDatabase().rawQuery("SELECT f.v FROM features f JOIN done d ON d.k=f.k AND d.kind=f.kind "+
+                    "WHERE f.k=? AND f.kind=? AND d.stamp=? ORDER BY f.ms LIMIT 1",new String[]{m.key,kind,m.stamp()})){
                 return c.moveToFirst()?c.getBlob(0):null;
             }
+        }
+        synchronized void clearAnalysis(){
+            SQLiteDatabase d=getWritableDatabase();
+            d.beginTransaction();
+            try{
+                d.delete("features",null,null);d.delete("done",null,null);d.delete("feedback",null,null);
+                d.setTransactionSuccessful();
+            }finally{d.endTransaction();}
         }
         void removeAnalysis(Collection<String> keys){remove(keys,false);}
         void removePermanently(Collection<String> keys){remove(keys,true);}
@@ -165,6 +206,7 @@ final class Media {
                 for(String key:keys){
                     d.delete("features","k=?",new String[]{key});
                     d.delete("done","k=?",new String[]{key});
+                    d.delete("feedback","k=?",new String[]{key});
                     if(permanent)d.delete("info","k=?",new String[]{key});
                 }
                 d.setTransactionSuccessful();

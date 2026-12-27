@@ -55,7 +55,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.2.3",Updates.current(screen));
+        assertEquals("0.3.0",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -64,16 +64,16 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.2.0",Updates.current(screen),"0.3.0"}){
+        for(String v:new String[]{"0.2.0",Updates.current(screen),"0.3.1"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.3.0"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.3.1"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
         Application app=RuntimeEnvironment.getApplication();
         File test=File.createTempFile("update",".apk");
         try(FileOutputStream s=new FileOutputStream(test)){s.write(new byte[]{1,2,3});}
-        Updates.Release r=new Updates.Release("0.3.0","",String.join("",Collections.nCopies(64,"b")),3,"");
+        Updates.Release r=new Updates.Release("0.3.1","",String.join("",Collections.nCopies(64,"b")),3,"");
         assertThrows(SecurityException.class,()->Updates.verify(app,test,r));
         assertFalse(Updates.sameApp(new android.content.pm.PackageInfo(),null,r));
     }
@@ -149,7 +149,7 @@ public class GalleryTest {
         Main main=Robolectric.buildActivity(Main.class).create().get();
         Media m=new Media();m.name="sample.jpg";m.key="named";m.dir="test";m.mime="image/jpeg";m.time=1700000000000L;
         byte[] face=new byte[]{6,3,7};
-        main.db.add(m,"face",8000,face,"");
+        main.db.add(m,"face",8000,face,"");main.db.mark(m,"face");
         main.p.edit().putString("person:"+android.util.Base64.encodeToString(face,2),"朋友").commit();
         Search s=new Search(main,Collections.singletonList(m));s.find("朋友",null);
         assertEquals(8000,s.matches.get(m).ms);assertEquals("人物",s.matches.get(m).why);
@@ -157,7 +157,7 @@ public class GalleryTest {
     @Test public void searchTranscriptWithOffset()throws Exception{
         Main main=Robolectric.buildActivity(Main.class).create().get();
         Media m=new Media();m.name="sample.mp4";m.key="clip";m.dir="test";m.video=true;m.time=1700000000000L;
-        main.db.add(m,"voice",9000,null,"今天去海边散步");
+        main.db.add(m,"voice",9000,null,"今天去海边散步");main.db.mark(m,"voice");
         Search s=new Search(main,Collections.singletonList(m));s.find("海边",null);
         assertEquals(9000,s.matches.get(m).ms);assertEquals("对白",s.matches.get(m).why);
     }
@@ -224,6 +224,134 @@ public class GalleryTest {
         }
         finish(a);
     }
+    @Test public void typeFilterDoesNotMatchEveryVideoOrHideNamedContent()throws Exception{
+        Main a=gallery(3);
+        Media picture=a.library.get(0),clip=a.library.get(1),unrelated=a.library.get(2);
+        picture.meta.put("tags","猫");clip.video=true;unrelated.video=true;
+        a.db.add(clip,"voice",9000,null,"我家有一只猫");a.db.mark(clip,"voice");
+        for(String term:new String[]{"猫 视频","猫的视频","视频 猫"}){
+            Search s=new Search(a,a.library);s.find(term,null);
+            assertEquals(Collections.singletonList(clip),s.sorted());assertTrue(s.related.isEmpty());
+            assertEquals(9000,s.matches.get(clip).ms);
+        }
+        Search only=new Search(a,a.library);only.find("视频",null);
+        assertEquals(Arrays.asList(clip,unrelated),only.sorted());
+        Search pictures=new Search(a,a.library);pictures.find("猫的照片",null);
+        assertEquals(Collections.singletonList(picture),pictures.sorted());
+        assertTrue(new Search.Query("视频会议").accepts(picture));
+        finish(a);
+    }
+    @Test public void multiTermMatchesAcrossTagsLocationOcrAndVoice()throws Exception{
+        Main a=gallery(5);
+        List<Media> list=a.library;
+        list.get(0).meta.put("tags","洛阳");
+        list.get(1).meta.put("tags","装造").put("place","洛阳");
+        list.get(2).meta.put("tags","洛阳 装造");
+        list.get(3).video=true;
+        list.get(3).meta.put("place","洛阳");
+        a.db.add(list.get(3),"voice",19000,null,"今天去做装造");
+        a.db.add(list.get(4),"ocr",0,null,"装 造 工作室，洛 阳");
+        a.db.mark(list.get(3),"voice");a.db.mark(list.get(4),"ocr");
+        Search s=new Search(a,list);s.find("洛阳 装造",null);
+        assertEquals(4,s.matches.size());assertEquals(list.get(2),s.sorted().get(0));
+        assertEquals("画面文字",s.matches.get(list.get(4)).why);
+        assertEquals("对白",s.matches.get(list.get(3)).why);
+        assertEquals(19000,s.matches.get(list.get(3)).ms);
+        assertEquals(Collections.singletonList(list.get(0)),s.sortedRelated());
+        Search phrase=new Search(a,list);phrase.find("洛阳的装造照片",null);
+        assertTrue(phrase.matches.containsKey(list.get(1)));assertFalse(phrase.matches.containsKey(list.get(3)));
+        assertEquals("abc123",Search.norm("Ａbｃ，1 2-3"));
+        finish(a);
+    }
+    private static void runVisual(Main a,Search answer,VisualRank rank){
+        try(Cursor c=a.db.visualRows()){
+            assertTrue(c.moveToFirst());
+            answer.visual(new Search.Query("猫"),null,rank,c);
+        }
+    }
+    @Test public void visualSearchDropsNoiseAndKeepsMoreThan36GoodResults()throws Exception{
+        Main a=gallery(92);
+        byte[] wanted={100,0},noise={0,100};
+        VisualRank rank=new VisualRank(wanted,wanted,noise);
+        for(Media m:a.library){a.db.add(m,"visual",0,noise,null);a.db.mark(m,"visual");}
+        Search empty=new Search(a,a.library);runVisual(a,empty,rank);
+        assertTrue(empty.matches.isEmpty());assertTrue(empty.related.isEmpty());
+        for(int i=0;i<42;i++)a.db.add(a.library.get(i),"visual",0,wanted,null);
+        Media m=a.library.get(42);m.video=true;
+        a.db.add(m,"visualFull",4000,noise,null);
+        a.db.add(m,"visualFull",8000,wanted,null);a.db.mark(m,"visualFull");
+        a.db.add(a.library.get(43),"visualFull",0,wanted,null); // Interrupted before marking.
+        a.db.add(a.library.get(44),"visual",0,wanted,null);a.library.get(44).version++;
+        Search many=new Search(a,a.library);runVisual(a,many,rank);
+        assertEquals(43,many.matches.size());
+        assertEquals(8000,many.matches.get(m).ms);assertTrue(many.related.isEmpty());
+        finish(a);
+    }
+    @Test public void lowScoringCandidatesCanBeExpandedAndCollapsed()throws Exception{
+        Main a=gallery(2);Media m=a.library.get(0);
+        a.db.add(m,"visual",0,new byte[]{14,99,0},null);a.db.mark(m,"visual");
+        byte[] wanted={100,0,0},neutral={0,0,100};
+        Search answer=new Search(a,a.library);
+        runVisual(a,answer,new VisualRank(wanted,wanted,neutral));
+        assertTrue(answer.matches.isEmpty());assertEquals(Collections.singletonList(m),answer.sortedRelated());
+        a.navigate(2);a.displayResults(answer);
+        assertNull(a.grid);
+        ((ViewGroup)a.results.getChildAt(0)).getChildAt(1).performClick();
+        assertTrue(answer.expanded);assertEquals(Collections.singletonList(m),a.shown);
+        ((ViewGroup)a.results.getChildAt(0)).getChildAt(1).performClick();
+        assertTrue(a.shown.isEmpty());assertFalse(answer.expanded);finish(a);
+    }
+    @Test public void similarImagesKeepSimilarityOrder()throws Exception{
+        Main a=gallery(3);Search answer=new Search(a,a.library);
+        answer.hit(a.library.get(2),.92,"画面",0);
+        answer.hit(a.library.get(0),.82,"画面",0);
+        a.showSimilar(answer);layoutPhone(a);
+        assertEquals(answer.sorted(),a.shown);
+        assertEquals(1,a.grid.getCount());a.onBackPressed();assertNull(a.similar);
+        finish(a);
+    }
+    @Test public void similarUsesFullFrameButNotStaleOrPartialVectors()throws Exception{
+        Main a=gallery(3);Media source=a.library.get(0),target=a.library.get(1),unfinished=a.library.get(2);
+        a.db.add(source,"visual",0,new byte[]{1,0},null);a.db.mark(source,"visual");
+        a.db.add(source,"visualFull",0,new byte[]{0,1},null);a.db.mark(source,"visualFull");
+        a.db.add(target,"visual",0,new byte[]{0,1},null);a.db.mark(target,"visual");
+        a.db.add(unfinished,"visual",0,new byte[]{1,0},null);
+        Search s=new Search(a,a.library);s.find("",source);
+        assertEquals(Collections.singletonList(target),s.sorted());
+        source.version++;Search stale=new Search(a,a.library);stale.find("",source);
+        assertTrue(stale.matches.isEmpty());assertFalse(stale.hint.isEmpty());finish(a);
+    }
+    @Test public void legacyIndexBackfillsOnlyNonSquareItemsAndKeepsPriorResults()throws Exception{
+        Media.Store db=Media.Store.get(RuntimeEnvironment.getApplication());
+        Media square=example(0),portrait=example(1),landscape=example(2);
+        square.w=square.h=1000;portrait.w=1080;portrait.h=2400;landscape.w=1920;landscape.h=1080;
+        List<Media> library=Arrays.asList(square,portrait,landscape);
+        for(Media m:library){db.add(m,"visual",0,new byte[]{1,2},null);db.mark(m,"visual");}
+        db.mark(landscape,"visualFull");
+        Indexer.Progress p=new Indexer.Progress(library,db);
+        assertEquals(Collections.singletonList(portrait),p.pending.get(0));
+        assertTrue(p.rows[0].contains("3 / 3"));assertTrue(p.rows[0].contains("完整画面 1"));
+        db.begin(portrait,"visualFull");assertNotNull(db.first(portrait,"visual"));
+        db.mark(portrait,"visualFull");p.finishExtra(portrait,true);
+        assertFalse(p.rows[0].contains("完整画面"));assertTrue(p.rows[0].contains("3 / 3"));
+        assertTrue(new Indexer.Progress(library,db).pending.get(0).isEmpty());
+    }
+    @Test public void clearIndexKeepsManualTagsAlbumsAndFavorites()throws Exception{
+        Main a=gallery(1);Media m=a.library.get(0);m.meta.put("tags","人工标签");a.db.save(m);
+        a.db.add(m,"visualFull",0,new byte[]{1,2},null);a.db.mark(m,"visualFull");
+        a.p.edit().putString("person:old","旧版姓名").putBoolean("fav:"+m.key,true)
+            .putStringSet("album:A",Collections.singleton(m.key)).apply();
+        a.confirmClearIndex();
+        AlertDialog confirm=ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(Shadows.shadowOf(confirm).getMessage().toString().contains("姓名"));
+        confirm.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        a.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("人工标签",a.db.allMeta().get(m.key).getString("tags"));
+        assertTrue(a.fav(m));assertTrue(a.p.getStringSet("album:A",null).contains(m.key));
+        assertFalse(a.p.contains("person:old"));assertNull(a.db.first(m,"visualFull"));assertTrue(a.db.done("visualFull").isEmpty());
+        finish(a);
+    }
     @Test public void searchViewerBackKeepsResultsAndQuery()throws Exception{
         Main a=gallery(65);a.navigate(2);a.input.setText("test");a.ui.removeCallbacks(a.delayed);
         Search answer=new Search(a,a.library);
@@ -235,6 +363,144 @@ public class GalleryTest {
         assertSame(grid,a.grid);assertEquals(id,a.queryId);assertEquals(top,a.grid.getFirstVisiblePosition());
         assertEquals("test",a.input.getText().toString());assertEquals(4000,a.hits.get(m).ms);
         assertEquals(View.VISIBLE,a.results.getVisibility());finish(a);
+    }
+    @Test public void relativeDatesAreCalendarRangesAndRetainUncertainImports()throws Exception{
+        java.time.LocalDate today=java.time.LocalDate.of(2026,1,1);
+        java.time.ZoneId zone=java.time.ZoneId.systemDefault();
+        Media item=example(0);item.meta.put("place","洛阳 · 古城");
+        Search.Query q=new Search.Query("去年夏天在洛阳穿汉服的照片",Collections.singletonList(item),today);
+        assertEquals(Arrays.asList("洛阳","汉服"),q.terms);
+        assertEquals("汉服",q.intent.scene);assertEquals("洛阳",q.intent.place);
+        assertEquals(java.time.LocalDate.of(2025,6,1).atStartOfDay(zone).toInstant().toEpochMilli(),q.intent.from);
+        item.time=q.intent.until-1;assertTrue(q.accepts(item));item.time++;assertFalse(q.accepts(item));
+        item.inferredDate=true;assertTrue(q.accepts(item));item.video=true;assertFalse(q.accepts(item));
+        assertEquals(java.time.LocalDate.of(2025,12,1).atStartOfDay(zone).toInstant().toEpochMilli(),
+                new Search.Query("上个月的照片",Collections.emptyList(),today).intent.from);
+        assertFalse(new Search.Query("2025-02-29").intent.dated());
+        assertTrue(new Search.Query("2024年2月29日").intent.dated());
+        assertEquals("北京工业大学",new Search.Query("北京工业大学").intent.scene);
+    }
+    @Test public void datedSearchFiltersKnownMismatchesAndKeepsUnknownAsRelated()throws Exception{
+        Main a=gallery(4);Media first=a.library.get(0),unknown=a.library.get(1),wrong=a.library.get(2),other=a.library.get(3);
+        for(Media m:a.library){m.meta.put("tags","汉服").put("place","洛阳");m.time=new Search.Query("2025年7月").intent.from;}
+        unknown.inferredDate=true;wrong.time=new Search.Query("2024年7月").intent.from;other.meta.put("place","北京");
+        Search s=new Search(a,a.library);s.find("2025年夏天在洛阳穿汉服的照片",null);
+        assertEquals(Collections.singletonList(first),s.sorted());assertTrue(s.related.containsKey(unknown));
+        assertFalse(s.related.containsKey(wrong));assertFalse(s.matches.containsKey(other));
+        Search date=new Search(a,a.library);date.find("2024年7月的照片",null);assertEquals(Collections.singletonList(wrong),date.sorted());
+        finish(a);
+    }
+    @Test public void aliasesAreSecondaryAndDoNotOverrideDirectLabels()throws Exception{
+        Main a=gallery(3);a.library.get(0).meta.put("tags","猫");a.library.get(1).meta.put("tags","小猫");a.library.get(2).meta.put("tags","熊猫");
+        Search s=new Search(a,a.library);s.find("小猫",null);
+        assertEquals(Collections.singletonList(a.library.get(1)),s.sorted());assertEquals(Collections.singletonList(a.library.get(0)),s.sortedRelated());
+        finish(a);
+    }
+    @Test public void ocrTilesAndVoiceRespectChannelStampAndCompletion()throws Exception{
+        Main a=gallery(5);Media shot=a.library.get(0),clip=a.library.get(1),stale=a.library.get(2),partial=a.library.get(3);
+        a.library.get(4).meta.put("tags","取件码");clip.video=true;
+        a.db.add(shot,Indexer.STRIPS,2,null,"取 件 码");a.db.mark(shot,Indexer.STRIPS);
+        a.db.add(clip,"voice",18000,null,"取件码");a.db.mark(clip,"voice");
+        a.db.add(stale,"ocr",0,null,"取件码");a.db.mark(stale,"ocr");stale.version++;
+        a.db.add(partial,Indexer.STRIPS,1,null,"取件码");
+        Search o=new Search(a,a.library);o.find("截图：取件码",null);assertEquals(Collections.singletonList(shot),o.sorted());
+        assertEquals(0,o.matches.get(shot).ms);
+        Search v=new Search(a,a.library);v.find("对白里的取件码",null);assertEquals(Collections.singletonList(clip),v.sorted());
+        assertEquals(18000,v.matches.get(clip).ms);clip.size++;
+        Search all=new Search(a,a.library);all.find("取件码",null);assertEquals(Arrays.asList(a.library.get(4),shot),all.sorted());finish(a);
+    }
+    @Test public void supplementsHaveIndependentProgressAndBoundedOverlappingRegions(){
+        Media.Store db=Media.Store.get(RuntimeEnvironment.getApplication());
+        Media large=example(1),small=example(2),video=example(3);large.w=1080;large.h=5760;small.w=small.h=160;video.video=true;video.duration=2400;
+        List<Media> list=Arrays.asList(large,small,video);db.mark(large,"visual");db.mark(large,"visualFull");
+        Indexer.Progress p=new Indexer.Progress(list,db);assertEquals(Arrays.asList(large,video),p.pending.get(4));
+        assertEquals(Collections.singletonList(large),p.pending.get(5));assertFalse(p.pending.get(0).contains(large));
+        db.mark(large,Indexer.DETAIL);assertEquals(Collections.singletonList(video),new Indexer.Progress(list,db).pending.get(4));
+        assertEquals(4,IndexViews.crops(1000,1000,false).size());
+        for(int[] dims:new int[][]{{1200,5500},{5800,900},{300,6144},{1200,2000}}){
+            for(boolean text:new boolean[]{true,false}){
+                List<android.graphics.Rect> slices=IndexViews.crops(dims[0],dims[1],text);
+                assertTrue(slices.size()<=(text?12:4));int end=0;
+                for(android.graphics.Rect r:slices){
+                    assertTrue(new android.graphics.Rect(0,0,dims[0],dims[1]).contains(r));
+                    if(text)assertTrue((dims[0]>dims[1]?r.left:r.top)<=end);
+                    end=dims[0]>dims[1]?r.right:r.bottom;
+                }
+                assertEquals(Math.max(dims[0],dims[1]),end);
+            }
+        }
+    }
+    @Test public void videoSupplementAndNearDuplicatePolicy(){
+        assertEquals(1200,IndexViews.start(2400,true));assertEquals(0,IndexViews.start(2400,false));
+        for(long duration:new long[]{2500,5000,35000,150001,299999,7200000}){
+            int frames=0;for(long ms=IndexViews.start(duration,true);ms<duration;ms+=IndexViews.step(duration,true))frames++;
+            assertTrue(frames>0&&frames<=30);
+        }
+        int[] black=new int[256],other=new int[256];Arrays.fill(other,0xffffff);
+        assertFalse(IndexViews.duplicate(null,black));assertTrue(IndexViews.duplicate(black,black));assertFalse(IndexViews.duplicate(black,other));
+    }
+    @Test public void localEvidenceAndVideoTimeAreFoldedOnce()throws Exception{
+        Main a=gallery(3);Media image=a.library.get(0),clip=a.library.get(1),incomplete=a.library.get(2);clip.video=true;
+        byte[] wanted={100,0},noise={0,100};VisualRank rank=new VisualRank(wanted,wanted,noise);
+        for(Media m:a.library){a.db.add(m,"visual",0,noise,null);a.db.mark(m,"visual");a.db.add(m,Indexer.DETAIL,1,wanted,null);}
+        a.db.mark(image,Indexer.DETAIL);a.db.add(clip,Indexer.DETAIL,1,noise,null);a.db.add(clip,Indexer.DETAIL,2500,wanted,null);a.db.mark(clip,Indexer.DETAIL);
+        Search s=new Search(a,a.library);runVisual(a,s,rank);assertEquals(2,s.matches.size());assertFalse(s.matches.containsKey(incomplete));
+        assertEquals("局部画面",s.matches.get(image).why);assertEquals(0,s.matches.get(image).ms);assertEquals(2500,s.matches.get(clip).ms);
+        finish(a);
+    }
+    @Test public void oneOutlierCannotForceTheCutoffAndWeakLibrariesCanReturnNothing(){
+        double[] scores=new double[100];Arrays.fill(scores,.10);scores[99]=.34;scores[98]=.25;scores[97]=.24;scores[96]=.22;
+        VisualRank.Cutoffs c=new VisualRank.Cutoffs(scores,false);assertTrue(c.strong<=.22);assertTrue(c.related<c.strong);
+        Arrays.fill(scores,.11);c=new VisualRank.Cutoffs(scores,false);assertFalse(c.clustered);assertTrue(c.related>.11);
+        List<byte[]> group=Collections.nCopies(8,new byte[]{10,0});assertEquals(0,new VisualRank.Refine(c,group).adjustment(group.get(0)),0);
+        Arrays.fill(scores,92,100,.22);c=new VisualRank.Cutoffs(scores,false);assertTrue(c.clustered);
+        VisualRank.Refine r=new VisualRank.Refine(c,group);assertTrue(r.adjustment(group.get(0))>0);assertTrue(r.adjustment(new byte[]{0,10})<0);
+    }
+    @Test public void feedbackIsReversibleQueryScopedAndClearedWithAnalysis()throws Exception{
+        Main a=gallery(2);Media m=a.library.get(0),other=a.library.get(1);m.meta.put("tags","汉服");other.meta.put("tags","汉服");
+        Search s=new Search(a,a.library);s.find("汉服",null);a.db.vote(s.feedbackKey,m,-1);a.db.vote(s.feedbackKey,other,1);
+        Search hidden=new Search(a,a.library);hidden.find("汉服",null);assertEquals(Collections.singletonList(other),hidden.sorted());
+        assertFalse(hidden.related.containsKey(m));assertEquals("已标相关",hidden.matches.get(other).why);
+        Search another=new Search(a,a.library);another.find("汉服 照片",null);assertEquals(2,another.matches.size());
+        a.navigate(2);a.displayResults(hidden);assertTrue(((TextView)a.results.getChildAt(1)).getText().toString().contains("重置"));
+        a.db.resetVotes(s.feedbackKey);Search reset=new Search(a,a.library);reset.find("汉服",null);assertEquals(2,reset.matches.size());
+        a.db.vote(s.feedbackKey,m,-1);m.version++;Search fresh=new Search(a,a.library);fresh.find("汉服",null);assertEquals(2,fresh.matches.size());
+        a.db.vote(s.feedbackKey,m,-1);a.db.clearAnalysis();Search clean=new Search(a,a.library);clean.find("汉服",null);assertTrue(clean.votes.isEmpty());
+        finish(a);
+    }
+    @Test public void feedbackReranksSimilarCandidatesInBothDirections(){
+        Media m=example(1);Search.Candidate c=new Search.Candidate(m);c.offer(.15,0,false,new byte[]{100,0});
+        Search.Feedback f=new Search.Feedback(Collections.singletonMap(m,1),Collections.singletonList(c));
+        assertTrue(f.adjustment(new byte[]{99,1})>0);assertEquals(0,f.adjustment(new byte[]{0,99}),0);
+        f=new Search.Feedback(Collections.singletonMap(m,-1),Collections.singletonList(c));assertTrue(f.adjustment(new byte[]{99,1})<0);
+    }
+    @Test public void databaseUpgradeKeepsOldVectorsAndMetadata()throws Exception{
+        Application app=RuntimeEnvironment.getApplication();Media.Store store=Media.Store.get(app);
+        Media m=example(15);m.meta.put("tags","保留");store.save(m);
+        store.add(m,"visual",0,new byte[]{1,2},null);store.mark(m,"visual");
+        // 在隔离的 Robolectric 数据库里模拟 v1，重开时应仅加反馈表。
+        android.database.sqlite.SQLiteDatabase d=store.getWritableDatabase();
+        d.execSQL("DROP TABLE feedback");d.setVersion(1);store.close();Media.Store.instance=null;
+        store=Media.Store.get(app);assertArrayEquals(new byte[]{1,2},store.first(m,"visual"));
+        assertEquals("保留",store.allMeta().get(m.key).optString("tags"));
+        store.vote("猫",m,-1);assertEquals(1,store.votes("猫",Collections.singletonMap(m.key,m)).size());
+        store.removeAnalysis(Collections.singleton(m.key));assertTrue(store.votes("猫",Collections.singletonMap(m.key,m)).isEmpty());
+    }
+    @Test public void imageOutranksIncidentalOcrButPreservesSearchableScreenshot()throws Exception{
+        Main a=gallery(3);Media photo=a.library.get(0),shot=a.library.get(1),label=a.library.get(2);
+        label.meta.put("tags","猫");a.db.add(shot,"ocr",0,null,"明天买猫粮");a.db.mark(shot,"ocr");
+        Search s=new Search(a,a.library);s.keywords(new Search.Query("猫"));
+        byte[] yes={20,98,0},query={100,0,0},neutral={0,0,100};
+        a.db.add(photo,"visual",0,yes,null);a.db.mark(photo,"visual");
+        runVisual(a,s,new VisualRank(query,query,neutral));
+        assertEquals(Arrays.asList(label,photo,shot),s.sorted());
+        finish(a);
+    }
+    @Test public void staleSearchNeverStartsInferenceOrPublishes()throws Exception{
+        Main a=gallery(1);Media m=a.library.get(0);m.name="取件码";
+        Search answer=new Search(a,a.library);
+        try{answer.typed("取件码",a.queryId+1,null);}catch(Exception e){throw new AssertionError(e);}
+        assertTrue(answer.matches.isEmpty());assertTrue(answer.hint.isEmpty());finish(a);
     }
     @Test public void progressCountsEligibleAndUpToDateOnly(){
         Media.Store db=Media.Store.get(RuntimeEnvironment.getApplication());

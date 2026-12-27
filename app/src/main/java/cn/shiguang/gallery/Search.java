@@ -1,89 +1,345 @@
 package cn.shiguang.gallery;
 
 import android.database.Cursor;
+import java.text.Normalizer;
+import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.regex.Pattern;
 import static cn.shiguang.gallery.Media.*;
 
 final class Search {
-    static class Hit{
-        double score;String why;long ms;
+    static final class Hit{
+        final double score;
+        final String why;
+        final long ms;
         Hit(double s,String w,long t){score=s;why=w;ms=t;}
     }
     String hint="";
-    Map<Media,Hit> matches=new LinkedHashMap<>();
-    Map<String,Media> media=new LinkedHashMap<>();
-    Main a;
+    boolean expanded;
+    final Map<Media,Hit> matches=new LinkedHashMap<>(),related=new LinkedHashMap<>();
+    private final Map<String,Media> media=new LinkedHashMap<>();
+    private final Main a;
+    private int runId=-1;
+    private boolean superseded(){return runId>=0&&(runId!=a.queryId||Thread.currentThread().isInterrupted());}
+    String feedbackKey="";
+    Map<Media,Integer> votes=Collections.emptyMap();
+    private final Set<Media> uncertain=new HashSet<>();
+    private final Map<Media,Double> coverage=new HashMap<>();
     Search(Main context,List<Media> items){a=context;for(Media m:items)media.put(m.key,m);}
+
     void hit(Media m,double score,String why,long ms){
         if(!matches.containsKey(m)||matches.get(m).score<score)matches.put(m,new Hit(score,why,ms));
+        related.remove(m);
     }
-    List<Media> sorted(){List<Media> r=new ArrayList<>(matches.keySet());r.sort((x,y)->Double.compare(matches.get(y).score,matches.get(x).score));return r;}
-    static String norm(String text){return text.toLowerCase(Locale.ROOT).replaceAll("[\\s，,、]+","");}
-    void find(String term,Media example)throws Exception{
-        Set<String> tokens=split(term.toLowerCase(Locale.ROOT));
-        String simple=norm(term);
-        boolean lookingForVideo=simple.contains("视频"),lookingForPhoto=simple.contains("照片");
-        Map<Media,Double> boosts=new HashMap<>();
-        if(example==null){
-            Map<Media,String> autoNames=new HashMap<>();
-            Map<String,byte[]> persons=new LinkedHashMap<>();
-            for(Map.Entry<String,?> entry:a.p.getAll().entrySet())if(entry.getKey().startsWith("person:")){
-                String name=String.valueOf(entry.getValue()).trim();
-                if(!name.isEmpty()&&(norm(name).contains(simple)||simple.contains(norm(name))))
-                    persons.put(name,android.util.Base64.decode(entry.getKey().substring(7),2));
+    private void suggest(Media m,double score,String why,long ms){
+        if(!matches.containsKey(m)&&(!related.containsKey(m)||related.get(m).score<score))
+            related.put(m,new Hit(score,why,ms));
+    }
+    private static List<Media> ranked(Map<Media,Hit> hits){
+        List<Media> r=new ArrayList<>(hits.keySet());
+        r.sort((x,y)->Double.compare(hits.get(y).score,hits.get(x).score));return r;
+    }
+    List<Media> sorted(){return ranked(matches);}
+    List<Media> sortedRelated(){return ranked(related);}
+
+    private static final Pattern SEP=Pattern.compile("[\\s\\p{Z}\\p{P}]+");
+    private static final Pattern LINK=Pattern.compile("(?<=[\\u3400-\\u9fff]{2})的(?=[\\u3400-\\u9fff]{2})");
+    static String norm(String text){
+        if(text==null||text.isEmpty())return "";
+        return SEP.matcher(Normalizer.normalize(text,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)).replaceAll("");
+    }
+    static final class Query {
+        final String phrase,compact;
+        final List<String> terms=new ArrayList<>();
+        final boolean photos,videos,numeric;
+        final SearchIntent intent;
+        final String[] aliases;
+        Query(String input){this(input,Collections.emptyList(),java.time.LocalDate.now());}
+        Query(String input,Collection<Media> library,java.time.LocalDate today){
+            Set<String> words=split(Normalizer.normalize(input,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT));
+            boolean p=words.contains("照片")||words.contains("图片"),v=words.contains("视频");
+            words.removeAll(Arrays.asList("照片","图片","视频"));
+            String text=join(words);
+            if(text.endsWith("照片")||text.endsWith("图片")||text.endsWith("视频")){
+                if(text.endsWith("视频"))v=true;else p=true;
+                text=text.substring(0,text.length()-2).trim();
             }
-            if(!persons.isEmpty())try(Cursor c=a.db.rows("face")){
+            if((p||v)&&text.endsWith("的"))text=text.substring(0,text.length()-1).trim();
+            photos=p;videos=v;
+            intent=new SearchIntent(text,library,today);
+            phrase=intent.content;compact=norm(phrase);aliases=SearchIntent.aliases(compact);
+            numeric=compact.matches("[0-9]+");
+            text=intent.place.isEmpty()?phrase:intent.place+" "+intent.scene;
+            // Keep the original sentence for CLIP, but allow "洛阳的汉服" to span place and tags.
+            for(String token:split(LINK.matcher(text).replaceAll(" "))){
+                String t=norm(token);
+                if(!t.isEmpty()&&!terms.contains(t))terms.add(t);
+            }
+        }
+        boolean accepts(Media m){
+            if(photos!=videos&&m.video!=videos)return false;
+            if(intent.channel.equals("voice")&&!m.video)return false;
+            if(!intent.dated())return true;
+            // 只有系统添加时间时它可能是微信收图日期，不能据此硬排除。
+            return intent.within(m)||!terms.isEmpty()&&intent.missingDate(m);
+        }
+        boolean typeOnly(){return terms.isEmpty()&&(photos||videos);}
+        BitSet found(String field){
+            BitSet seen=new BitSet();
+            for(int i=0;i<terms.size();i++)if(field.contains(terms.get(i)))seen.set(i);
+            return seen;
+        }
+    }
+
+    /** Keep timestamps for transcript and OCR hits, even if a different field supplies a term. */
+    private static final class Evidence {
+        final BitSet fields=new BitSet();
+        final BitSet all=new BitSet();
+        int bestCount;
+        long ms;
+        String reason="部分匹配";
+        void add(BitSet terms,String source,long at){
+            all.or(terms);
+            if(terms.cardinality()>bestCount){
+                bestCount=terms.cardinality();ms=at;reason=source;
+            }
+        }
+    }
+
+    void keywords(Query q){
+        int count=q.terms.size();
+        Map<Media,Evidence> found=new LinkedHashMap<>();
+        SimpleDateFormat date=q.compact.matches(".*[0-9].*")?new SimpleDateFormat("yyyy年M月d日 yyyyMMdd",Locale.CHINA):null;
+        for(Media m:media.values()){
+            if(superseded())return;
+            if(!q.accepts(m))continue;
+            if(count==0&&q.intent.dated()){hit(m,4,q.intent.missingDate(m)?"添加日期":"日期",0);continue;}
+            if(q.typeOnly()){hit(m,4,m.video?"视频":"照片",0);continue;}
+            if(count==0)continue;
+            Evidence e=new Evidence();found.put(m,e);
+            if(!q.intent.channel.isEmpty())continue;
+            Set<String> labels=new LinkedHashSet<>();
+            for(String t:split(m.tags()+" "+m.str("people")))labels.add(norm(t));
+            BitSet tags=q.found(join(labels)),places=q.found(norm(m.place()));
+            String info=String.join(" ",date==null?"":date.format(new Date(m.date())),norm(m.name),norm(m.dir),
+                norm(m.str("note")),norm(m.str("title")),norm(m.str("model")),norm(m.str("author")));
+            e.fields.or(tags);e.fields.or(places);e.fields.or(q.found(info));
+            e.all.or(e.fields);
+            if(e.fields.isEmpty()&&q.aliases.length>0){
+                for(String alias:q.aliases)if(labels.contains(alias)){
+                    suggest(m,1.65,"相近标签",0);coverage.put(m,.6);break;
+                }
+            }
+            if(e.fields.cardinality()==count){
+                boolean label=tags.cardinality()==count,place=places.cardinality()==count;
+                boolean exact=label&&labels.contains(q.compact);
+                double infoScore=q.intent.textFirst||q.numeric?4.5:2.65;
+                hit(m,exact?6:label?5:place?4.8:infoScore,label?"标签":place?"地点":"信息",0);
+            }
+        }
+        if(found.isEmpty()||superseded())return;
+        if(q.intent.channel.isEmpty()&&Indexer.hasNames(a.p))namedFaces(q,found);
+        for(String kind:new String[]{"ocr",Indexer.STRIPS,"voice"}){
+            if(!q.intent.channel.isEmpty()&&q.intent.channel.equals("voice")!=kind.equals("voice"))continue;
+            try(Cursor c=a.db.rows(kind)){
                 while(c.moveToNext()){
-                    Media item=media.get(c.getString(0));if(item==null)continue;
-                    byte[] vector=c.getBlob(2);
-                    for(Map.Entry<String,byte[]> person:persons.entrySet())if(Engine.sim(vector,person.getValue())>.47){
-                        autoNames.put(item,autoNames.getOrDefault(item,"")+" "+person.getKey());
-                        hit(item,2.1,"人物",c.getLong(1));
+                    if(superseded())return;
+                    Media m=media.get(c.getString(0));Evidence e=found.get(m);
+                    if(e==null||!m.stamp().equals(c.getString(4)))continue;
+                    String text=norm(c.getString(3));BitSet present=q.found(text);
+                    if(present.isEmpty())continue;
+                    String source=kind.equals("voice")?"对白":"画面文字";
+                    long ms=m.video?c.getLong(1):0;e.add(present,source,ms);
+                    if(present.cardinality()==count){
+                        // 搜「猫」时，聊天截图里恰好出现一个猫字不应盖过真实画面。
+                        boolean literal=q.intent.textFirst||q.numeric||q.compact.length()>=4;
+                        hit(m,(literal?4:2.5)-(text.contains(q.compact)?0:.2),source,ms);
+                    }else{
+                        present.or(e.fields);
+                        if(present.cardinality()==count)hit(m,3.6,source,ms);
                     }
                 }
             }
-            for(Media m:media.values()){
-                if(lookingForVideo&&!m.video||lookingForPhoto&&m.video)continue;
-                String labels=m.tags()+" "+m.str("people")+autoNames.getOrDefault(m,"");
-                String record=(labels+" "+m.place()+" "+fmt(m.date(),"yyyy年M月d日 yyyy-MM-dd")+" "+m.name+" "+m.dir+
-                        " "+m.str("note")+" "+m.str("title")+" "+m.str("model")+" "+m.str("author")+" "+(m.video?"视频":"照片")).toLowerCase(Locale.ROOT);
-                int n=0;for(String t:tokens)if(record.contains(t))n++;
-                double boost=0;
-                for(String label:split(labels+" "+m.place()))if(simple.contains(norm(label)))boost+=.11;
-                if(n>0){
-                    Hit previous=matches.get(m);
-                    hit(m,(n==tokens.size()?4:1)+n*.2,previous!=null?"人物":norm(labels).contains(simple)?"标签":m.place().contains(term)?"地点":"信息",previous==null?0:previous.ms);
-                }
-                boosts.put(m,Math.min(.6,boost));
+        }
+        for(Map.Entry<Media,Evidence> row:found.entrySet()){
+            Media m=row.getKey();Evidence e=row.getValue();
+            // 地点也可能来自标签或截图正文，要在所有通道都查完后判断是否缺失。
+            boolean missingDate=q.intent.dated()&&q.intent.missingDate(m);
+            boolean missingPlace=!q.intent.place.isEmpty()&&!e.all.get(0);
+            if(missingDate||missingPlace)uncertain.add(m);
+            int covered=e.all.cardinality();
+            if(covered==count&&!matches.containsKey(m))hit(m,3.2,e.reason,e.ms);
+            else if(covered>0&&covered<count){
+                double fraction=covered/(double)count;coverage.put(m,fraction);
+                suggest(m,1+fraction,"部分匹配",e.ms);
             }
-            for(String kind:new String[]{"ocr","voice"})try(Cursor c=a.db.rows(kind)){
-                while(c.moveToNext()){
-                    Media m=media.get(c.getString(0));if(m==null||!boosts.containsKey(m))continue;
-                    if(simple.length()>0&&norm(c.getString(3)).contains(simple))hit(m,3,kind.equals("ocr")?"画面文字":"对白",c.getLong(1));
+        }
+    }
+    private void namedFaces(Query q,Map<Media,Evidence> found){
+        Map<String,byte[]> persons=new LinkedHashMap<>();
+        for(Map.Entry<String,?> entry:a.p.getAll().entrySet())if(entry.getKey().startsWith("person:")){
+            String name=norm(String.valueOf(entry.getValue()));
+            if(!name.isEmpty()&&!q.found(name).isEmpty())
+                persons.put(name,android.util.Base64.decode(entry.getKey().substring(7),2));
+        }
+        if(persons.isEmpty())return;
+        try(Cursor c=a.db.rows("face")){
+            while(c.moveToNext()){
+                if(superseded())return;
+                Media m=media.get(c.getString(0));Evidence e=found.get(m);
+                if(e==null||!m.stamp().equals(c.getString(4)))continue;
+                byte[] vector=c.getBlob(2);
+                for(Map.Entry<String,byte[]> person:persons.entrySet())if(Engine.sim(vector,person.getValue())>.47){
+                    BitSet names=q.found(person.getKey());e.fields.or(names);
+                    e.add(names,"人物",c.getLong(1));
+                    if(e.fields.cardinality()==q.terms.size())hit(m,4.2,"人物",c.getLong(1));
                 }
             }
         }
-        try(Cursor c=a.db.rows("visual")){
-            if(!c.moveToFirst()){hint="暂未分析画面 · 可在工具中建立索引";return;}
-            byte[] q;
-            try(Engine engine=new Engine(a)){
-                q=example!=null?a.db.first(example,"visual"):engine.text(term);
-            }
-            if(q==null){hint="请先分析这张照片";return;}
-            Map<Media,Hit> semantic=new HashMap<>();
-            do{
-                Media m=media.get(c.getString(0));if(m==null||m==example||example==null&&!boosts.containsKey(m))continue;
-                double score=Engine.sim(q,c.getBlob(2));
-                if(!semantic.containsKey(m)||semantic.get(m).score<score)semantic.put(m,new Hit(score,"画面",c.getLong(1)));
-            }while(c.moveToNext());
-            List<Media> order=new ArrayList<>(semantic.keySet());
-            order.sort((x,y)->Double.compare(semantic.get(y).score+boosts.getOrDefault(y,0d),semantic.get(x).score+boosts.getOrDefault(x,0d)));
-            for(int i=0;i<Math.min(36,order.size());i++){
-                Media m=order.get(i);Hit h=semantic.get(m);
-                double extra=boosts.getOrDefault(m,0d);
-                if(h.score<(example!=null?.44:.29)&&extra==0&&i>5)continue;
-                hit(m,h.score+extra,extra>0?"相关":"画面",h.ms);
+    }
+
+    // 仅由搜索页的串行线程调用。快速连续输入时旧任务直接结束，不阻塞下一条查询。
+    void typed(String term,int id,Engine engine)throws Exception{
+        runId=id;find(term,null,engine);
+    }
+    void find(String term,Media example)throws Exception{find(term,example,null);}
+    private void find(String term,Media example,Engine shared)throws Exception{
+        Query q=new Query(term,media.values(),java.time.LocalDate.now());
+        if(example==null){
+            keywords(q);
+            if(superseded())return;
+            if(!q.terms.isEmpty()){
+                // 保留词边界和媒体类型，避免「猫 视频」的反馈影响「猫」或下一年的「去年」。
+                feedbackKey=Normalizer.normalize(term.trim(),Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
+                        .replaceAll("\\s+"," ")+"\n"+q.intent.from;
+                votes=a.db.votes(feedbackKey,media);
             }
         }
+        try{
+            if(example==null&&(q.terms.isEmpty()||q.numeric||!q.intent.channel.isEmpty()))return;
+            try(Cursor c=a.db.visualRows()){
+                if(!c.moveToFirst()){hint="暂未分析画面 · 可在工具中建立索引";return;}
+                VisualRank rank;
+                if(example==null){
+                    if(shared!=null)rank=VisualRank.text(shared,q);
+                    else try(Engine engine=new Engine(a)){rank=VisualRank.text(engine,q);}
+                }else{
+                    byte[] image=a.db.first(example,"visual");
+                    if(image==null){hint="请先分析这张照片";return;}
+                    rank=VisualRank.image(image,a.db.first(example,"visualFull"));
+                }
+                visual(q,example,rank,c);
+            }
+        }finally{
+            for(Media m:uncertain){
+                Hit h=matches.remove(m);
+                if(h!=null)suggest(m,h.score,"时间或地点待确认",h.ms);
+            }
+            for(Map.Entry<Media,Integer> entry:votes.entrySet()){
+                Media m=entry.getKey();if(!q.accepts(m))continue;
+                if(entry.getValue()<0){matches.remove(m);related.remove(m);}
+                else{
+                    Hit h=matches.getOrDefault(m,related.get(m));
+                    hit(m,8,"已标相关",h==null?0:h.ms);
+                }
+            }
+            uncertain.clear();coverage.clear();media.clear();
+        }
+    }
+
+    static final class Candidate {
+        final Media item;
+        double score;
+        long ms;
+        boolean local;
+        byte[] vector;
+        Candidate(Media item){this.item=item;}
+        void offer(double value,long time,boolean detail,byte[] v){
+            if(value>score){score=value;ms=time;local=detail;vector=v;}
+        }
+    }
+
+    // 每个文件取一次最高分，先粗召回再精排。只给靠前的候选保留向量，不限制最终命中数。
+    void visual(Query q,Media example,VisualRank rank,Cursor c){
+        List<Candidate> best=new ArrayList<>();
+        PriorityQueue<Candidate> retained=new PriorityQueue<>(Comparator.comparingDouble(x->x.score));
+        Candidate current=null;
+        do{
+            if(superseded())return;
+            Media m=media.get(c.getString(0));
+            if(m==null||m==example||!q.accepts(m)||!m.stamp().equals(c.getString(3)))continue;
+            if(current==null||current.item!=m){
+                collect(current,best,retained);current=new Candidate(m);
+            }
+            byte[] v=c.getBlob(2);
+            boolean detail=Indexer.DETAIL.equals(c.getString(4))&&!m.video;
+            // 多裁剪会增加偶然命中，局部证据需要略高的相似度。以图搜图优先比较整体布局。
+            double score=rank.score(v)-(detail?(rank.byImage()?.055:.012):0);
+            current.offer(score,m.video?c.getLong(1):0,detail,v);
+        }while(c.moveToNext());
+        collect(current,best,retained);
+        if(best.isEmpty())return;
+        double[] scores=new double[best.size()];int i=0;
+        for(Candidate h:best)scores[i++]=h.score;
+        VisualRank.Cutoffs limits=new VisualRank.Cutoffs(scores,rank.byImage());
+        List<byte[]> leaders=new ArrayList<>();
+        List<Candidate> pool=new ArrayList<>(retained);
+        pool.sort((x,y)->Double.compare(y.score,x.score));
+        for(Candidate h:pool){
+            if(negative(h.item)||uncertain.contains(h.item)||h.score<limits.strong-.008)continue;
+            leaders.add(h.vector);if(leaders.size()==8)break;
+        }
+        VisualRank.Refine refine=new VisualRank.Refine(limits,leaders);
+        Feedback feedback=new Feedback(votes,best);
+        for(Candidate h:best){
+            if(superseded())return;
+            if(h.score<limits.related-.04)continue;
+            Media m=h.item;
+            double rated=h.score+feedback.adjustment(h.vector);
+            double delta=refine.adjustment(h.vector);
+            double fine=rated+delta;
+            Hit direct=matches.get(m);
+            if(direct!=null){
+                // 文字命中仍保留原来源和片段位置，画面证据只用于区分同类结果。
+                if(fine>=limits.related)hit(m,direct.score+Math.min(.8,2*fine),direct.why,direct.ms);
+                continue;
+            }
+            double fraction=coverage.getOrDefault(m,0d);
+            boolean partial=fraction>0;
+            if(fine>=limits.strong||partial&&fine>=limits.related&&fine+.035*fraction>=limits.strong){
+                String why=partial?"文字和画面":h.local?"局部画面":"画面";
+                hit(m,3+fine+.45*fraction,why,h.ms);
+            }else if(rated+.50*delta>=limits.related)suggest(m,fine,"可能相关",h.ms);
+        }
+    }
+    private boolean negative(Media m){return votes.getOrDefault(m,0)<0;}
+    private void collect(Candidate h,List<Candidate> best,PriorityQueue<Candidate> retained){
+        if(h==null||h.score<=0)return;
+        best.add(h);retained.add(h);
+        if(retained.size()>8192){
+            Candidate removed=retained.remove();
+            if(!votes.containsKey(removed.item))removed.vector=null;
+        }
+    }
+
+    /** 反馈只修正同一查询。每种最多使用最近 4 个样本，低相似度不加减分。 */
+    static final class Feedback {
+        final List<byte[]> yes=new ArrayList<>(),no=new ArrayList<>();
+        Feedback(Map<Media,Integer> votes,List<Candidate> best){
+            if(votes.isEmpty())return;
+            Map<Media,byte[]> vectors=new HashMap<>();
+            for(Candidate h:best)if(votes.containsKey(h.item))vectors.put(h.item,h.vector);
+            for(Map.Entry<Media,Integer> entry:votes.entrySet()){
+                byte[] vector=vectors.get(entry.getKey());
+                List<byte[]> group=entry.getValue()>0?yes:no;
+                if(vector!=null&&group.size()<4)group.add(vector);
+            }
+        }
+        private double support(byte[] v,List<byte[]> group){
+            double best=0;
+            for(byte[] other:group)best=Math.max(best,Engine.sim(v,other));
+            return VisualRank.clamp((best-.78)*.14,0,.028);
+        }
+        double adjustment(byte[] v){return v==null?0:support(v,yes)-support(v,no);}
     }
 }

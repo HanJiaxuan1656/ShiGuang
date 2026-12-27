@@ -40,7 +40,8 @@ abstract class Ui extends Activity {
             v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());return in;});
         setContentView(root);window(false);
     }
-    protected void onDestroy(){ui.removeCallbacksAndMessages(null);thumbs.shutdownNow();io.shutdown();searchThread.shutdownNow();super.onDestroy();}
+    protected void onDestroy(){ui.removeCallbacksAndMessages(null);thumbs.shutdownNow();io.shutdown();finishSearch();super.onDestroy();}
+    void finishSearch(){searchThread.shutdownNow();}
     int dp(float d){return Math.round(getResources().getDisplayMetrics().density*d);}
     int width(){return root.getWidth()>0?root.getWidth():getResources().getDisplayMetrics().widthPixels;}
     void pad(View v,int x,int y){v.setPadding(dp(x),dp(y),dp(x),dp(y));}

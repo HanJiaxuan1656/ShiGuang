@@ -11,33 +11,50 @@ import java.io.*;
 public class Indexer extends Service {
     static volatile boolean stop,active;
     static volatile String status="";
-    static final String[] KINDS={"visual","ocr","face","voice"};
-    static final String[] LABELS={"画面语义","画面文字","已命名人物","中文对白"};
+    // 版本写入补充特征类型，升级分块/抽帧算法时可独立失效；旧版主向量继续兼容。
+    static final String DETAIL="detail_v1",STRIPS="ocrTiles_v1";
+    static final String[] KINDS={"visual","ocr","face","voice",DETAIL,STRIPS};
+    static final String[] LABELS={"画面语义","画面文字","已命名人物","中文对白","局部画面与视频补帧","长图分段识字"};
     static final class Progress {
         final String[] rows=new String[KINDS.length];
         final List<List<Media>> pending=new ArrayList<>();
+        final Set<String> extraOnly=new HashSet<>();
         private final int[] total=new int[KINDS.length],completed=new int[KINDS.length],failed=new int[KINDS.length];
 
         Progress(List<Media> library,Media.Store db){
+            Map<String,String> full=db.done("visualFull");
             for(int i=0;i<KINDS.length;i++){
                 Map<String,String> done=db.done(KINDS[i]);
                 List<Media> queue=new ArrayList<>();pending.add(queue);
+                List<Media> extra=new ArrayList<>();
                 for(Media m:library){
-                    if("voice".equals(KINDS[i])&&!m.video)continue;
+                    if(!IndexViews.eligible(m,KINDS[i]))continue;
                     total[i]++;
-                    if(m.stamp().equals(done.get(m.key)))completed[i]++;
+                    if(m.stamp().equals(done.get(m.key))){
+                        completed[i]++;
+                        if(i==0&&m.needsFullFrame()&&!m.stamp().equals(full.get(m.key))){
+                            extra.add(m);extraOnly.add(m.key);
+                        }
+                    }
                     else queue.add(m);
                 }
+                queue.addAll(extra);
                 update(i);
             }
         }
         void update(int i){
-            rows[i]=LABELS[i]+"    "+completed[i]+" / "+total[i]+("voice".equals(KINDS[i])?" 个视频":" 项")
+            rows[i]=LABELS[i]+"    "+completed[i]+" / "+total[i]+("voice".equals(KINDS[i])?" 个视频":STRIPS.equals(KINDS[i])?" 张长图":" 项")
+                    +(i==0&&!extraOnly.isEmpty()?"\n  待补充完整画面 "+extraOnly.size()+" 项":"")
                     +(failed[i]>0?" · 失败 "+failed[i]:"");
         }
         void finish(int i,boolean success){
             if(success)completed[i]++;else failed[i]++;
             update(i);
+        }
+        void finishExtra(Media m,boolean success){
+            extraOnly.remove(m.key);
+            if(!success)failed[0]++;
+            update(0);
         }
     }
     // With the people album retired, only previously named faces can still be searched.
@@ -122,37 +139,61 @@ public class Indexer extends Service {
         SharedPreferences p=getSharedPreferences("sg",0);
         int errors=0;
         for(int k=0;k<KINDS.length&&!stop;k++){
-            String kind=KINDS[k];if(!enabled[k]||progress.pending.get(k).isEmpty())continue;
+            if(!enabled[k]||progress.pending.get(k).isEmpty())continue;
             int consecutive=0;
             stage=k;status="正在分析 · "+LABELS[k];last=0;publish(progress);
             try(Engine engine=new Engine(this);Speech voice=new Speech()){
                 for(Media m:progress.pending.get(k)){
                     if(stop)break;
                     if(db.removed(m))continue;
+                    boolean extra=k==0&&progress.extraOnly.contains(m.key);
+                    String kind=extra?"visualFull":KINDS[k];
+                    boolean both=k==0&&!extra&&m.needsFullFrame();
+                    if(extra)status="正在补充完整画面";
                     if(power.getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE){status="温度较高，已暂停";return;}
                     if(p.getBoolean("charge",false)&&!getSystemService(BatteryManager.class).isCharging()){status="连接充电器后请继续分析";return;}
                     db.begin(m,kind);
+                    if(both)db.begin(m,"visualFull");
                     try{
                         if(kind.equals("voice"))voice.transcript(this,m,db);
                         else if(m.video){
                             MediaMetadataRetriever r=new MediaMetadataRetriever();
                             try{
                                 r.setDataSource(this,m.uri);
-                                long step=Math.max(5000L,m.duration/60);
-                                int got=0;
-                                for(long ms=0;ms<Math.max(m.duration,1L)&&!stop&&!db.removed(m);ms+=step){
-                                    Bitmap b=r.getScaledFrameAtTime(ms*1000,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,864,864);
-                                    if(b!=null){frame(engine,db,m,kind,ms,b);got++;}
+                                boolean detail=DETAIL.equals(kind);
+                                long step=IndexViews.step(m.duration,detail);
+                                int got=0;int[] prev=null;
+                                for(long ms=IndexViews.start(m.duration,detail);ms<Math.max(m.duration,1L)&&!stop&&!db.removed(m);ms+=step){
+                                    // 补帧需要最近的实际帧；只找关键帧会重复命中上一段画面。
+                                    int mode=detail?MediaMetadataRetriever.OPTION_CLOSEST:MediaMetadataRetriever.OPTION_CLOSEST_SYNC;
+                                    Bitmap b=r.getScaledFrameAtTime(ms*1000,mode,864,864);
+                                    if(b==null)continue;
+                                    try{
+                                        if(detail||k==0){
+                                            int[] thumb=IndexViews.thumbnail(b);
+                                            if(IndexViews.duplicate(prev,thumb))continue;
+                                            prev=thumb;
+                                        }
+                                        frame(engine,db,m,kind,ms,b);got++;
+                                    }finally{b.recycle();}
                                 }
                                 if(got==0&&!stop)throw new IOException();
                             }finally{r.release();}
-                        }else frame(engine,db,m,kind,0,Engine.photo(this,m,kind.equals("visual")?512:1024));
+                        }else{
+                            Bitmap photo=STRIPS.equals(kind)?Engine.photo(this,m,6144,5000000):Engine.photo(this,m,k==0?512:1024);
+                            try{frame(engine,db,m,kind,0,photo);}finally{photo.recycle();}
+                        }
                         if(!stop&&!db.removed(m)){
-                            db.mark(m,kind);progress.finish(k,true);publish(progress);consecutive=0;
+                            db.mark(m,kind);if(both)db.mark(m,"visualFull");
+                            if(extra)progress.finishExtra(m,true);else progress.finish(k,true);
+                            publish(progress);consecutive=0;
                         }
                     }catch(Exception e){
                         if(stop||db.removed(m))continue;
-                        db.begin(m,kind);errors++;progress.finish(k,false);publish(progress);
+                        db.begin(m,kind);if(both)db.begin(m,"visualFull");
+                        errors++;
+                        if(extra)progress.finishExtra(m,false);else progress.finish(k,false);
+                        publish(progress);
                         if(++consecutive>=8){status=LABELS[k]+" 暂停 · "+e.getClass().getSimpleName()+"，请重试";return;}
                     }
                 }
@@ -161,10 +202,12 @@ public class Indexer extends Service {
         status=stop?"已暂停，可继续分析":errors>0?"有项目分析失败，可继续重试":"所选分析已完成";
     }
     private void frame(Engine e,Media.Store db,Media m,String kind,long ms,Bitmap b)throws Exception{
-        try{
-            if(kind.equals("visual"))db.add(m,kind,ms,e.visual(b),null);
-            else if(kind.equals("ocr"))db.add(m,kind,ms,null,e.ocr(b));
-            else e.faces(b,m,ms,db);
-        }finally{b.recycle();}
+        if(kind.equals("visual")){
+            db.add(m,kind,ms,e.visual(b),null);
+            if(m.needsFullFrame()&&!stop)db.add(m,"visualFull",ms,e.fullFrame(b),null);
+        }else if(kind.equals("visualFull")||m.video&&DETAIL.equals(kind))db.add(m,kind,ms,e.fullFrame(b),null);
+        else if(DETAIL.equals(kind)||STRIPS.equals(kind))IndexViews.photo(e,db,m,b,kind);
+        else if(kind.equals("ocr"))db.add(m,kind,ms,null,e.ocr(b));
+        else e.faces(b,m,ms,db);
     }
 }

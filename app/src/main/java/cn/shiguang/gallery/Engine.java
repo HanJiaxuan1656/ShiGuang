@@ -12,7 +12,14 @@ import static cn.shiguang.gallery.Media.*;
 final class Engine implements AutoCloseable {
     private final Map<String,OrtSession> sessions=new HashMap<>();
     private final Context c;
-    private List<String> keys,vocab;
+    private List<String> keys;
+    private Map<String,Integer> vocab;
+    // 只在进程内缓存有限的文本向量；不把查询历史写入磁盘。缓存命中时无需打开模型。
+    private static final Map<String,byte[]> textCache=Collections.synchronizedMap(
+            new LinkedHashMap<String,byte[]>(128,.75f,true){
+                protected boolean removeEldestEntry(Map.Entry<String,byte[]> e){return size()>128;}
+            });
+    static void clearTextCache(){textCache.clear();}
     Engine(Context c){this.c=c;}
     private static synchronized File asset(Context c,String name)throws Exception{
         File dst=new File(c.getNoBackupFilesDir(),"v1-"+name);
@@ -41,11 +48,16 @@ final class Engine implements AutoCloseable {
         sessions.clear();
     }
     static Bitmap photo(Context c,Media m,int max)throws IOException{
+        return photo(c,m,max,Double.POSITIVE_INFINITY);
+    }
+    static Bitmap photo(Context c,Media m,int max,double pixels)throws IOException{
         return ImageDecoder.decodeBitmap(ImageDecoder.createSource(c.getContentResolver(),m.uri),(dec,info,src)->{
             int w=info.getSize().getWidth(),h=info.getSize().getHeight();
             double factor=Math.min(1,(double)max/Math.max(w,h));
             dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
             dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
+            // 超长截图保留文字细节，同时限制解码像素数，避免 6144² 的峰值内存。
+            factor=Math.min(factor,Math.sqrt(pixels/w/h));
             dec.setTargetSize(Math.max(1,(int)(w*factor)),Math.max(1,(int)(h*factor)));
         });
     }
@@ -69,7 +81,13 @@ final class Engine implements AutoCloseable {
         }return items;
     }
     byte[] text(String phrase)throws Exception{
-        if(vocab==null)vocab=lines("vocab.txt");
+        byte[] cached=textCache.get(phrase);
+        if(cached!=null)return cached;
+        if(vocab==null){
+            Map<String,Integer> ids=new HashMap<>();int index=0;
+            for(String token:lines("vocab.txt"))ids.putIfAbsent(token,index++);
+            vocab=ids;
+        }
         OrtSession s=session("text");
         long[][] ids=new long[1][52],mask=new long[1][52],types=new long[1][52];
         int i=0;ids[0][i++]=101;
@@ -77,9 +95,9 @@ final class Engine implements AutoCloseable {
         while(i<51&&m.find()){
             String word=m.group();
             for(int start=0;start<word.length()&&i<51;){
-                int end=word.length(),id=-1;
+                int end=Math.min(word.length(),start+100),id=-1;
                 while(end>start){
-                    id=vocab.indexOf((start==0?"":"##")+word.substring(start,end));
+                    id=vocab.getOrDefault((start==0?"":"##")+word.substring(start,end),-1);
                     if(id>=0)break;end--;
                 }
                 ids[0][i++]=id<0?100:id;start=id<0?word.length():end;
@@ -92,7 +110,11 @@ final class Engine implements AutoCloseable {
                 long[][] x=key.contains("mask")?mask:key.contains("type")?types:ids;
                 in.put(key,OnnxTensor.createTensor(OrtEnvironment.getEnvironment(),x));
             }
-            try(OrtSession.Result out=s.run(in)){return encode(((float[][])out.get(0).getValue())[0]);}
+            try(OrtSession.Result out=s.run(in)){
+                byte[] vector=encode(((float[][])out.get(0).getValue())[0]);
+                if(phrase.length()<=200)textCache.put(phrase,vector);
+                return vector;
+            }
         }finally{for(OnnxTensor t:in.values())t.close();}
     }
     static final float[] MEAN={.48145466f,.4578275f,.40821073f},STD={.26862954f,.26130258f,.27577711f},
@@ -118,8 +140,10 @@ final class Engine implements AutoCloseable {
     byte[] visual(Bitmap photo)throws Exception{
         int side=Math.min(photo.getWidth(),photo.getHeight());
         Bitmap crop=Bitmap.createBitmap(photo,(photo.getWidth()-side)/2,(photo.getHeight()-side)/2,side,side);
-        byte[] out=encode(((float[][])image("visual",crop,224,224,MEAN,STD,false))[0]);
-        if(crop!=photo)crop.recycle();return out;
+        try{return fullFrame(crop);}finally{if(crop!=photo)crop.recycle();}
+    }
+    byte[] fullFrame(Bitmap photo)throws Exception{
+        return encode(((float[][])image("visual",photo,224,224,MEAN,STD,false))[0]);
     }
     String ocr(Bitmap b)throws Exception{
         if(keys==null){keys=lines("ppocr_keys_v1.txt");keys.add(" ");}

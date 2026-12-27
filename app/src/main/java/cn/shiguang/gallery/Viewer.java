@@ -144,13 +144,17 @@ final class Viewer {
     }
     void more(){
         Ui.Sheet s=a.new Sheet("更多");
+        if(retained>0&&a.lastSearch!=null&&!a.lastSearch.feedbackKey.isEmpty())
+            s.option("search","调整搜索结果","标记相关或隐藏误匹配",()->a.searchFeedback(m));
         s.option("albums","加入相册","选择或新建虚拟相册",()->new CollectionsPage(a).add(Collections.singletonList(m)));
         s.option("edit","重命名","仅修改文件名",()->a.rename(Collections.singletonList(m)));
         s.option("search","查找相似画面","使用本机画面索引",()->{
             Search answer=new Search(a,a.library);
             a.work("匹配相似画面…",()->answer.find("",m),()->{
-                if(answer.matches.isEmpty()){a.toast("请先在工具页分析画面");return;}
-                stop();a.showing=false;a.album("相似画面",answer.sorted());
+                if(answer.matches.isEmpty()&&answer.related.isEmpty()){
+                    a.toast(answer.hint.isEmpty()?"没有找到相似画面":answer.hint);return;
+                }
+                stop();a.showing=false;a.showSimilar(answer);
             });
         });
         s.option("back","上一项","",()->next(-1));s.option("next","下一项","",()->next(1));s.open();
