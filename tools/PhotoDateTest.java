@@ -133,6 +133,39 @@ public class PhotoDateTest {
             callback.onScanCompleted(paths[0],Uri.parse("content://media/external_primary/file/7"));
         }
     }
+    @Test @Config(shadows=Scanner.class) public void forceReadOfAlreadyPublishedPhotoWithoutChangingFile()throws Exception{
+        Context ctx=RuntimeEnvironment.getApplication();
+        GalleryTest.GalleryProvider provider=Robolectric.setupContentProvider(GalleryTest.GalleryProvider.class,"media");
+        Media item=image();
+        File original=source(),saved=provider.photo=temp();
+        Metadata.prepare(original,saved,item,date(),Metadata.DateWrite.ONLY);
+        assertTrue(saved.setLastModified(TARGET));
+        long modified=saved.lastModified();
+        byte[] before=Files.readAllBytes(saved.toPath());
+        provider.date=TARGET-86400000L;
+        PhotoDates stale=PhotoDates.read(ctx,item.uri);
+        String details=stale.detailsWithFile(ctx,item);
+        assertTrue(details.contains("原图拍摄时间    "+PhotoDates.format(TARGET)));
+        assertTrue(details.contains("系统拍摄时间    "+PhotoDates.format(provider.date)));
+        // 模拟按路径扫描没有变化，直到系统收到对已发布单项的更新才重新读取拍摄日期。
+        provider.scannedDate=TARGET;
+        PhotoDates result=PhotoDates.sync(ctx,item.uri,item.mime,TARGET,null);
+        assertEquals(1,provider.refreshes);assertEquals("",result.warning(TARGET,TARGET));
+        assertEquals(stale.added,result.added);assertEquals(modified,saved.lastModified());
+        assertArrayEquals(before,Files.readAllBytes(saved.toPath()));
+        PhotoDates.afterWrite(ctx,item.uri,item.mime,TARGET,null,false);
+        assertEquals("普通标签修改不重新发布",1,provider.refreshes);
+    }
+    @Test @Config(shadows=Scanner.class) public void deniedRowRefreshStillScansAndReportsStaleTime()throws Exception{
+        Context ctx=RuntimeEnvironment.getApplication();
+        GalleryTest.GalleryProvider provider=Robolectric.setupContentProvider(GalleryTest.GalleryProvider.class,"media");
+        provider.photo=source();provider.denyRefresh=true;provider.scannedDate=TARGET;
+        Media item=image();Scanner.observed.clear();
+        PhotoDates result=PhotoDates.afterWrite(ctx,item.uri,item.mime,TARGET,TARGET,true);
+        assertEquals(1,provider.refreshes);assertEquals(2,Scanner.observed.size());
+        assertTrue(result.warning(TARGET,TARGET).contains("系统拍摄时间仍为"));
+        assertTrue(PhotoDates.sameSecond(result.modified,TARGET));
+    }
     @Test @Config(shadows=Scanner.class) public void scannerSeesSaveThenCaptureTimeAndCanRefreshWithoutRewriting()throws Exception{
         Context ctx=RuntimeEnvironment.getApplication();
         GalleryTest.GalleryProvider provider=Robolectric.setupContentProvider(GalleryTest.GalleryProvider.class,"media");
@@ -148,6 +181,7 @@ public class PhotoDateTest {
         assertEquals(TARGET,PhotoDates.fileCapture(ctx,m));Scanner.observed.clear();
         PhotoDates result=PhotoDates.afterWrite(ctx,m.uri,m.mime,TARGET,TARGET,true);
         assertEquals(Arrays.asList(written,TARGET),Scanner.observed);
+        assertEquals(2,provider.refreshes);
         assertEquals("",result.warning(TARGET,TARGET));
         long later=TARGET+86400000L;
         PhotoDates refreshed=PhotoDates.sync(ctx,m.uri,m.mime,TARGET,later);

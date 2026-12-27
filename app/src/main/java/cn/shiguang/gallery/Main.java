@@ -731,37 +731,7 @@ public class Main extends Ui {
     }
     void trash(List<Media> items){
         if(items.isEmpty())return;
-        if(inTrash){requestTrash(items);return;}
-        List<Media> targets=new ArrayList<>(items);
-        Sheet s=new Sheet("移到最近删除");
-        boolean single=targets.size()==1;
-        s.option("albums",single?"在系统图库中删除":"打开系统图库",
-                single?"打开这项后，在图库确认删除，可从图库的最近删除恢复。":"请在图库中重新选择并删除，使用图库自己的最近删除。",
-                ()->openGallery(single?targets.get(0):null));
-        if(Build.VERSION.SDK_INT>=30)s.option("trash","移到 Android 回收站（"+targets.size()+" 项）",
-                "可在拾光的最近删除中恢复。部分厂商图库不显示这些项目。",()->requestTrash(targets));
-        s.open();
-    }
-    // 由图库执行原生删除，不能用永久删除请求来赌厂商会把文件拦截进回收站。
-    void openGallery(Media item){
-        Intent home=Intent.makeMainSelectorActivity(Intent.ACTION_MAIN,Intent.CATEGORY_APP_GALLERY);
-        try{
-            if(item==null)startActivity(home);
-            else{
-                Intent review=new Intent(MediaStore.ACTION_REVIEW,item.uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                try{startActivity(review);}
-                catch(ActivityNotFoundException|SecurityException unsupported){
-                    Intent view=new Intent(Intent.ACTION_VIEW).setDataAndType(item.uri,item.mime)
-                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivity(Intent.createChooser(view,"选择系统图库"));
-                }
-            }
-            if(showing)viewer.close();
-            if(!selected.isEmpty()){selected.clear();refreshSelection();}
-        }catch(ActivityNotFoundException|SecurityException e){toast("无法直接打开，请从桌面进入系统图库");}
-    }
-    private void requestTrash(List<Media> items){
-        if(Build.VERSION.SDK_INT<30){toast("请在系统图库中操作回收站");return;}
+        if(Build.VERSION.SDK_INT<30){toast("回收站需要 Android 11 或更高版本");return;}
         ArrayList<Uri> uris=new ArrayList<>();Set<String> keys=new HashSet<>();
         for(Media m:items){
             if(m.trashed!=inTrash)return;
@@ -803,7 +773,6 @@ public class Main extends Ui {
         });
     }
     void trashPage(){
-        root.addView(menu("albums","打开系统图库","图库专属项目请到「相册 → 最近删除」查看",()->openGallery(null)));
         TextView hint=body("Android 回收站 · 仅显示已授权项目，通常保留 30 天。");
         pad(hint,18,8);root.addView(hint);
         shown=trashItems==null?Collections.emptyList():trashItems;

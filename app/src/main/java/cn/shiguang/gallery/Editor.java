@@ -178,18 +178,16 @@ final class Editor {
         StringBuilder text=new StringBuilder(saveButton.getText().toString().replace("▾","")+"\n共 "+eligible.size()+" 项，跳过 "+(items.size()-eligible.size())+" 项\n");
         if(save==0)text.append("将直接覆盖原文件，保存后无法撤销。\n");
         if(save==2)text.append("仅在拾光内显示，系统图库不会改变。\n");
-        CheckBox galleryRefresh=new CheckBox(a);
+        CheckBox syncModified=new CheckBox(a);
         boolean photoDate=dateChange&&save!=2&&eligible.stream().anyMatch(item->!item.video);
         if(photoDate){
-            galleryRefresh.setText("兼容图库刷新 · 文件修改时间保留为本次保存时间");
-            galleryRefresh.setChecked("HONOR".equalsIgnoreCase(Build.BRAND)||"HONOR".equalsIgnoreCase(Build.MANUFACTURER));
+            syncModified.setText("将照片的文件修改时间同步为拍摄时间");
+            syncModified.setChecked(true);
         }
         if(dateChange){
             if(save!=2){
-                boolean photos=false,videos=false;
-                for(Media item:eligible){if(item.video)videos=true;else photos=true;}
-                if(photos)text.append("照片将写入所选拍摄时间。勾选下方选项有助于图库发现改动，按文件修改时间排序时可能显示在今天。取消勾选可同步文件修改时间。\n");
-                if(videos)text.append("视频日期写入拾光扩展信息，系统图库可能仍显示原日期。\n");
+                if(photoDate)text.append("写入照片拍摄时间并刷新系统媒体库。取消下方勾选，文件修改时间将由系统决定。\n");
+                if(eligible.stream().anyMatch(item->item.video))text.append("视频日期写入拾光扩展信息，系统图库可能仍显示原日期。\n");
             }
             text.append("首项  "+fmt(dateFor(eligible.get(0),0),"yyyy-MM-dd HH:mm:ss")+"\n");
             if(eligible.size()>1)text.append("末项  "+fmt(dateFor(eligible.get(eligible.size()-1),eligible.size()-1),"yyyy-MM-dd HH:mm:ss")+"\n");
@@ -197,10 +195,10 @@ final class Editor {
         for(String k:edits.keySet())text.append(title(k)).append("    ").append(edits.get(k).isEmpty()?"清空":edits.get(k)).append("\n");
         if(edits.containsKey("place")&&!edits.containsKey("gps"))text.append("保留原始 GPS 坐标。\n");
         AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle("确认修改").setMessage(text);
-        if(photoDate)dialog.setView(galleryRefresh);
+        if(photoDate)dialog.setView(syncModified);
         dialog.setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
             if(save!=2&&!a.original())return;
-            Runnable go=()->apply(eligible,edits,dateChange,galleryRefresh.isChecked());
+            Runnable go=()->apply(eligible,edits,dateChange,syncModified.isChecked());
             if(save==0)a.authorize(eligible,go);else go.run();
         }).show();
     }
@@ -213,7 +211,7 @@ final class Editor {
         else if(!q.has("date")&&m.date()>0)put(q,"date",m.date());
         return q;
     }
-    void apply(List<Media> list,Map<String,String> changes,boolean dates,boolean keepSaveTime){
+    void apply(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
         s.d.dismiss();a.epoch++;
         StringBuilder warnings=new StringBuilder();int[] ok={0},unconfirmed={0};
         a.work("正在逐项处理，请保持应用在前台…",()->{
@@ -228,8 +226,7 @@ final class Editor {
                         Uri written=Metadata.edit(a,m,q,save==1,mode);
                         if(!m.video){
                             long expected=q.optLong("date");
-                            // 兼容模式保留系统刚写入的修改时间，避免图库增量扫描漏掉回填到过去的照片。
-                            Long modified=dates&&!keepSaveTime?Long.valueOf(expected):null;
+                            Long modified=dates&&syncModified?Long.valueOf(expected):null;
                             if(!dates&&save==0&&m.version>0)modified=m.version*1000L;
                             PhotoDates system=PhotoDates.afterWrite(a,written,m.mime,expected,modified,dates);
                             String warning=system.warning(expected,modified);
@@ -246,7 +243,7 @@ final class Editor {
             a.reset();String title="已保存 "+ok[0]+" 项，跳过 "+(items.size()-ok[0])+" 项";
             if(unconfirmed[0]>0)warnings.append("\n共 "+unconfirmed[0]+" 张照片已写入，部分时间未能确认同步。");
             else if(dates&&save!=2&&ok[0]>0&&items.size()==1&&!list.get(0).video)
-                title="已保存，已核对系统媒体库拍摄时间";
+                title=syncModified?"已核对系统拍摄时间和文件修改时间":"已核对系统拍摄时间";
             if(warnings.length()>0)a.showText(title,warnings.toString());else a.toast(title);
         });
     }

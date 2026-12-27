@@ -3,6 +3,7 @@ package cn.shiguang.gallery;
 import android.content.Context;
 import android.content.ContentResolver;
 import android.content.ContentUris;
+import android.content.ContentValues;
 import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -49,6 +50,11 @@ final class PhotoDates {
     String details(){
         return "系统拍摄时间    "+format(taken)+"\n文件修改时间    "+format(modified)+"\n系统添加时间    "+format(added);
     }
+    String detailsWithFile(Context ctx,Media item){
+        Long file=null;
+        try{file=fileCapture(ctx,item);}catch(IOException|RuntimeException ignored){}
+        return "原图拍摄时间    "+format(file)+"\n"+details();
+    }
     static boolean sameSecond(Long value,long expected){
         return value!=null&&Math.floorDiv(value,1000L)==Math.floorDiv(expected,1000L);
     }
@@ -83,14 +89,35 @@ final class PhotoDates {
                     &&!uri.equals(item)&&!external.equals(item))notifyItem(ctx,item);
         }catch(IllegalArgumentException ignored){}
     }
-    // Both DATE_TAKEN and DATE_MODIFIED are derived, read-only MediaStore columns.
-    // Work on the actual file after authorization, then verify the index by URI.
+    // 扫描器可能因文件大小、修改时间未变而跳过读取，比如多帧 JPEG 只做了等长时间替换。
+    // Android 的媒体提供程序收到发布更新会重新读取文件。只对已发布且未删除的单项
+    // 保持 IS_PENDING=0，不先隐藏照片，不写只读的日期字段，也不删除、重建媒体记录。
+    private static void refreshPublishedPhoto(Context ctx,Uri uri,Long added){
+        if(android.os.Build.VERSION.SDK_INT<30||added==null||!"content".equals(uri.getScheme()))return;
+        java.util.List<String> parts=uri.getPathSegments();
+        if(parts.size()!=4||!"images".equals(parts.get(1))||!"media".equals(parts.get(2)))return;
+        try{
+            long id=ContentUris.parseId(uri);
+            if(id<0)return;
+            ContentValues values=new ContentValues();
+            values.put(IS_PENDING,0);
+            String where="_id=? AND date_added=? AND is_pending=0 AND is_trashed=0";
+            ctx.getContentResolver().update(uri,values,where,new String[]{Long.toString(id),Long.toString(added/1000L)});
+        }catch(RuntimeException ignored){
+            // 个别厂商不允许对其他应用的原件更新发布状态，继续按路径扫描并回查实际值。
+        }
+    }
     static PhotoDates sync(Context ctx,Uri uri,String mime,long expected,Long targetModified){
-        return afterWrite(ctx,uri,mime,expected,targetModified,false);
+        return refresh(ctx,uri,mime,expected,targetModified,false,true);
     }
     static PhotoDates afterWrite(Context ctx,Uri uri,String mime,long expected,Long targetModified,boolean dateEdited){
+        return refresh(ctx,uri,mime,expected,targetModified,dateEdited,dateEdited);
+    }
+    private static PhotoDates refresh(Context ctx,Uri uri,String mime,long expected,Long targetModified,
+                                      boolean dateEdited,boolean refreshRow){
         if(!MediaStore.AUTHORITY.equals(uri.getAuthority()))return UNKNOWN;
         PhotoDates current=read(ctx,uri);
+        Long added=current.added;
         String path=current.path;
         boolean checkModified=targetModified!=null&&targetModified>=0&&path!=null;
         try{
@@ -100,13 +127,14 @@ final class PhotoDates {
                 if(dateEdited||sameSecond(current.modified,targetModified)&&!sameSecond(current.taken,expected)){
                     scan(ctx,uri,path,mime);
                     current=read(ctx,uri);
-                    if(!path.equals(current.path))return current;
+                    if(!path.equals(current.path)||!java.util.Objects.equals(added,current.added))return current;
                 }
                 try{
                     File file=new File(path);
                     checkModified=file.isAbsolute()&&file.isFile()&&file.setLastModified(targetModified);
                 }catch(SecurityException ignored){checkModified=false;}
             }
+            if(refreshRow)refreshPublishedPhoto(ctx,uri,added);
             scan(ctx,uri,path,mime);
             // A scanner callback can arrive before the new row is visible to a reader.
             for(int delay:new int[]{0,100,250,450}){

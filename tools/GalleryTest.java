@@ -55,7 +55,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.3.1",Updates.current(screen));
+        assertEquals("0.3.2",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -64,16 +64,16 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.2.0",Updates.current(screen),"0.3.2"}){
+        for(String v:new String[]{"0.3.1",Updates.current(screen),"0.3.3"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.3.2"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.3.3"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
         Application app=RuntimeEnvironment.getApplication();
         File test=File.createTempFile("update",".apk");
         try(FileOutputStream s=new FileOutputStream(test)){s.write(new byte[]{1,2,3});}
-        Updates.Release r=new Updates.Release("0.3.2","",String.join("",Collections.nCopies(64,"b")),3,"");
+        Updates.Release r=new Updates.Release("0.3.3","",String.join("",Collections.nCopies(64,"b")),3,"");
         assertThrows(SecurityException.class,()->Updates.verify(app,test,r));
         assertFalse(Updates.sameApp(new android.content.pm.PackageInfo(),null,r));
     }
@@ -554,14 +554,17 @@ public class GalleryTest {
         assertTrue(a.db.done("visual").containsKey(m.key));finish(a);
     }
     public static class GalleryProvider extends ContentProvider {
-        int trashQueries,dateQueries,staleReads;
+        int trashQueries,dateQueries,staleReads,refreshes;
+        boolean denyRefresh;
+        Long scannedDate;
         long date=1690000000000L;
         File photo;
-        ClipData deleteRequest;
+        ClipData deleteRequest,trashRequest;
         final Set<Uri> remaining=new HashSet<>();
         public Bundle call(String method,String arg,Bundle extras){
-            if(!"create_delete_request".equals(method))return super.call(method,arg,extras);
-            deleteRequest=extras.getParcelable("clip_data");
+            if("create_trash_request".equals(method))trashRequest=extras.getParcelable("clip_data");
+            else if("create_delete_request".equals(method))deleteRequest=extras.getParcelable("clip_data");
+            else return super.call(method,arg,extras);
             Bundle result=new Bundle();
             result.putParcelable("result",PendingIntent.getActivity(getContext(),0,
                     new Intent(getContext(),Main.class),PendingIntent.FLAG_IMMUTABLE));
@@ -573,7 +576,16 @@ public class GalleryTest {
         }
         public boolean onCreate(){return true;}
         public Uri insert(Uri uri,ContentValues values){throw new AssertionError();}
-        public int update(Uri uri,ContentValues values,String selection,String[] args){throw new AssertionError();}
+        public int update(Uri uri,ContentValues values,String selection,String[] args){
+            assertEquals(1,values.size());
+            assertEquals(Integer.valueOf(0),values.getAsInteger(MediaStore.MediaColumns.IS_PENDING));
+            assertEquals("_id=? AND date_added=? AND is_pending=0 AND is_trashed=0",selection);
+            assertArrayEquals(new String[]{uri.getLastPathSegment(),"1000"},args);
+            refreshes++;
+            if(denyRefresh)throw new SecurityException("unsupported");
+            if(scannedDate!=null)date=scannedDate;
+            return 1;
+        }
         public int delete(Uri uri,String selection,String[] args){throw new AssertionError();}
         public String getType(Uri uri){return "image/jpeg";}
         public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
@@ -652,18 +664,21 @@ public class GalleryTest {
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2100));settle(a);
         assertEquals(1,a.library.size());a.onPause();finish(a);
     }
-    @Test public void reviewInGalleryOnlyGrantsReadAccessAndDoesNotDelete()throws Exception{
-        Main a=gallery(1);Media item=a.library.get(0);
-        a.toggle(item);a.openGallery(item);
-        Intent started=Shadows.shadowOf(a).getNextStartedActivity();
-        assertEquals(MediaStore.ACTION_REVIEW,started.getAction());
-        assertEquals(item.uri,started.getData());
-        assertNotEquals(0,started.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        assertEquals(0,started.getFlags()&Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-        assertTrue(a.selected.isEmpty());assertFalse(a.p.contains("trashRequest"));
-        assertEquals(1,a.library.size());finish(a);
+    @Test public void singleAndBatchTrashGoDirectlyToAndroidConfirmation()throws Exception{
+        Main a=gallery(2);
+        GalleryProvider provider=Robolectric.setupContentProvider(GalleryProvider.class,"media");
+        for(int count:new int[]{1,2}){
+            List<Media> items=a.library.subList(0,count);
+            a.trash(items);
+            assertNotNull(provider.trashRequest);assertNull(provider.deleteRequest);
+            assertEquals(count,provider.trashRequest.getItemCount());
+            for(int i=0;i<count;i++)assertEquals(items.get(i).uri,provider.trashRequest.getItemAt(i).getUri());
+            a.onActivityResult(45,Activity.RESULT_CANCELED,null);
+            assertEquals(2,a.library.size());assertFalse(a.p.contains("trashRequest"));
+        }
+        finish(a);
     }
-    @Test public void honorDateCompatibilityIsOptionalAndOnlyForPhotoDates()throws Exception{
+    @Test public void honorDefaultsToMatchingModifiedTimeOnlyForDateEdits()throws Exception{
         String old=Build.MANUFACTURER;
         try{
             org.robolectric.shadows.ShadowBuild.setManufacturer("HONOR");
@@ -671,6 +686,7 @@ public class GalleryTest {
             e.form();e.day=a.library.get(0).date()-86400000L;e.preview();
             AlertDialog dialog=ShadowAlertDialog.getLatestAlertDialog();
             CheckBox option=(CheckBox)Shadows.shadowOf(dialog).getView();
+            assertEquals("将照片的文件修改时间同步为拍摄时间",option.getText().toString());
             assertTrue(option.isChecked());option.performClick();assertFalse(option.isChecked());
             dialog.dismiss();e.day=-1;e.fields.get("tags").setText("测试");e.preview();
             AlertDialog tagDialog=ShadowAlertDialog.getLatestAlertDialog();

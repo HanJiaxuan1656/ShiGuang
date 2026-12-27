@@ -167,11 +167,11 @@ final class Viewer {
             TextView dates=a.body("正在读取系统时间…\n\n");
             s.box.addView(dates);
             a.io.execute(()->{
-                PhotoDates system=PhotoDates.read(a,item.uri);
-                a.ui.post(()->dates.setText(system.details()));
+                String details=PhotoDates.read(a,item.uri).detailsWithFile(a,item);
+                a.ui.post(()->dates.setText(details));
             });
             if(android.os.Build.VERSION.SDK_INT>=30&&!item.meta.optBoolean("local")&&item.writable())
-                s.option("photo","重新同步日期","按拍摄时间同步，或使用当前修改时间刷新图库",()->resync(item));
+                s.option("photo","重新同步日期","让系统重新读取原图拍摄时间",()->resync(item));
         }
         String[] keys={"title","tags","people","place","gps","note","model","author","stars"};
         String[] labels={"标题","标签","人物","地点","坐标","描述","设备","摄影者","评分"};
@@ -185,24 +185,28 @@ final class Viewer {
         a.work("读取原图拍摄时间…",()->time[0]=PhotoDates.fileCapture(a,item),()->{
             long expected=time[0];
             Ui.Sheet s=a.new Sheet("重新同步日期");
-            s.box.addView(a.body("原图拍摄时间为 "+PhotoDates.format(expected)+"。以下操作只调整文件修改时间并请求重新扫描，保留图片内容和拍摄时间。"));
-            s.option("photo","按拍摄时间同步","将文件修改时间设为拍摄时间",()->refreshDate(item,expected,false));
-            s.option("albums","用当前时间刷新图库","若图库仍显示旧日期，可将文件修改时间设为现在。按修改时间排序时会排到今天。",()->refreshDate(item,expected,true));
+            s.box.addView(a.body("原图拍摄时间为 "+PhotoDates.format(expected)+"。以下操作均保留图片内容和拍摄时间。"));
+            s.option("albums","仅刷新媒体库","请系统重新读取这张照片，不修改文件时间",()->refreshDate(item,expected,RefreshMode.SCAN));
+            s.option("photo","按拍摄时间同步","将文件修改时间设为拍摄时间",()->refreshDate(item,expected,RefreshMode.CAPTURE));
+            s.option("albums","用当前时间刷新图库","将文件修改时间设为现在。按修改时间排序时可能显示在今天。",()->refreshDate(item,expected,RefreshMode.NOW));
             s.open();
         });
     }
-    void refreshDate(Media item,long expected,boolean useNow){
+    private enum RefreshMode { SCAN, CAPTURE, NOW }
+    private void refreshDate(Media item,long expected,RefreshMode mode){
         a.authorize(Collections.singletonList(item),()->{
-            PhotoDates[] result=new PhotoDates[1];long[] modified={expected};
+            PhotoDates[] result=new PhotoDates[1];Long[] modified={null};
             a.work("正在刷新系统媒体库…",()->{
                 if(PhotoDates.fileCapture(a,item)!=expected)throw new IOException("原图拍摄时间已变化，请重新打开照片。");
-                if(useNow)modified[0]=System.currentTimeMillis();
+                if(mode==RefreshMode.NOW)modified[0]=System.currentTimeMillis();
+                if(mode==RefreshMode.CAPTURE)modified[0]=expected;
                 result[0]=PhotoDates.sync(a,item.uri,item.mime,expected,modified[0]);
             },()->{
                 String warning=result[0].warning(expected,modified[0]);
                 if(result[0].modified!=null)item.version=result[0].modified/1000L;
                 a.showText(warning.isEmpty()?"已核对系统媒体库":"日期同步结果",
-                        result[0].details()+"\n\n"+(warning.isEmpty()?"请在系统图库中查看这张照片的位置。":warning));
+                        "原图拍摄时间    "+PhotoDates.format(expected)+"\n"+result[0].details()+"\n\n"+
+                        (warning.isEmpty()?"系统拍摄时间与原图一致。图库时间线的位置由图库决定。":warning));
             });
         });
     }
