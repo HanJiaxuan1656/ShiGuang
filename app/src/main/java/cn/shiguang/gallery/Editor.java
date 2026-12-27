@@ -198,53 +198,104 @@ final class Editor {
         if(photoDate)dialog.setView(syncModified);
         dialog.setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
             if(save!=2&&!a.original())return;
-            Runnable go=()->apply(eligible,edits,dateChange,syncModified.isChecked());
+            Runnable go=new Batch(eligible,edits,dateChange,syncModified.isChecked())::start;
             if(save==0)a.authorize(eligible,go);else go.run();
         }).show();
     }
-    JSONObject edited(Media m,int index,JSONObject source,Map<String,String> changes,boolean dates){
+    JSONObject edited(Media m,JSONObject source,Map<String,String> changes,Long target){
         JSONObject q=json(source.toString());
         for(String k:changes.keySet())put(q,k,changes.get(k));
         if(!q.has("tags"))put(q,"tags","");
         // Keep a stable capture time even for downloads that have no EXIF timestamp.
-        if(dates)put(q,"date",dateFor(m,index));
+        if(target!=null)put(q,"date",target);
         else if(!q.has("date")&&m.date()>0)put(q,"date",m.date());
         return q;
     }
-    void apply(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
-        s.d.dismiss();a.epoch++;
-        StringBuilder warnings=new StringBuilder();int[] ok={0},unconfirmed={0};
-        a.work("正在逐项处理，请保持应用在前台…",()->{
-            for(int i=0;i<list.size();i++){
-                Media m=list.get(i);
-                try{
-                    JSONObject q=edited(m,i,save==2?m.meta:Metadata.scan(a,m,true),changes,dates);
-                    if(save==2){put(q,"local",true);m.meta=q;a.db.save(m);}
-                    else{
-                        Metadata.DateWrite mode=!dates?Metadata.DateWrite.KEEP:
-                                changes.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
-                        Uri written=Metadata.edit(a,m,q,save==1,mode);
-                        if(!m.video){
-                            long expected=q.optLong("date");
-                            Long modified=dates&&syncModified?Long.valueOf(expected):null;
-                            if(!dates&&save==0&&m.version>0)modified=m.version*1000L;
-                            PhotoDates system=PhotoDates.afterWrite(a,written,m.mime,expected,modified,dates);
-                            String warning=system.warning(expected,modified);
-                            if(!warning.isEmpty()){
-                                unconfirmed[0]++;
-                                if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · ").append(warning);
-                            }
+    // 每张照片固定对应最初确认的目标时间。补授权时保留原来的顺序和间隔，
+    // 已写入的项目（包括只剩系统日期待刷新的项目）不会再次覆盖。
+    final class Batch {
+        final List<Media> list;
+        final Map<String,String> changes;
+        final boolean dates,syncModified;
+        final long[] targets;
+        final Map<Integer,String> errors=new LinkedHashMap<>();
+        final Deque<Integer> denied=new ArrayDeque<>();
+        final StringBuilder warnings=new StringBuilder();
+        int unconfirmed;
+        Batch(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
+            this.list=list;this.changes=changes;this.dates=dates;this.syncModified=syncModified;
+            targets=new long[list.size()];
+            if(dates)for(int i=0;i<list.size();i++)targets[i]=dateFor(list.get(i),i);
+        }
+        void start(){
+            s.d.dismiss();a.epoch++;
+            a.work("正在逐项保存，请保持应用在前台…",()->{
+                for(int i=0;i<list.size();i++)write(i,true);
+            },this::afterBatch);
+        }
+        void write(int i,boolean first){
+            Media m=list.get(i);
+            try{
+                JSONObject q=edited(m,save==2?m.meta:Metadata.scan(a,m,true),changes,dates?targets[i]:null);
+                if(save==2){
+                    put(q,"local",true);m.meta=q;a.db.save(m);
+                }else{
+                    Metadata.DateWrite mode=!dates?Metadata.DateWrite.KEEP:
+                            changes.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
+                    Uri written=Metadata.edit(a,m,q,save==1,mode);
+                    if(!m.video){
+                        long expected=q.optLong("date");
+                        Long modified=dates&&syncModified?Long.valueOf(expected):null;
+                        if(!dates&&save==0&&m.version>0)modified=m.version*1000L;
+                        PhotoDates system=PhotoDates.afterWrite(a,written,m.mime,expected,modified,dates);
+                        String warning=system.warning(expected,modified);
+                        if(!warning.isEmpty()){
+                            unconfirmed++;
+                            if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · ").append(warning);
                         }
                     }
-                    ok[0]++;
-                }catch(Exception e){if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · ").append(e.getMessage()==null?"请检查读写权限":e.getMessage());}
+                }
+                errors.remove(i);
+            }catch(Metadata.WriteDenied e){
+                errors.put(i,e.getMessage());
+                if(first&&save==0&&list.size()>1)denied.add(i);
+            }catch(Exception e){
+                String reason=e.getMessage();
+                errors.put(i,reason==null||reason.trim().isEmpty()?"请检查读写权限":reason);
             }
-        },()->{
-            a.reset();String title="已保存 "+ok[0]+" 项，跳过 "+(items.size()-ok[0])+" 项";
-            if(unconfirmed[0]>0)warnings.append("\n共 "+unconfirmed[0]+" 张照片已写入，部分时间未能确认同步。");
-            else if(dates&&save!=2&&ok[0]>0&&items.size()==1&&!list.get(0).video)
-                title=syncModified?"已核对系统拍摄时间和文件修改时间":"已核对系统拍摄时间";
-            if(warnings.length()>0)a.showText(title,warnings.toString());else a.toast(title);
-        });
+        }
+        void afterBatch(){
+            if(denied.isEmpty()){finish();return;}
+            new AlertDialog.Builder(a).setTitle(denied.size()+" 项需要单独授权")
+                    .setMessage("系统未允许写入部分原件。可以逐张申请权限继续保存，已保存的项目不会重复修改。")
+                    .setPositiveButton("逐张授权",(d,i)->retryNext())
+                    .setNegativeButton("跳过",(d,i)->finish())
+                    .setOnCancelListener(d->finish()).show();
+        }
+        void retryNext(){
+            if(denied.isEmpty()){finish();return;}
+            int i=denied.removeFirst();
+            a.authorize(Collections.singletonList(list.get(i)),
+                    ()->a.work("正在保存 "+list.get(i).name,()->write(i,false),this::retryNext),this::finish);
+        }
+        void finish(){
+            a.reset();
+            int ok=list.size()-errors.size(),unsupported=items.size()-list.size();
+            String title="已保存 "+ok+" / "+items.size()+" 项";
+            StringBuilder details=new StringBuilder();
+            if(unsupported>0)details.append("格式不支持写入，跳过 ").append(unsupported).append(" 项。\n");
+            if(!errors.isEmpty()){
+                details.append("未保存 ").append(errors.size()).append(" 项");
+                for(Map.Entry<Integer,String> entry:errors.entrySet()){
+                    if(details.length()>1600){details.append("\n…");break;}
+                    details.append("\n").append(list.get(entry.getKey()).name).append(" · ").append(entry.getValue());
+                }
+            }
+            if(unconfirmed>0)details.append("\n已写入但未确认时间同步 ").append(unconfirmed).append(" 项").append(warnings);
+            if(details.length()>0)a.showText(title,details.toString().trim());
+            else if(dates&&save!=2&&items.size()==1&&!list.get(0).video)
+                a.toast(syncModified?"已核对系统拍摄时间和文件修改时间":"已核对系统拍摄时间");
+            else a.toast(title);
+        }
     }
 }

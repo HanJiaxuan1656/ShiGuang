@@ -150,14 +150,16 @@ final class Metadata {
                 }catch(Exception ignored){}finally{r.release();}
             }
         }
-        if(m.meta.optBoolean("local")){
-            JSONObject local=m.meta;
+        mergeLocal(q,m.meta);
+        put(q,"stamp",stamp(m,original));
+        return q;
+    }
+    private static void mergeLocal(JSONObject q,JSONObject local)throws Exception{
+        if(local.optBoolean("local")){
             for(Iterator<String> it=local.keys();it.hasNext();){
                 String key=it.next();put(q,key,local.get(key));
             }
         }
-        put(q,"stamp",stamp(m,original));
-        return q;
     }
     static void skip(InputStream s,long n)throws IOException{
         while(n>0){long a=s.skip(n);if(a<=0){if(s.read()<0)throw new EOFException();a=1;}n-=a;}
@@ -310,11 +312,26 @@ final class Metadata {
         if(!check.has("tags")||!check.optString("tags").equals(q.optString("tags")))throw new IOException("标签未通过校验");
         return false;
     }
-    static void send(Context c,Media m,File source)throws Exception{
-        String expected=hash(new FileInputStream(source));
-        try(InputStream s=new FileInputStream(source);OutputStream out=c.getContentResolver().openOutputStream(m.uri,"rwt")){
-            if(out==null)throw new IOException("无法写入");copy(s,out);
+    // 只有在打开写入流前被拒绝才允许补授权。已经打开的流可能截断了文件，必须先回滚。
+    static final class WriteDenied extends IOException {
+        WriteDenied(Exception cause){super("没有获得此文件的写入权限",cause);}
+    }
+    private static OutputStream openForWrite(Context c,Media m)throws IOException{
+        try{
+            OutputStream out=c.getContentResolver().openOutputStream(m.uri,"rwt");
+            if(out==null)throw new IOException("无法打开原件写入");
+            return out;
+        }catch(SecurityException denied){throw new WriteDenied(denied);}
+        catch(FileNotFoundException error){
+            // 有的媒体提供程序通过文件描述符返回 EACCES。文件不存在或存储异常不重试。
+            if(error.getCause() instanceof android.system.ErrnoException&&
+                    ((android.system.ErrnoException)error.getCause()).errno==android.system.OsConstants.EACCES)
+                throw new WriteDenied(error);
+            throw error;
         }
+    }
+    private static void send(Context c,Media m,File source,OutputStream stream,String expected)throws Exception{
+        try(OutputStream out=stream;InputStream s=new FileInputStream(source)){copy(s,out);}
         if(!expected.equals(hash(m.open(c,true))))throw new IOException("文件回读失败");
     }
     static Uri duplicate(Context c,Media m,File file,String folder,String newName)throws Exception{
@@ -342,12 +359,24 @@ final class Metadata {
         try{
             tmp=File.createTempFile("stage-", ".tmp",dir);
             try(InputStream s=m.open(c,true);FileOutputStream out=new FileOutputStream(source)){copy(s,out);out.getFD().sync();}
-            if(source.length()!=m.size)throw new IOException("文件已变化，刷新后重试");
+            if(source.length()!=m.size){
+                if(dates!=DateWrite.ONLY||!m.matchesCompletedPhoto(c,source.length()))
+                    throw new IOException("文件仍在变化或原件已更换，请刷新后重试");
+                // 使用这次完整读取的原件重新取元数据，不沿用相机写入期间读到的旧字段。
+                long target=q.getLong("date");
+                for(Iterator<String> it=q.keys();it.hasNext();){it.next();it.remove();}
+                readPhoto(q,new ExifInterface(source));
+                if(!q.has("tags"))put(q,"tags","");
+                mergeLocal(q,m.meta);
+                put(q,"date",target);
+            }
             boolean patched=prepare(source,tmp,m,q,dates);
             if(asCopy)return duplicate(c,m,tmp,"拾光","SG_"+m.name);
-            if(!hash(new FileInputStream(source)).equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
-            try{send(c,m,tmp);}catch(Exception ex){
-                try{send(c,m,source);}catch(Exception failed){
+            String savedHash=hash(new FileInputStream(tmp)),originalHash=hash(new FileInputStream(source));
+            if(!originalHash.equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
+            OutputStream stream=openForWrite(c,m);
+            try{send(c,m,tmp,stream,savedHash);}catch(Exception ex){
+                try{send(c,m,source,openForWrite(c,m),originalHash);}catch(Exception failed){
                     rollbackFailed=true;throw new IOException("原件回写失败，请保留缓存中的临时文件 "+source.getName());
                 }
                 throw ex;

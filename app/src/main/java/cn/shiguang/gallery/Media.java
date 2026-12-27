@@ -143,6 +143,22 @@ final class Media {
     }
     static void sort(List<Media> list){list.sort((a,b)->Long.compare(b.date(),a.date()));}
     boolean writable(){return mime.equals("image/jpeg")||mime.equals("image/png")||mime.equals("image/webp")||mime.equals("video/mp4")||mime.equals("video/quicktime");}
+    // 多选期间不会刷新网格。相机可能在此时完成 HDR 合成，导致选中时的大小过期。
+    // 仅在原记录、名称、类型和实际读取长度都能对上时接受新大小。
+    boolean matchesCompletedPhoto(Context ctx,long bytes)throws InterruptedException{
+        if(video||trashed||bytes<=0||Build.VERSION.SDK_INT<30||!MediaStore.AUTHORITY.equals(uri.getAuthority()))return false;
+        String[] fields={"_id","date_added","_display_name","mime_type","_size","is_pending","is_trashed"};
+        for(int delay:new int[]{0,150,350,650}){
+            if(delay>0)Thread.sleep(delay);
+            try(Cursor c=ctx.getContentResolver().query(uri,fields,null,null,null)){
+                if(c==null||!c.moveToFirst()||c.isNull(1)||c.getLong(0)!=ContentUris.parseId(uri)
+                        ||!key.equals(uri+"#"+c.getLong(1))||!name.equals(c.getString(2))
+                        ||!mime.equals(c.getString(3))||c.isNull(6)||c.getInt(6)!=0)return false;
+                if(!c.isNull(5)&&c.getInt(5)==0&&c.getLong(4)==bytes)return true;
+            }catch(RuntimeException unavailable){return false;}
+        }
+        return false;
+    }
     InputStream open(Context ctx,boolean original)throws IOException{
         Uri u=original?MediaStore.setRequireOriginal(uri):uri;
         InputStream s=ctx.getContentResolver().openInputStream(u);

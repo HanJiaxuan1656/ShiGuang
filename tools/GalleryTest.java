@@ -55,7 +55,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.3.2",Updates.current(screen));
+        assertEquals("0.3.3",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -64,16 +64,16 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.3.1",Updates.current(screen),"0.3.3"}){
+        for(String v:new String[]{"0.3.2",Updates.current(screen),"0.3.4"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.3.3"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.3.4"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
         Application app=RuntimeEnvironment.getApplication();
         File test=File.createTempFile("update",".apk");
         try(FileOutputStream s=new FileOutputStream(test)){s.write(new byte[]{1,2,3});}
-        Updates.Release r=new Updates.Release("0.3.3","",String.join("",Collections.nCopies(64,"b")),3,"");
+        Updates.Release r=new Updates.Release("0.3.4","",String.join("",Collections.nCopies(64,"b")),3,"");
         assertThrows(SecurityException.class,()->Updates.verify(app,test,r));
         assertFalse(Updates.sameApp(new android.content.pm.PackageInfo(),null,r));
     }
@@ -833,12 +833,12 @@ public class GalleryTest {
         assertTrue(e.changes().isEmpty());
         e.fields.get("tags").setText("冬天 旅行 冬天");
         assertEquals(Collections.singletonMap("tags","冬天 旅行"),e.changes());
-        JSONObject q=e.edited(m,0,m.meta,e.changes(),false);
+        JSONObject q=e.edited(m,m.meta,e.changes(),null);
         assertEquals("冬天 旅行",q.getString("tags"));assertEquals(m.date(),q.getLong("date"));assertEquals(m.place(),q.getString("place"));
         e.fields.get("tags").setText("");assertEquals("",e.changes().get("tags"));e.s.d.dismiss();
         Editor batch=new Editor(a,a.library);batch.form();
         assertTrue(batch.changes().isEmpty());batch.fields.get("place").setText("北京");
-        assertEquals("猫 夏天",batch.edited(m,0,m.meta,batch.changes(),false).getString("tags"));
+        assertEquals("猫 夏天",batch.edited(m,m.meta,batch.changes(),null).getString("tags"));
         batch.s.d.dismiss();finish(a);
     }
     @Test public void tagOnlyPreservesCaptureAndOffsetAndDateEditRewritesExif()throws Exception{

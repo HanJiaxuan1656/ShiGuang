@@ -61,7 +61,7 @@ public class Main extends Ui {
     String[] lastSeenCounts;
     EditText input;
     Viewer viewer;
-    Runnable afterWrite,delayed;
+    Runnable afterWrite,writeCancelled,delayed;
     final ExecutorService scan=Executors.newSingleThreadExecutor();
     // 相机会分多次写入同一张照片，先合并通知，再在后台读取已经发布的媒体。
     private boolean watching,foreground,refreshDue;
@@ -588,18 +588,26 @@ public class Main extends Ui {
         requestPermissions(new String[]{Manifest.permission.ACCESS_MEDIA_LOCATION},7);return false;
     }
     void authorize(List<Media> items,Runnable task){
+        authorize(items,task,null);
+    }
+    void authorize(List<Media> items,Runnable task,Runnable cancelled){
         if(Build.VERSION.SDK_INT<30){toast("Android 10 请使用另存新图");return;}
         ArrayList<Uri> uris=new ArrayList<>();for(Media m:items)uris.add(m.uri);
         try{
-            PendingIntent pi=MediaStore.createWriteRequest(getContentResolver(),uris);afterWrite=task;
+            PendingIntent pi=MediaStore.createWriteRequest(getContentResolver(),uris);afterWrite=task;writeCancelled=cancelled;
             startIntentSenderForResult(pi.getIntentSender(),44,null,0,0,0);
-        }catch(Exception e){afterWrite=null;toast("无法申请写入，请尝试另存或分批选择");}
+        }catch(Exception e){
+            afterWrite=writeCancelled=null;toast("无法申请写入，请尝试另存或分批选择");
+            if(cancelled!=null)cancelled.run();
+        }
     }
     public void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(request==44){
-            Runnable next=afterWrite;afterWrite=null;
-            if(result==RESULT_OK&&next!=null)next.run();else toast("已取消，没有改动原件");
+            Runnable next=afterWrite,cancel=writeCancelled;afterWrite=writeCancelled=null;
+            if(result==RESULT_OK&&next!=null)next.run();
+            else if(cancel!=null)cancel.run();
+            else toast("已取消本次写入授权");
         }else if(request==DELETE_FOREVER){
             Set<String> keys=new HashSet<>(p.getStringSet(DELETE_KEYS,Collections.emptySet()));
             p.edit().remove(DELETE_KEYS).apply();
