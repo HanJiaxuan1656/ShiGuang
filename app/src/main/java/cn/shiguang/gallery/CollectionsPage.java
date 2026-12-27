@@ -34,6 +34,7 @@ final class CollectionsPage {
             if(tags.isEmpty())s.box.addView(a.body("在照片详情中添加标签后，这里就会出现对应相册。"));
             for(String t:tags.keySet())s.option("photo",t,tags.get(t).size()+" 项",()->a.album(t,tags.get(t),Main.AlbumKind.TAG));s.open();
         }));
+        l.addView(a.menu("edit","标签管理","合并、改名、分组和颜色",()->new Tags(a).center()));
         a.section(l,"我的相册");
         // 建一次成员位置表。避免对每个虚拟相册都遍历整座图库，长列表也只请求屏幕附近的封面。
         Map<String,?> prefs=a.p.getAll();List<String> names=new ArrayList<>();

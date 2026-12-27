@@ -6,6 +6,8 @@
 
 Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装包约 292 MB，含离线 AI 模型，无需账号、API Key 或个人服务器。
 
+**[v0.6.0 本地体验版使用指南](docs/拾光-v0.6.0.md)** · 新增空间清理、对比选片、标签管理、动态照片工具、局部和外部以图搜图、自然语言筛选、文字提取与识码。此版本尚未推送或发布，上方下载链接仍为已发布的 v0.5.0。
+
 ## 安装和第一次使用
 
 1. 用手机浏览器下载 APK，打开文件并按照系统提示安装。建议为安装、模型和缓存预留至少 1.5 GB。已安装同签名旧版本时直接覆盖安装，不要先卸载。需要保留旧版备份的用户请先在旧版中导出。
@@ -47,7 +49,7 @@ Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装�
 
 点击「我的标签」按标签原文精确查找，即使名称为“视频”也不会切换类型。打开结果后点「更多 → 为什么找到这项」可看筛选依据和片段时间。
 
-在搜索结果中打开图片或视频，选择「更多 → 调整搜索结果」，可以标记相关或隐藏误匹配。只有主动反馈时，才会把该查询和对应媒体引用保存在本机。同一查询会参考这些样本调整排序；点「重置此搜索的反馈」可撤销。反馈不写入原件，也不会训练或替换模型。
+在搜索结果中打开图片或视频，选择「更多 → 调整搜索结果」，可以标记相关或隐藏误匹配。主动反馈会把该查询和对应媒体引用保存在本机，和可选的搜索历史分别管理。同一查询会参考这些样本调整排序；点「重置此搜索的反馈」可撤销。反馈不写入原件，也不会训练或替换模型。
 
 「工具」中有两项独立的可选分析，建议充电时补建：
 
@@ -110,6 +112,6 @@ Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装�
 python tools/prepare_models.py
 ```
 
-使用 Android Studio 打开项目，或配置 JDK 17、Gradle 8.11.1 和 Android SDK 35 后运行 `gradle :app:assembleDebug`。本次发行版使用 [Windows 打包脚本](tools/build.ps1) 直接调用 Android SDK Build Tools 35。脚本的 `-Kit` 目录应含 `sdk/` 和 [依赖配置](app/build.gradle) 中四个对应版本的 AAR。首次运行脚本会生成本地签名，请自行保管密钥。发行签名私钥不在仓库中。
+使用 Android Studio 打开项目，或配置 JDK 17、Gradle 8.11.1 和 Android SDK 35 后运行 `gradle :app:assembleDebug`。本次发行版使用 [Windows 打包脚本](tools/build.ps1) 直接调用 Android SDK Build Tools 35。脚本的 `-Kit` 目录应含 `sdk/` 和 [依赖配置](app/build.gradle) 中四个对应版本的 AAR。脚本会从 Maven Central 获取 ZXing Core 3.5.3 和 Square GIF Encoder 0.10.1 并校验 SHA-256，已有缓存时直接校验复用。首次运行脚本会生成本地签名，请自行保管密钥。发行签名私钥不在仓库中。
 
 [模型及组件说明](app/src/main/assets/NOTICE.txt) · [第三方许可](app/src/main/assets/licenses) · [图文模型量化脚本](tools/quantize.py) · [Robolectric 测试](tools/GalleryTest.java)

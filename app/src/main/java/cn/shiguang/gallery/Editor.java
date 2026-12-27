@@ -34,11 +34,13 @@ final class Editor {
         EditText e=a.field(value==null&&!key.equals("tags")?"多项不同，留空保留各自的值":label,old);
         initial.put(key,old.trim());fields.put(key,e);titles.put(key,label);s.box.addView(e);a.space(s.box,7);
     }
-    void open(){
+    Map<Media,String> plannedTags,previousTags;
+    void open(){prepare(this::form);}
+    void prepare(Runnable ready){
         boolean original=a.has("ACCESS_MEDIA_LOCATION");
         List<Media> pending=new ArrayList<>();
         for(Media m:items)if(!m.str("stamp").equals(Metadata.stamp(m,original)))pending.add(m);
-        if(pending.isEmpty()){form();return;}
+        if(pending.isEmpty()){ready.run();return;}
         // A newly opened item may still be waiting for the library-wide metadata scan.
         a.work("正在读取已有信息…",()->{
             int failed=0;
@@ -47,7 +49,7 @@ final class Editor {
                 catch(Exception e){failed++;}
             }
             if(failed>0)a.toast(failed+" 项无法读取完整信息，已保留可用内容");
-        },this::form);
+        },ready);
     }
     void form(){
         s=a.new Sheet(items.size()==1?"编辑信息":"批量编辑  ·  "+items.size()+" 项");
@@ -60,6 +62,8 @@ final class Editor {
         if(items.size()>1)s.box.addView(a.menu("info","逐项查看原信息","",this::originals));
         s.box.addView(a.txt("标签",16,a.ink,true));a.space(s.box,6);
         add("tags","请添加标签，用空格分隔");
+        if(items.size()==1)new Tags(a).quick(s.box,fields.get("tags"));
+        else s.option("select","追加、删除或合并标签","进入独立标签操作，未保存的其他输入会丢弃",()->new Tags(a).edit(items));
         a.section(s.box,"拍摄时间与地点");
         s.box.addView(a.menu("photo","从其他照片复制","选择日期、时间、地点或标签",this::reference));
         LinearLayout r=a.row();s.box.addView(r);
@@ -238,7 +242,11 @@ final class Editor {
                 for(int i=0;i<list.size();i++)write(i,true);
             },this::afterBatch);
         }
+        Map<String,String> editsFor(Media item){
+            return plannedTags==null?changes:Collections.singletonMap("tags",plannedTags.get(item));
+        }
         void local(int i,boolean includeDate){
+            Map<String,String> changes=editsFor(list.get(i));
             Media m=list.get(i);
             // 仅记录用户真的改过的字段，包括主动清空的空字符串。已写入原件的日期不再覆盖。
             JSONObject local=Metadata.localChanges(m);
@@ -254,11 +262,17 @@ final class Editor {
             boolean split=choice==Alternative.SPLIT,still=choice==Alternative.STILL;
             boolean timeSaved=false;
             try{
+                if(previousTags!=null&&!Objects.equals(previousTags.get(m),m.tags()))
+                    throw new java.io.IOException("标签在预览后发生变化，请重新选择");
                 if(save==2||choice==Alternative.LOCAL)local(i,dates);
                 else{
                     // 分开保存时重新读原件，不把本机标签、坐标或本次扩展字段交给文件写入器。
-                    Map<String,String> fields=split?Collections.emptyMap():changes;
-                    JSONObject q=edited(m,Metadata.readFile(a,m,true),fields,dates?targets[i]:null);
+                    Map<String,String> fields=split?Collections.emptyMap():editsFor(m);
+                    JSONObject original=Metadata.readFile(a,m,true);
+                    if(previousTags!=null&&!Metadata.localChanges(m).has("tags")
+                            &&!previousTags.get(m).equals(original.optString("tags","")))
+                        throw new java.io.IOException("原件标签已变化，请刷新后重试");
+                    JSONObject q=edited(m,original,fields,dates?targets[i]:null);
                     Metadata.DateWrite mode=!dates?Metadata.DateWrite.KEEP:
                             fields.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
                     Uri written;
@@ -341,6 +355,10 @@ final class Editor {
                     ()->a.work("正在保存 "+list.get(i).name,()->write(i,false),this::retryNext),this::finish);
         }
         void finish(){
+            for(int i=0;i<list.size();i++)if(!errors.containsKey(i)){
+                String tags=editsFor(list.get(i)).get("tags");
+                if(tags!=null&&!tags.isEmpty()){Tags.remember(a,tags);break;}
+            }
             a.afterEdit(position);
             int ok=list.size()-errors.size(),unsupported=items.size()-list.size();
             String title="已保存 "+ok+" / "+items.size()+" 项";

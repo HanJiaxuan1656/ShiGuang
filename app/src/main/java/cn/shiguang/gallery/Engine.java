@@ -145,7 +145,8 @@ final class Engine implements AutoCloseable {
     byte[] fullFrame(Bitmap photo)throws Exception{
         return encode(((float[][])image("visual",photo,224,224,MEAN,STD,false))[0]);
     }
-    String ocr(Bitmap b)throws Exception{
+    String ocr(Bitmap b)throws Exception{return ocr(b,null);}
+    String ocr(Bitmap b,List<ReadText.Line> regions)throws Exception{
         if(keys==null){keys=lines("ppocr_keys_v1.txt");keys.add(" ");}
         float ratio=Math.min(1,768f/Math.max(b.getWidth(),b.getHeight()));
         int w=32*Math.max(1,Math.round(b.getWidth()*ratio/32)),h=32*Math.max(1,Math.round(b.getHeight()*ratio/32));
@@ -175,8 +176,12 @@ final class Engine implements AutoCloseable {
                 if(best>0&&best!=last&&best<=keys.size()&&row[best]>.35f)word.append(keys.get(best-1));
                 last=best;
             }
-            if(word.length()>0)text.append(word).append(' ');
-            if(++count>=48||Indexer.stop)return text.toString();
+            if(word.length()>0){
+                text.append(word).append(' ');
+                if(regions!=null)regions.add(new ReadText.Line(new Rect(left*b.getWidth()/w,top*b.getHeight()/h,
+                        (right+1)*b.getWidth()/w,(bottom+1)*b.getHeight()/h),word.toString()));
+            }
+            if(++count>=(regions==null?48:160)||regions==null&&Indexer.stop)return text.toString();
         }
         return text.toString();
     }

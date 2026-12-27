@@ -15,7 +15,19 @@ $out=Join-Path $Kit "compile"
 New-Item -ItemType Directory -Force $out,'out',"$out\classes","$out\dex","$out\lib" | Out-Null
 if(Test-Path "$out\classes\cn"){Get-ChildItem "$out\classes\cn" -Filter '*.class' -Recurse -File | Remove-Item -Force}
 $deps=@('exifinterface-1.4.1','onnxruntime-android-1.22.0','vosk-android-0.3.75','jna-5.18.1')
+# 与 Gradle 保持相同依赖。首次下载后每次构建仍校验文件，避免缓存损坏。
 $libs=@()
+foreach ($item in @(
+    @{path='com/google/zxing/core/3.5.3/core-3.5.3.jar';hash='8D8064C1636FDAEF7189DD9055C7D59950A8940A12F2293956446EC3C109FD82'},
+    @{path='com/squareup/gifencoder/0.10.1/gifencoder-0.10.1.jar';hash='EE1A938B897EA68B9CFA6813EDF361F0AA69ED363EED96F91BF3811EACD2053E'}
+)){
+    $file=Join-Path $Kit (Split-Path $item.path -Leaf)
+    if(!(Test-Path -LiteralPath $file)){
+        Invoke-WebRequest -Uri ("https://repo.maven.apache.org/maven2/"+$item.path) -OutFile $file
+    }
+    if((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $item.hash){throw "Dependency verification failed: $file"}
+    $libs+=$file
+}
 foreach ($lib in $deps){
  $dir="$Kit\deps\$lib"
  if(!(Test-Path "$dir\classes.jar")){

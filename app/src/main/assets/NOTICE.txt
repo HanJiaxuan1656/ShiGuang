@@ -15,4 +15,7 @@
 • JNA 5.18.1，Apache 2.0。
 • AndroidX ExifInterface 1.4.1，Android Open Source Project，Apache 2.0。
 
+• ZXing Core 3.5.3，ZXing authors，Apache 2.0，https://github.com/zxing/zxing
+• GIF Encoder 0.10.1，Square, Inc.，Apache 2.0，https://github.com/square/gifencoder
+
 组件出处与许可文件随安装包收录于 assets/licenses/。

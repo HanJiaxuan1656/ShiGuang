@@ -17,11 +17,11 @@ public class ShareFiles extends ContentProvider {
     static void sweep(Context c){File[] files=folder(c).listFiles();if(files!=null)for(File f:files)if(System.currentTimeMillis()-f.lastModified()>3600000L)f.delete();}
     private File resolve(Uri uri){
         String name=uri.getLastPathSegment();
-        if(name==null||!name.matches("[a-f0-9-]{36}\\.(jpg|mp4)"))throw new SecurityException();
+        if(name==null||!name.matches("[a-f0-9-]{36}\\.(jpg|mp4|gif|txt)"))throw new SecurityException();
         return new File(folder(getContext()),name);
     }
     public boolean onCreate(){return true;}
-    public String getType(Uri uri){return resolve(uri).getName().endsWith(".mp4")?"video/mp4":"image/jpeg";}
+    public String getType(Uri uri){String n=resolve(uri).getName();return n.endsWith(".mp4")?"video/mp4":n.endsWith(".gif")?"image/gif":n.endsWith(".txt")?"text/plain":"image/jpeg";}
     public ParcelFileDescriptor openFile(Uri uri,String mode)throws FileNotFoundException{
         if(!"r".equals(mode))throw new SecurityException();
         return ParcelFileDescriptor.open(resolve(uri),ParcelFileDescriptor.MODE_READ_ONLY);

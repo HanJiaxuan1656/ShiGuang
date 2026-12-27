@@ -23,7 +23,7 @@ final class Viewer {
     Viewer(Main a){this.a=a;}
     void stop(){
         serial++;
-        if(video!=null){video.stopPlayback();video=null;}
+        stopVideo();
         if(temp!=null){temp.delete();temp=null;}
     }
     // Keep the search field, adapter, hit offsets and scroll position while viewing a result.
@@ -66,6 +66,13 @@ final class Viewer {
                 }catch(Throwable e){a.toast(item.trashed?"系统未提供预览，仍可尝试恢复":"原图暂不可用");}
             });
         }
+        Search.Hit result=a.hits.get(item);
+        if(!m.video&&!a.inTrash&&result!=null&&result.why.contains("画面文字")&&a.lastSearch!=null){
+            String words=a.lastSearch.highlight();
+            TextView read=a.pill("定位文字",true,()->new ReadText(a).open(Collections.singletonList(item),words));
+            FrameLayout.LayoutParams params=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.BOTTOM|Gravity.END);
+            params.setMargins(0,0,a.dp(16),a.dp(18));stage.addView(read,params);
+        }
         if(m.motion()){
             TextView live=a.pill("◉  播放动态",true,()->motion(item,token));
             FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP|Gravity.START);
@@ -79,25 +86,39 @@ final class Viewer {
     void play(Uri u,int offset){
         video=new VideoView(a);stage.addView(video,new FrameLayout.LayoutParams(MATCH,MATCH,Gravity.CENTER));
         MediaController controls=new MediaController(a);video.setMediaController(controls);controls.setAnchorView(video);
-        video.setOnPreparedListener(mp->{if(offset>0)mp.seekTo(offset);mp.start();});
-        video.setOnCompletionListener(mp->{if(m.motion()){stage.removeView(video);stopVideo();}});
-        video.setOnErrorListener((mp,x,y)->{a.toast("此片段暂不支持播放");if(video!=null){stage.removeView(video);stopVideo();}return true;});
+        VideoView playing=video;
+        if(m.motion()){
+            stopPlayback=a.pill("停止动态",true,this::stopVideo);
+            stage.addView(stopPlayback,new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP|Gravity.END));
+        }
+        video.setOnPreparedListener(mp->{
+            if(video!=playing)return;
+            if(m.motion()){
+                mp.setLooping(a.p.getBoolean("motionLoop",false));
+                if(a.p.getBoolean("motionMute",false))mp.setVolume(0,0);
+            }
+            if(offset>0)mp.seekTo(offset);mp.start();
+        });
+        video.setOnCompletionListener(mp->{if(video==playing&&m.motion())stopVideo();});
+        video.setOnErrorListener((mp,x,y)->{a.toast("此片段暂不支持播放");if(video==playing)stopVideo();return true;});
         video.setVideoURI(u);
     }
-    void stopVideo(){if(video!=null)video.stopPlayback();video=null;}
+    TextView stopPlayback;
+    void stopVideo(){
+        VideoView old=video;video=null;
+        if(old!=null){old.stopPlayback();stage.removeView(old);}
+        if(stopPlayback!=null){stage.removeView(stopPlayback);stopPlayback=null;}
+    }
     void motion(Media source,int token){
         if(video!=null)return;
         a.work("读取动态片段…",()->{
-            File f=File.createTempFile("motion-",".mp4",a.getCacheDir());
-            try(InputStream s=source.open(a,a.has("ACCESS_MEDIA_LOCATION"));FileOutputStream o=new FileOutputStream(f)){
-                Metadata.skip(s,source.meta.getLong("motion"));Metadata.copy(s,o);
-            }
-            if(temp!=null)temp.delete();temp=f;
+            if(temp==null||!temp.isFile())temp=MotionTools.extract(a,source);
         },()->{if(token==serial)play(Uri.fromFile(temp),0);});
     }
     void gestures(ImageView img){
         GestureDetector g=new GestureDetector(a,new GestureDetector.SimpleOnGestureListener(){
             public boolean onDown(MotionEvent e){return true;}
+            public void onLongPress(MotionEvent e){if(m.motion()&&!a.inTrash)motion(m,serial);}
             public boolean onSingleTapConfirmed(MotionEvent e){visible=!visible;top.setVisibility(visible?0:4);dock.setVisibility(visible?0:4);return true;}
             public boolean onDoubleTap(MotionEvent e){
                 if(img.getScaleX()>1.01f)zoom(img,1);else{img.setPivotX(e.getX());img.setPivotY(e.getY());zoom(img,2.4f);}return true;
@@ -150,6 +171,12 @@ final class Viewer {
         }
         if(retained>0&&a.lastSearch!=null&&!a.lastSearch.feedbackKey.isEmpty())
             s.option("search","调整搜索结果","标记相关或隐藏误匹配",()->a.searchFeedback(m));
+        if(!m.video){
+            s.option("search","框选搜图","选择局部画面，匹配本机照片与视频",()->new ImageQuery(a,m,false).open());
+            s.option("select","提取文字与识码","识别文字、二维码或条形码",()->new ReadText(a).open(Collections.singletonList(m),a.lastSearch==null?"":a.lastSearch.highlight()));
+        }
+        if(m.motion())s.option("play","动态照片","逐帧选图、提取视频、循环与分享",()->{stopVideo();new MotionTools(this).open();});
+        s.option("select","管理标签","追加、删除或合并",()->new Tags(a).edit(Collections.singletonList(m)));
         s.option("albums","加入相册","选择或新建虚拟相册",()->new CollectionsPage(a).add(Collections.singletonList(m)));
         s.option("edit","重命名","仅修改文件名",()->a.rename(Collections.singletonList(m)));
         s.option("search","查找相似画面","使用本机画面索引",()->{

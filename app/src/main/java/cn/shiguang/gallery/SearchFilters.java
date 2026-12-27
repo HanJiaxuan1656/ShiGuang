@@ -14,6 +14,7 @@ final class SearchFilters {
     private static final Pattern REQUEST=Pattern.compile("^(?:请)?(?:(?:帮我|给我)(?:找|查找|搜索)(?:一下)?|找一下|找一找|找找|查找一下|搜索一下)\\s*(?=.+)");
     final Set<String> tags=new LinkedHashSet<>(),people=new LinkedHashSet<>(),places=new LinkedHashSet<>();
     final List<String> types=new ArrayList<>();
+    final NaturalFilters natural=new NaturalFilters();
     final String remaining;
     boolean saved,invalid;
     SearchFilters(String text){
@@ -45,6 +46,8 @@ final class SearchFilters {
             types.add("收藏");body=body.replaceFirst("^收藏的?\\s*","");
         }
         body=body.replaceFirst("^(?:拍摄|拍|录制|录)的\\s*","");
+        body=natural.parse(body,saved);
+        invalid|=natural.invalid;
         if(tail.isEmpty()){
             if(body.matches("(?:屏幕)?截[图屏](?:照片|图片)?")){types.add("截图");body="";}
             else if(body.equals("动态照片")||body.equals("实况照片")){types.add("动态");body="";}
@@ -55,7 +58,7 @@ final class SearchFilters {
             if(!date.dated()||!date.content.isEmpty())invalid=true;
         }
     }
-    boolean any(){return !tags.isEmpty()||!people.isEmpty()||!places.isEmpty()||!types.isEmpty()||invalid;}
+    boolean any(){return !natural.labels.isEmpty()||!tags.isEmpty()||!people.isEmpty()||!places.isEmpty()||!types.isEmpty()||invalid;}
     private static boolean includes(String text,String word){
         for(String entry:split(text))if(entry.equalsIgnoreCase(word))return true;
         return false;
@@ -77,11 +80,17 @@ final class SearchFilters {
             default:return false;
         }
         for(String tag:tags)if(!includes(m.tags(),tag))return false;
-        for(String place:places)if(!m.place().toLowerCase(Locale.ROOT).contains(place))return false;
+        for(String place:places){
+            boolean ok=false;
+            for(String option:place.split("或者|或|\\|"))
+                if(!option.isEmpty()&&m.place().toLowerCase(Locale.ROOT).contains(option)){ok=true;break;}
+            if(!ok)return false;
+        }
         return true;
     }
     void narrow(Main a,Map<String,Media> pool){
         if(!any())return;
+        natural.narrow(a,pool);
         pool.values().removeIf(m->!basic(a,m));
         if(people.isEmpty()||pool.isEmpty())return;
         // 手填姓名按完整名字匹配；旧版已有姓名的用户可用本地人脸向量补充证据。
@@ -108,7 +117,7 @@ final class SearchFilters {
         });
     }
     String summary(){
-        List<String> parts=new ArrayList<>(types);
+        List<String> parts=new ArrayList<>(types);parts.addAll(natural.labels);
         if(!tags.isEmpty())parts.add("标签："+join(tags));
         if(!places.isEmpty())parts.add("地点："+join(places));
         if(!people.isEmpty())parts.add("人物："+join(people));
@@ -146,7 +155,7 @@ final class SearchFilters {
             for(int i=1;i<=3;i++)for(String word:split(fields[i].getText().toString()))terms.add(labels[i]+"："+word);
             String body=fields[4].getText().toString().trim();if(!body.isEmpty())terms.add(body);
             if(terms.isEmpty()){a.toast("请至少选择一个条件");return;}
-            sheet.d.dismiss();a.input.setText(join(terms));a.input.setSelection(a.input.length());a.hideKeyboard();a.runSearch(true);
+            sheet.d.dismiss();new SearchShortcuts(a).submit(join(terms));a.input.setText(join(terms));a.input.setSelection(a.input.length());a.hideKeyboard();a.runSearch(true);
         });
         sheet.open();
     }

@@ -275,6 +275,19 @@ final class Search {
     void typed(String term,int id,Engine engine)throws Exception{
         runId=id;find(term,null,engine);
     }
+    // 区域和外部照片直接编码，不要求参考图已建立索引。候选仍遵循图库权限和版本检查。
+    void byPixels(Media source,VisualRank rank){
+        if(source!=null){
+            exampleKey=source.key;exampleStamp=source.stamp();
+            media.remove(exampleKey);
+        }
+        try(Cursor c=a.db.visualRows()){
+            if(c.moveToFirst())visual(new Query(""),source,rank,c);
+        }finally{media.clear();}
+    }
+    String highlight(){
+        return parsed==null||"voice".equals(parsed.intent.channel)?"":parsed.phrase;
+    }
     void find(String term,Media example)throws Exception{find(term,example,null);}
     private void find(String term,Media example,Engine shared)throws Exception{
         if(example!=null){exampleKey=example.key;exampleStamp=example.stamp();}
