@@ -14,6 +14,7 @@ final class PhotoGrid extends ListView {
     private boolean cancelChild;
     private final Paint marker=new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean drawMarker;
+    private View topButton,bottomButton;
     private final Runnable hideMarker=()->{drawMarker=false;invalidate();};
 
     PhotoGrid(Main activity){
@@ -25,6 +26,7 @@ final class PhotoGrid extends ListView {
             boolean scrolling;
             public void onScrollStateChanged(AbsListView v,int state){scrolling=state!=SCROLL_STATE_IDLE;}
             public void onScroll(AbsListView v,int index,int count,int total){
+                updateEdges();
                 if(count==0)return;
                 int next=v.getChildAt(0).getTop();
                 if(first>=0&&(scrolling||edge!=0)&&(first!=index||top!=next)){
@@ -36,6 +38,32 @@ final class PhotoGrid extends ListView {
                 first=index;top=next;
             }
         });
+    }
+    void addEdgeButtons(LinearLayout filters){
+        View divider=new View(a);divider.setBackgroundColor(a.line);filters.addView(divider,a.dp(1),a.dp(22));
+        topButton=a.icon("top","回到顶部",a.accent,()->jumpToEdge(false));
+        bottomButton=a.icon("bottom","滑到底部",a.accent,()->jumpToEdge(true));
+        filters.addView(topButton);filters.addView(bottomButton);a.space(filters,5);
+        updateEdges();
+    }
+    @Override protected void onLayout(boolean changed,int left,int top,int right,int bottom){
+        super.onLayout(changed,left,top,right,bottom);
+        // 首次绑定适配器时尚无子行；筛选重建和 setSelectionFromTop 也可能只触发布局。
+        updateEdges();
+    }
+    private void updateEdges(){
+        if(topButton==null)return;
+        setAvailable(topButton,canScrollList(-1));setAvailable(bottomButton,canScrollList(1));
+    }
+    private void setAvailable(View button,boolean available){
+        button.setEnabled(available);button.setAlpha(available?1f:.32f);
+    }
+    private void jumpToEdge(boolean bottom){
+        if(a.grid!=this||getCount()==0||selecting())return;
+        // 直接按适配器行跳转，几万张照片也不逐行滚动。横屏下最后一行可能比视口还高。
+        a.scrollRow=bottom?getCount()-1:0;
+        a.scrollY=bottom?Math.min(0,getHeight()-getListPaddingTop()-getListPaddingBottom()-getWidth()/a.span):0;
+        setSelectionFromTop(a.scrollRow,a.scrollY);
     }
     @Override protected void dispatchDraw(Canvas canvas){
         super.dispatchDraw(canvas);

@@ -28,16 +28,18 @@ public class Main extends Ui {
     static volatile boolean visible,changingFiles;
     SharedPreferences p;
     Media.Store db;
+    final TrashIndex trashIndex=new TrashIndex(this);
     List<Media> library=new ArrayList<>(),shown=new ArrayList<>();
     final Set<Media> selected=new LinkedHashSet<>();
     final Map<Media,Search.Hit> hits=new HashMap<>();
     Set<String> subset;
-    enum AlbumKind { FIXED, FAVORITES, VIRTUAL }
+    enum AlbumKind { FIXED, FAVORITES, VIRTUAL, TAG, VIDEOS, MOTION }
     AlbumKind albumKind=AlbumKind.FIXED;
     int tab,filter,span,trashQuery,scrollY,scrollRow;
     volatile int epoch,queryId;
     Search similar,lastSearch;
-    String category="",query="";
+    String category="",query="",exactTag;
+    boolean moreResults;
     boolean loaded,busy,showing=false,inTrash;
     List<Media> trashItems;
     String trashError;
@@ -53,6 +55,8 @@ public class Main extends Ui {
         for(int i=0;i<rows.length;i++)if(indexButtons[i]!=null)indexButtons[i].setText("  "+rows[i]);
     }
     void updateIndexPanel(){
+        if(wasIndexing&&!Indexer.active)refreshCounts();
+        wasIndexing=Indexer.active;
         String status=Indexer.status.isEmpty()?p.getString("lastIndex","本机离线运行"):Indexer.status;
         progress.setText(Indexer.active&&Indexer.stop?"正在暂停…":status);
         trigger.setText(Indexer.active?"暂停分析":"开始 / 继续后台分析");
@@ -63,16 +67,23 @@ public class Main extends Ui {
         }
     }
     String[] lastSeenCounts;
+    boolean wasIndexing;
     EditText input;
     Viewer viewer;
     Runnable afterWrite,writeCancelled,delayed;
     final ExecutorService scan=Executors.newSingleThreadExecutor();
     // 相机会分多次写入同一张照片，先合并通知，再在后台读取已经发布的媒体。
-    private boolean watching,foreground,refreshDue;
+    private boolean watching,foreground,refreshDue,metadataDue;
     private volatile int libraryQuery;
+    private Uri changedItem;
+    private boolean fullRefresh,reading;
     private final ContentObserver changes=new ContentObserver(ui){
-        @Override public void onChange(boolean self){
+        @Override public void onChange(boolean self){onChange(self,(Uri)null,0);}
+        @Override public void onChange(boolean self,Uri uri,int flags){
             if(!foreground)return;
+            // 400 ms 内同一项的多次通知只读一次；不同来源合并、删除或来源不明确时走完整清单。
+            if(!Media.singleChange(uri,flags)||changedItem!=null&&!changedItem.equals(uri))fullRefresh=true;
+            else changedItem=uri;
             ui.removeCallbacks(refreshMedia);
             ui.postDelayed(refreshMedia,400);
         }
@@ -84,7 +95,7 @@ public class Main extends Ui {
         if(!foreground||isDestroyed()||!access())return;
         refreshDue=deferRefresh();
         if(refreshDue)return;
-        if(inTrash)readTrash();else load(true);
+        if(inTrash){changedItem=null;fullRefresh=true;readTrash();}else load(true);
     };
     // 搜索模型只由 searchThread 访问，回收也在同一队列执行，避免在推理过程中关闭会话。
     private Engine textEngine;
@@ -95,6 +106,9 @@ public class Main extends Ui {
     };
     final Runnable tick=new Runnable(){
         public void run(){
+            if(foreground&&metadataDue&&!deferRefresh()&&!inTrash){
+                metadataDue=false;refreshMetadataView();
+            }
             if(foreground&&refreshDue&&!deferRefresh())refreshMedia.run();
             if(visible&&progress!=null&&tab==3&&!showing){
                 updateIndexPanel();
@@ -104,7 +118,8 @@ public class Main extends Ui {
     };
     public void onCreate(Bundle b){
         super.onCreate(b);p=getSharedPreferences("sg",0);db=Media.Store.get(this);
-        Updates.startup(this);
+        Updates.startup(this);AutoIndexJob.schedule(this);
+        WriteRecovery.checkOnStart(this);
         span=p.getInt("span",3);ui.post(tick);ShareFiles.sweep(this);render();
     }
     @Override void finishSearch(){
@@ -130,9 +145,15 @@ public class Main extends Ui {
             load();
         }
     }
-    public void onConfigurationChanged(Configuration c){super.onConfigurationChanged(c);colors();if(!showing)root.post(this::render);}
+    public void onConfigurationChanged(Configuration c){
+        Timeline.Position saved=capturePosition(Collections.emptyList());
+        super.onConfigurationChanged(c);colors();
+        int page=queryId;
+        if(!showing)root.post(()->{if(!showing&&page==queryId)renderAt(saved);});
+    }
     protected void onResume(){
-        super.onResume();visible=true;foreground=true;
+        super.onResume();visible=true;foreground=true;fullRefresh=true;
+        if(Indexer.automatic)Indexer.stop=true;
         if(!access()){
             refreshDue=false;
             if(showing)viewer.stop();
@@ -160,50 +181,69 @@ public class Main extends Ui {
     void load(){load(false);}
     private void load(boolean automatic){
         if(!access()){render();return;}
+        // 较新的请求会作废前一个请求。两者有重叠时必须全量核对，否则可能漏掉前一次通知。
+        Uri single=automatic&&!fullRefresh&&!reading?changedItem:null;
+        reading=true;changedItem=null;fullRefresh=false;
         int request=++libraryQuery,started=epoch;
+        // 手动重读（包括编辑后、授权变更后）始终以数据库为准；自动刷新只装载差量。
+        List<Media> previous=automatic&&loaded?new ArrayList<>(library):null;
         io.execute(()->{
             if(request!=libraryQuery)return;
             List<Media> list;
-            try{list=Media.list(this);}catch(Exception e){toast("媒体库读取失败，请检查权限后重试");return;}
+            try{list=Media.refresh(this,previous,single);}catch(Exception e){
+                ui.post(()->{if(request==libraryQuery){reading=false;fullRefresh=true;}});
+                toast("媒体库读取失败，请检查权限后重试");return;
+            }
+            // 系统清空回收站不会改变正常图库，必须在 sameLibrary 的提前返回之前核对。
+            try{trashIndex.libraryChanged(list);}catch(RuntimeException unavailable){/* 保留索引，下次刷新重试。 */}
             ui.post(()->{
-                if(request!=libraryQuery||started!=epoch||isDestroyed())return;
+                if(request!=libraryQuery||isDestroyed())return;
+                reading=false;
+                if(started!=epoch){fullRefresh=true;return;}
                 if(automatic){
-                    if(!foreground||deferRefresh()||inTrash){refreshDue=true;return;}
-                    if(loaded&&Media.sameLibrary(library,list))return;
+                    if(!foreground||deferRefresh()||inTrash){fullRefresh=true;refreshDue=true;return;}
+                    if(list==previous||loaded&&Media.sameLibrary(library,list))return;
                 }
-                boolean checkRemoved=automatic&&loaded&&Media.missingItems(library,list);
                 int token=++epoch;
                 Timeline.Position position=capturePosition(Collections.emptyList());
                 loaded=true;library=list;selected.clear();
                 if(similar!=null){similar.refreshSimilar(list);syncSimilarKeys();}
                 if(!showing&&(!automatic||tab!=3||similar!=null))renderAt(position);
+                else if(!showing&&progress!=null)refreshCounts();
                 if(scan.isShutdown())return;
                 scan.execute(()->{
-                    // 权限缩小或存储卡卸载也会造成项目消失，只清理系统明确标为已删除的项目。
-                    if(checkRemoved)try{
-                        Set<String> trashed=new HashSet<>();
-                        for(Media m:Media.list(this,true))trashed.add(m.key);
-                        if(token==epoch)db.removeAnalysis(trashed);
-                    }catch(RuntimeException ignored){}
                     boolean full=has("ACCESS_MEDIA_LOCATION");int updates=0;
                     for(Media m:list){
                         if(token!=epoch||isDestroyed())return;
                         if(m.str("stamp").equals(Metadata.stamp(m,full)))continue;
+                        // 批量操作可能持续数分钟。等待它结束而非把其间尚未扫描的项目全部跳过。
+                        while(changingFiles){
+                            if(token!=epoch||isDestroyed())return;
+                            try{Thread.sleep(100);}catch(InterruptedException stopped){Thread.currentThread().interrupt();return;}
+                        }
                         try{
+                            org.json.JSONObject before=m.meta;
                             org.json.JSONObject q=Metadata.scan(this,m,full);
                             if(token!=epoch)return;
-                            m.meta=q;db.save(m);updates++;
+                            // 大图库首次扫描可能与本机编辑交错。若字段已经更新就放弃过期的读取结果。
+                            if(db.saveScan(m,before,q))updates++;
                         }catch(Exception ignored){}
                     }
                     if(updates>0)ui.post(()->{
-                        if(token==epoch&&!showing&&(tab==0||subset!=null)&&selected.isEmpty()){
-                            Timeline.Position current=capturePosition(Collections.emptyList());
-                            sort(library);renderAt(current);
-                        }
+                        if(token!=epoch||isDestroyed()||inTrash)return;
+                        if(showing||!selected.isEmpty()){metadataDue=true;return;}
+                        refreshMetadataView();
                     });
                 });
             });
         });
+    }
+    void refreshMetadataView(){
+        metadataDue=false;
+        Timeline.Position current=capturePosition(Collections.emptyList());sort(library);
+        // 保留输入框、光标和键盘；搜索线程自己的序号会丢弃旧结果。
+        if(tab==2&&input!=null&&subset==null){scrollRow=current.row;scrollY=current.offset;runSearch(true);}
+        else if(tab!=3||subset!=null)renderAt(current);
     }
     void remember(){
         // 刚重绘但尚未布局的 ListView 会报告第 0 行，不能用它覆盖待恢复的位置。
@@ -238,7 +278,7 @@ public class Main extends Ui {
     void navigate(int page){
         boolean leavingTrash=inTrash;
         inTrash=false;trashItems=null;similar=null;albumKind=AlbumKind.FIXED;
-        selected.clear();category="";subset=null;query="";hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
+        selected.clear();category="";subset=null;query="";exactTag=null;moreResults=false;hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
         hideKeyboard();render();
         if(leavingTrash)refreshMedia.run();
     }
@@ -279,12 +319,23 @@ public class Main extends Ui {
         else if(subset!=null||tab==0)timeline();
         else if(tab==2)search();
         else {
-            ScrollView sc=new ScrollView(this);LinearLayout l=col();pad(l,18,4);sc.addView(l);fill(root,sc);
-            if(tab==1)new CollectionsPage(this).albums(l);else tools(l);
+            LinearLayout l=col();pad(l,18,4);
+            if(tab==1)new CollectionsPage(this).albums(l);
+            else{ScrollView sc=new ScrollView(this);sc.addView(l);fill(root,sc);tools(l);}
         }
         root.addView(nav);
     }
     void settings(){startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));}
+    // 每次点击都重新取当前界面的选择。旧工具栏、已折叠的结果和过期列表都不能提交操作。
+    void withSelection(java.util.function.Consumer<List<Media>> action){
+        if(selected.isEmpty()||!new HashSet<>(shown).containsAll(selected)){
+            selected.clear();refreshSelection();toast("列表已变化，请重新选择");return;
+        }
+        action.accept(new ArrayList<>(selected));
+    }
+    void reconcileSelection(){
+        if(!selected.isEmpty()&&selected.retainAll(new HashSet<>(shown))){bars();toast("已取消不在列表中的选择");}
+    }
     void bars(){
         toolbar.removeAllViews();nav.removeAllViews();
         if(!selected.isEmpty()){
@@ -296,12 +347,11 @@ public class Main extends Ui {
                 trashActions(nav,new ArrayList<>(selected));
                 return;
             }
-            toolbar.addView(icon("more","文件操作",ink,()->fileActions(new ArrayList<>(selected))));
-            List<Media> picks=new ArrayList<>(selected);
-            nav.addView(action("share","分享",ink,()->share(picks)),weight());
-            nav.addView(action("edit","编辑信息",accent,()->new Editor(this,picks).open()),weight());
-            nav.addView(action("albums","加入相册",ink,()->new CollectionsPage(this).add(picks)),weight());
-            nav.addView(action("trash","回收站",ink,()->trash(picks)),weight());return;
+            toolbar.addView(icon("more","文件操作",ink,()->withSelection(this::fileActions)));
+            nav.addView(action("share","分享",ink,()->withSelection(this::share)),weight());
+            nav.addView(action("edit","编辑信息",accent,()->withSelection(items->new Editor(this,items).open())),weight());
+            nav.addView(action("albums","加入相册",ink,()->withSelection(items->new CollectionsPage(this).add(items))),weight());
+            nav.addView(action("trash","回收站",ink,()->withSelection(this::trash)),weight());return;
         }
         if(inTrash){
             toolbar.addView(icon("back","返回相册",ink,()->navigate(1)));
@@ -324,7 +374,10 @@ public class Main extends Ui {
             toolbar.addView(icon("select","多选",ink,()->{if(!shown.isEmpty())toggle(shown.get(0));else toast("暂无可选媒体");}));
             toolbar.addView(icon("filter","显示选项",ink,this::options));
         }else if(tab==1)toolbar.addView(icon("plus","新建相册",ink,()->new CollectionsPage(this).create()));
-        else if(tab==2)toolbar.addView(pill("索引管理",false,()->navigate(3)));
+        else if(tab==2){
+            toolbar.addView(icon("filter","组合搜索",ink,()->SearchFilters.form(this)));
+            toolbar.addView(pill("索引管理",false,()->navigate(3)));
+        }
         else toolbar.addView(icon("info","关于拾光",ink,this::about));
         String[] icons={"photo","albums","search","tools"},labels={"照片","相册","搜索","工具"};
         for(int i=0;i<4;i++){final int index=i;
@@ -367,13 +420,17 @@ public class Main extends Ui {
         shown=new ArrayList<>();int pictures=0,videos=0;
         for(Media m:library){
             // 收藏是动态条件。不能按标题判断，否则会误改名为“收藏”的虚拟相册或标签。
-            if(albumKind==AlbumKind.FAVORITES){
-                if(!fav(m))continue;
-            }else if(subset!=null&&!subset.contains(m.key))continue;
+            switch(albumKind){
+                case FAVORITES: if(!fav(m))continue;break;
+                case VIDEOS: if(!m.video)continue;break;
+                case MOTION: if(!m.motion())continue;break;
+                case TAG: if(!split(m.tags()).contains(category))continue;break;
+                default: if(subset!=null&&!subset.contains(m.key))continue;
+            }
             if(m.video)videos++;else pictures++;
             if(filter==1&&m.video||filter==2&&!m.video||filter==3&&!m.motion()||filter==4&&!fav(m))continue;shown.add(m);
         }
-        hits.clear();
+        reconcileSelection();hits.clear();
         HorizontalScrollView hs=new HorizontalScrollView(this);hs.setHorizontalScrollBarEnabled(false);
         LinearLayout l=row();pad(l,16,6);hs.addView(l);
         String[] labels={"全部","照片 "+pictures,"视频 "+videos,"动态","收藏"};
@@ -386,7 +443,8 @@ public class Main extends Ui {
                 filter=f;scrollRow=scrollY=0;render();
             }));space(l,7);
         }
-        root.addView(hs);
+        // 箭头固定在筛选行右边，不跟着筛选项横滑，也不遮挡最右列照片或长按多选。
+        LinearLayout filters=row();filters.addView(hs,weight());root.addView(filters);
         if(!loaded){fill(root,center("正在读取本机媒体…"));return;}
         if(shown.isEmpty()){
             LinearLayout empty=col();empty.setGravity(Gravity.CENTER);pad(empty,28,12);
@@ -394,6 +452,7 @@ public class Main extends Ui {
             if(library.isEmpty())empty.addView(pill("允许访问更多照片",true,this::grant),WRAP,WRAP);fill(root,empty);return;
         }
         buildGrid(true);
+        grid.addEdgeButtons(filters);
     }
     TextView center(String s){TextView t=body(s);t.setGravity(Gravity.CENTER);return t;}
     boolean fav(Media m){return p.getBoolean("fav:"+m.key,false);}
@@ -423,52 +482,80 @@ public class Main extends Ui {
         public int getViewTypeCount(){return 2;}
         public int getItemViewType(int i){return rows.get(i)[2];}
         public View getView(int pos,View recycled,ViewGroup parent){
-            int[] range=rows.get(pos);LinearLayout row=row();int i=range[0],j=range[1];Media m=shown.get(i);
+            int[] range=rows.get(pos);int start=range[0],end=range[1];
+            LinearLayout line=recycled==null?row():(LinearLayout)recycled;
             if(range[2]==1){
-                row.setPadding(dp(14),dp(7),dp(4),dp(3));
+                if(recycled==null){
+                    line.setPadding(dp(14),dp(7),dp(4),dp(3));
+                    line.addView(txt("",17,ink,true));space(line,8);
+                    TextView caption=txt("",12,muted,false);caption.setSingleLine();caption.setEllipsize(TextUtils.TruncateAt.END);
+                    line.addView(caption,weight());
+                    FrameLayout check=new FrameLayout(Main.this);
+                    check.addView(glyph("empty",23,muted),MATCH,MATCH);check.addView(glyph("select",23,accent),MATCH,MATCH);
+                    line.addView(check,dp(52),dp(48));
+                }
+                Media m=shown.get(start);String where="";
+                for(int n=start;n<end;n++)if(!shown.get(n).place().isEmpty()){where="  ·  "+shown.get(n).place();break;}
                 boolean year=fmt(m.date(),"yyyy").equals(fmt(System.currentTimeMillis(),"yyyy"));
-                row.addView(txt(fmt(m.date(),year?"M月d日":"yyyy年M月d日"),17,ink,true));
-                space(row,8);String where="";
-                for(int n=i;n<j;n++)if(!shown.get(n).place().isEmpty()){where="  ·  "+shown.get(n).place();break;}
-                TextView caption=txt(fmt(m.date(),"EEE")+where,12,muted,false);caption.setSingleLine();caption.setEllipsize(TextUtils.TruncateAt.END);row.addView(caption,weight());
-                List<Media> group=shown.subList(i,j);boolean picked=selected.containsAll(group);
-                View select=icon(picked?"select":"empty",picked?"取消选择这一天":"选择这一天",picked?accent:muted,()->{
-                    if(picked)selected.removeAll(group);else selected.addAll(group);refreshSelection();
-                });
-                select.setMinimumWidth(dp(52));select.setMinimumHeight(dp(48));row.addView(select);
-                return row;
+                ((TextView)line.getChildAt(0)).setText(fmt(m.date(),year?"M月d日":"yyyy年M月d日"));
+                ((TextView)line.getChildAt(2)).setText(fmt(m.date(),"EEE")+where);
+                FrameLayout check=(FrameLayout)line.getChildAt(3);
+                List<Media> group=shown.subList(start,end);boolean picked=selected.containsAll(group);
+                check.getChildAt(0).setVisibility(picked?View.GONE:View.VISIBLE);check.getChildAt(1).setVisibility(picked?View.VISIBLE:View.GONE);
+                check.setContentDescription(picked?"取消选择这一天":"选择这一天");
+                click(check,()->{if(picked)selected.removeAll(group);else selected.addAll(group);refreshSelection();});
+                return line;
             }
-            int size=(Math.max(parent.getWidth(),width()-dp(6)))/span;
-            for(int n=i;n<i+span;n++){
-                if(n>=j){row.addView(new Space(Main.this),new LinearLayout.LayoutParams(0,size,1));continue;}
-                Media item=shown.get(n);
-                FrameLayout box=new FrameLayout(Main.this);
-                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,size-dp(3),1);lp.setMargins(dp(1.5f),dp(1.5f),dp(1.5f),dp(1.5f));row.addView(box,lp);
-                box.setBackground(bg(faint,5));box.setClipToOutline(true);
-                ImageView img=new ImageView(Main.this);img.setContentDescription(item.name);box.addView(img,MATCH,MATCH);thumb(item,img);
-                boolean chosen=selected.contains(item);
-                if(chosen){img.setAlpha(.64f);box.setBackground(bg(accent,6));pad(box,3,3);}
-                if(!selected.isEmpty()){
-                    View badge=glyph(chosen?"check":" ",15,Color.WHITE);
-                    if(!chosen)badge=new View(Main.this);
-                    GradientDrawable circle=bg(chosen?0xff087465:0x46000000,13);circle.setStroke(dp(1.5f),Color.WHITE);badge.setBackground(circle);
-                    FrameLayout.LayoutParams par=new FrameLayout.LayoutParams(dp(23),dp(23),Gravity.END|Gravity.TOP);
-                    par.setMargins(0,dp(6),dp(6),0);box.addView(badge,par);
-                }else if(fav(item)){
-                    View heart=glyph("heart",16,Color.WHITE);box.addView(heart,new FrameLayout.LayoutParams(dp(32),dp(32),Gravity.END|Gravity.TOP));
+            int size=Math.max(parent.getWidth(),width()-dp(6))/span-dp(3);
+            for(int col=0;col<span;col++){
+                if(recycled==null){
+                    LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,size,1);
+                    lp.setMargins(dp(1.5f),dp(1.5f),dp(1.5f),dp(1.5f));line.addView(new Tile((PhotoGrid)parent),lp);
                 }
-                String label=item.video?"▶ "+duration(item.duration):item.motion()?"◉ 动态":"";
-                Search.Hit hit=hits.get(item);if(hit!=null)label=hit.why+(item.video?" "+duration(hit.ms):"");
-                if(inTrash)label=item.remaining(System.currentTimeMillis());
-                if(!label.isEmpty()){
-                    TextView badge=txt(label,11,Color.WHITE,true);badge.setSingleLine();pad(badge,6,6);
-                    badge.setShadowLayer(4,0,1,Color.BLACK);badge.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0,0x91000000}));
-                    box.addView(badge,new FrameLayout.LayoutParams(MATCH,WRAP,Gravity.BOTTOM));
+                Tile box=(Tile)line.getChildAt(col);box.getLayoutParams().height=size;
+                box.bind(start+col<end?start+col:-1);
+            }
+            return line;
+        }
+        // 复用整格，包括角标和缩略图。点击时读取本次绑定的对象，不能闭包引用上次滚走的照片。
+        final class Tile extends FrameLayout {
+            final ImageView image=new ImageView(Main.this);
+            final TextView label=txt("",11,Color.WHITE,true);
+            final View check=glyph("check",15,Color.WHITE),empty=new View(Main.this),heart=glyph("heart",16,Color.WHITE);
+            final GradientDrawable normal=bg(faint,5),chosen=bg(accent,6);
+            Media item;
+            Tile(PhotoGrid owner){
+                super(Main.this);setClipToOutline(true);addView(image,MATCH,MATCH);
+                for(View badge:new View[]{check,empty}){
+                    GradientDrawable circle=bg(badge==check?0xff087465:0x46000000,13);circle.setStroke(dp(1.5f),Color.WHITE);badge.setBackground(circle);
+                    FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(dp(23),dp(23),Gravity.END|Gravity.TOP);
+                    lp.setMargins(0,dp(6),dp(6),0);addView(badge,lp);
                 }
-                click(box,()->{if(!selected.isEmpty())toggle(item);else{remember();hideKeyboard();viewer=new Viewer(Main.this);viewer.show(item);}});
-                box.setTag(n);
-                box.setOnLongClickListener(v->{((PhotoGrid)parent).beginSelection((int)v.getTag());return true;});
-            }return row;
+                addView(heart,new FrameLayout.LayoutParams(dp(32),dp(32),Gravity.END|Gravity.TOP));
+                label.setSingleLine();label.setEllipsize(TextUtils.TruncateAt.END);pad(label,6,6);label.setShadowLayer(4,0,1,Color.BLACK);
+                label.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0,0x91000000}));
+                addView(label,new FrameLayout.LayoutParams(MATCH,WRAP,Gravity.BOTTOM));
+                click(this,()->{
+                    if(item==null||grid!=owner)return;
+                    if(!selected.isEmpty())toggle(item);else{remember();hideKeyboard();viewer=new Viewer(Main.this);viewer.show(item);}
+                });
+                setOnLongClickListener(v->{if(item==null||grid!=owner)return false;owner.beginSelection((int)getTag());return true;});
+            }
+            void bind(int index){
+                if(index<0){
+                    // 保留末行等宽占位，移除旧命中区和异步缩略图的回填凭据。
+                    setVisibility(INVISIBLE);setTag(null);item=null;image.setTag(null);image.setImageDrawable(null);return;
+                }
+                item=shown.get(index);setVisibility(VISIBLE);setTag(index);image.setContentDescription(item.name);thumb(item,image);
+                boolean picked=selected.contains(item),selecting=!selected.isEmpty();
+                image.setAlpha(picked?.64f:1f);setBackground(picked?chosen:normal);pad(this,picked?3:0,picked?3:0);
+                check.setVisibility(picked?VISIBLE:GONE);empty.setVisibility(selecting&&!picked?VISIBLE:GONE);
+                heart.setVisibility(!selecting&&fav(item)?VISIBLE:GONE);
+                String text=item.video?"▶ "+duration(item.duration):item.motion()?"◉ 动态":"";
+                Search.Hit hit=hits.get(item);if(hit!=null)text=hit.why+(item.video?" "+duration(hit.ms):"");
+                if(inTrash)text=item.remaining(System.currentTimeMillis());
+                label.setText(text);label.setVisibility(text.isEmpty()?GONE:VISIBLE);
+            }
         }
     }
     LinearLayout results;
@@ -483,7 +570,7 @@ public class Main extends Ui {
             public void beforeTextChanged(CharSequence s,int a,int b,int c){}
             public void afterTextChanged(Editable e){}
             public void onTextChanged(CharSequence s,int start,int before,int count){
-                query=s.toString().trim();selected.clear();bars();scrollRow=scrollY=0;runSearch(false);
+                query=s.toString().trim();exactTag=null;moreResults=false;selected.clear();bars();scrollRow=scrollY=0;runSearch(false);
             }
         });
         runSearch(!query.isEmpty());
@@ -491,10 +578,12 @@ public class Main extends Ui {
     void runSearch(boolean now){
         lastSearch=null;int id=++queryId;
         if(delayed!=null)ui.removeCallbacks(delayed);
-        results.removeAllViews();hits.clear();grid=null;
+        results.removeAllViews();hits.clear();grid=null;shown=new ArrayList<>();
+        if(!selected.isEmpty()){selected.clear();bars();toast("搜索结果已刷新，已取消多选");}
         if(query.isEmpty()){
             ScrollView sc=new ScrollView(this);LinearLayout l=col();pad(l,18,0);sc.addView(l);fill(results,sc);
-            l.addView(body("用空格组合地点和画面，也可以搜“上个月的照片”“截图：取件码”或“对白：海边”。打开结果后点「更多 → 调整搜索结果」可标记相关或隐藏误匹配。"));
+            l.addView(body("试试“去年在洛阳拍的照片”“我上个月保存的截图”或“对白：出发”。打开结果后点「更多」可查看命中原因。"));
+            l.addView(menu("filter","组合搜索","时间、地点、标签、人物和画面",()->SearchFilters.form(this)));
             section(l,"我的标签");Map<String,Integer> tags=new LinkedHashMap<>();
             for(Media m:library)for(String t:split(m.tags()))tags.put(t,tags.getOrDefault(t,0)+1);
             if(tags.isEmpty())l.addView(body("长按照片或视频，选择「编辑信息」即可批量加标签。"));
@@ -502,21 +591,21 @@ public class Main extends Ui {
                 LinearLayout r=null;int n=0;
                 for(Map.Entry<String,Integer> e:tags.entrySet()){
                     if(n++%3==0){r=row();space(l,6);l.addView(r);}String k=e.getKey();
-                    r.addView(pill(k+" · "+e.getValue(),true,()->input.setText(k)),weight());space(r,5);
+                    r.addView(pill(k+" · "+e.getValue(),true,()->{input.setText(k);exactTag=k;runSearch(false);}),weight());space(r,5);
                 }
             }
             l.addView(menu("spark","建立本地索引","开启画面、文字与对白检索",()->navigate(3)));return;
         }
-        String term=query;List<Media> pool=new ArrayList<>(library);
+        String term=query,tag=exactTag;List<Media> pool=new ArrayList<>(library);
         results.addView(center("正在本机查找…"));
         delayed=()->searchThread.execute(()->{
             if(queryId!=id)return;
             Search answer=new Search(this,pool);
             if(textEngine==null)textEngine=new Engine(getApplicationContext());
-            try{answer.typed(term,id,textEngine);}catch(Throwable e){
+            try{if(tag!=null)answer.exactTag(tag);else answer.typed(term,id,textEngine);}catch(Throwable e){
                 textEngine.close();textEngine=null;answer.hint="画面查询失败，已保留文字结果";
             }
-            ui.post(()->{if(queryId!=id||showing||isDestroyed())return;displayResults(answer);});
+            ui.post(()->{if(queryId!=id||showing||isDestroyed())return;answer.expanded=moreResults;displayResults(answer);});
         });
         ui.removeCallbacks(releaseSearch);
         ui.postDelayed(delayed,now?0:380);
@@ -545,6 +634,7 @@ public class Main extends Ui {
         lastSearch=answer;
         results.removeAllViews();grid=null;hits.clear();hits.putAll(answer.matches);shown=answer.sorted();
         if(answer.expanded){hits.putAll(answer.related);shown.addAll(answer.sortedRelated());}
+        reconcileSelection();
         String text=answer.matches.isEmpty()?"未找到明确匹配":"匹配 "+answer.matches.size()+" 项";
         LinearLayout summary=row();pad(summary,16,5);results.addView(summary);
         if(!answer.votes.isEmpty()){
@@ -560,7 +650,7 @@ public class Main extends Ui {
             String label=answer.expanded?"收起更多结果":"更多相关 · "+answer.related.size();
             summary.addView(pill(label,answer.expanded,()->{
                 if(!selected.isEmpty()){toast("请先退出多选");return;}
-                answer.expanded=!answer.expanded;scrollY=scrollRow=0;displayResults(answer);
+                answer.expanded=!answer.expanded;if(answer!=similar)moreResults=answer.expanded;scrollY=scrollRow=0;displayResults(answer);
             }));
         }
         if(!answer.hint.isEmpty()){
@@ -579,6 +669,17 @@ public class Main extends Ui {
         for(Media m:similar.matches.keySet())subset.add(m.key);
         for(Media m:similar.related.keySet())subset.add(m.key);
     }
+    void refreshCounts(){
+        displayedCounts=null;lastSeenCounts=Indexer.counts;
+        if(!Indexer.active){
+            int id=queryId,revision=epoch;List<Media> items=new ArrayList<>(library);
+            String[] previous=Indexer.counts;
+            io.execute(()->{
+                String[] rows=new Indexer.Progress(items,db).rows;
+                ui.post(()->{if(queryId==id&&revision==epoch&&!Indexer.active&&Indexer.counts==previous)showCounts(rows);});
+            });
+        }
+    }
     void tools(LinearLayout l){
         Updates.Release release=Updates.pending(this);
         l.addView(menu("next","应用更新",release==null?"当前 "+Updates.current(this)+"  ·  "+Updates.MODES[Updates.mode(this)]:"发现新版本 "+release.version,this::updateScreen));
@@ -594,17 +695,21 @@ public class Main extends Ui {
             ck.setMinHeight(dp(44));ck.setText("  "+Indexer.LABELS[i]);
             ck.setOnCheckedChangeListener((btn,v)->p.edit().putBoolean("enable"+kind,v).apply());panel.addView(ck);
         }
-        displayedCounts=null;lastSeenCounts=Indexer.counts;
-        if(!Indexer.active){
-            int id=queryId;List<Media> items=new ArrayList<>(library);
-            String[] previous=Indexer.counts;
-            io.execute(()->{
-                String[] rows=new Indexer.Progress(items,db).rows;
-                ui.post(()->{if(queryId==id&&!Indexer.active&&Indexer.counts==previous)showCounts(rows);});
-            });
-        }
+        refreshCounts();
         CheckBox charge=new CheckBox(this);charge.setText("  仅在充电时分析");charge.setTextColor(muted);charge.setChecked(p.getBoolean("charge",false));
         charge.setOnCheckedChangeListener((v,a)->p.edit().putBoolean("charge",a).apply());panel.addView(charge);
+        CheckBox auto=new CheckBox(this);auto.setText("  充电且空闲时自动补建索引");auto.setTextColor(ink);
+        auto.setChecked(AutoIndexJob.enabled(this));
+        auto.setOnCheckedChangeListener((button,on)->{
+            if(on){
+                boolean any=false;for(boolean flag:Indexer.enabled(p))any|=flag;
+                if(!any){toast("请先勾选分析内容");button.setChecked(false);return;}
+            }
+            if(!AutoIndexJob.set(this,on)){
+                toast("系统未能安排任务，请使用手动分析");button.setChecked(false);
+            }
+        });
+        panel.addView(auto);panel.addView(body("按上方勾选项补齐新增、变化和未完成的内容。由 Android 定期安排，离开充电或空闲状态会暂停，不使用网络。"));
         space(panel,10);
         trigger=primary("",()->{
             if(Indexer.active)Indexer.pause(this);
@@ -621,16 +726,18 @@ public class Main extends Ui {
         l.addView(body("建议先完成画面语义。勾选「局部画面与视频补帧」可补找边角小物体和短暂画面，勾选「长图分段识字」可补找截图小字。两项会增加耗时和耗电，建议充电时补建，不用清除旧索引。"));
         l.addView(body("开始后可以切换应用或锁屏。允许通知可查看进度和暂停。系统限制后台运行时，请回到这里继续。"));
         section(l,"管理");
+        if(WriteRecovery.pending(this))l.addView(menu("info","恢复中断的写入","另存为新文件，不覆盖当前原件",()->WriteRecovery.offer(this)));
         l.addView(menu("trash","清除分析结果","清除本机搜索索引和分析进度，保留照片、视频和手动标签",this::confirmClearIndex));
         l.addView(menu("info","关于拾光",Updates.current(this)+"   ·   本地分析",this::about));
     }
     void confirmClearIndex(){
         if(Indexer.active){toast("请先暂停分析");return;}
-        String text="清除后，搜索反馈也会删除，需要重新分析才能按画面、画面文字和视频对白搜索。照片、视频、手动标签、收藏和相册都会保留。";
+        String text="清除后，自动补建会关闭，搜索反馈也会删除，需要重新分析才能按画面、画面文字和视频对白搜索。照片、视频、手动标签、收藏和相册都会保留。";
         if(Indexer.hasNames(p))text+="\n\n旧版人物分组中保存的姓名也会删除，重新分析无法恢复这些姓名。";
         new AlertDialog.Builder(this).setTitle("清除本机分析结果？").setMessage(text)
             .setNegativeButton("取消",null).setPositiveButton("清除",(d,i)->{
                 if(Indexer.active){toast("请先暂停分析");return;}
+                AutoIndexJob.set(this,false);
                 work("正在清除分析结果…",()->{
                     db.clearAnalysis();Engine.clearTextCache();
                     SharedPreferences.Editor cleanup=p.edit();
@@ -717,16 +824,16 @@ public class Main extends Ui {
                 navigate(0);
                 io.execute(()->{
                     try{
-                        Set<String> confirmed=new HashSet<>();
-                        for(Media item:Media.list(this,true))if(keys.contains(item.key))confirmed.add(item.key);
-                        db.removeAnalysis(confirmed);
+                        Set<String> confirmed=Media.trashKeys(this);
+                        confirmed.retainAll(keys);
+                        db.suspendAnalysis(confirmed);
                         toast(!confirmed.isEmpty()&&confirmed.size()==keys.size()?"已移入 Android 回收站":
                                 "回收站已确认 "+confirmed.size()+" / "+keys.size()+" 项，请查看最近删除");
                     }catch(RuntimeException e){toast("暂时无法核对回收站，请在相册中查看");}
                 });
                 load();
             }else{
-                toast("已恢复，请重新分析恢复的项目");
+                toast("恢复后将自动复用已有索引");
                 navigate(1);load();
             }
         }
@@ -763,9 +870,11 @@ public class Main extends Ui {
         s.open();
     }
     void trashActions(LinearLayout row,List<Media> items){
-        row.addView(primary("恢复到原位置",()->trash(items)),weight());
+        // 查看器只针对眼前这一项；批量工具栏则必须在点击时重新核对当前选择。
+        boolean batch=row==nav;
+        row.addView(primary("恢复到原位置",()->{if(batch)withSelection(this::trash);else trash(items);}),weight());
         space(row,10);
-        TextView delete=primary("永久删除",()->confirmDeletion(items));
+        TextView delete=primary("永久删除",()->{if(batch)withSelection(this::confirmDeletion);else confirmDeletion(items);});
         delete.setBackground(bg(0xffad3329,18));row.addView(delete,weight());
     }
     void confirmDeletion(List<Media> items){
@@ -840,8 +949,7 @@ public class Main extends Ui {
         io.execute(()->{
             try{
                 List<Media> list=Media.list(this,true);
-                Set<String> keys=new HashSet<>();for(Media m:list)keys.add(m.key);
-                db.removeAnalysis(keys);
+                try{trashIndex.trashChanged(list);}catch(RuntimeException unavailable){/* 核对失败不影响浏览回收站。 */}
                 ui.post(()->{
                     if(!inTrash||id!=trashQuery||isDestroyed())return;
                     if(deferRefresh()){refreshDue=true;return;}
@@ -858,7 +966,7 @@ public class Main extends Ui {
         });
     }
     void trashPage(){
-        TextView hint=body("Android 回收站 · 仅显示已授权项目，通常保留 30 天。");
+        TextView hint=body("仅显示已授权项目，通常保留 30 天。恢复后自动复用已有索引。");
         pad(hint,18,8);root.addView(hint);
         shown=trashItems==null?Collections.emptyList():trashItems;
         if(shown.isEmpty())fill(root,center(trashError!=null?trashError:trashItems==null?"正在读取…":"暂无可见的已删除项目"));

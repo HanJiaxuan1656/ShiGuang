@@ -1,0 +1,153 @@
+package cn.shiguang.gallery;
+
+import android.database.Cursor;
+import android.util.Base64;
+import android.widget.*;
+import java.util.*;
+import java.util.regex.*;
+import static cn.shiguang.gallery.Media.*;
+
+/** 显式条件先缩小候选范围，再做模糊检索；即使展开更多或有历史反馈，也不放宽这些条件。 */
+final class SearchFilters {
+    private static final Pattern FIELD=Pattern.compile("(?:^|\\s)(标签|人物|地点|类型|时间|日期)[:：]([^\\s]+)");
+    private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:截图|画面文字|文字|ocr|对白|字幕)\\s*(?:[:：]|里(?:的)?|中(?:的)?)");
+    private static final Pattern REQUEST=Pattern.compile("^(?:请)?(?:(?:帮我|给我)(?:找|查找|搜索)(?:一下)?|找一下|找一找|找找|查找一下|搜索一下)\\s*(?=.+)");
+    final Set<String> tags=new LinkedHashSet<>(),people=new LinkedHashSet<>(),places=new LinkedHashSet<>();
+    final List<String> types=new ArrayList<>();
+    final String remaining;
+    boolean saved,invalid;
+    SearchFilters(String text){
+        text=REQUEST.matcher(text).replaceFirst("").replaceFirst("^我(?=今天|昨天|前天|这|上个|上月|本月|去年|今年|前年|最近|在|拍的|保存的|收藏的)","");
+        // 先隔离冒号后面的文案，例如“文字：标签：电影 视频”中的标记属于 OCR 正文。
+        Matcher channel=CHANNEL.matcher(text);int split=channel.find()?channel.start():text.length();
+        String tail=text.substring(split),head=text.substring(0,split),when="";
+        Matcher fields=FIELD.matcher(head);StringBuffer rest=new StringBuffer();
+        while(fields.find()){
+            String value=fields.group(2);
+            switch(fields.group(1)){
+                case "标签": tags.add(value);break;
+                case "人物": people.add(value);break;
+                case "地点": places.add(value);break;
+                case "类型":
+                    if(!Arrays.asList("照片","图片","视频","截图","截屏","动态","动态照片","收藏").contains(value))invalid=true;
+                    types.add(value);break;
+                default: if(!when.isEmpty())invalid=true;when=value+" ";break;
+            }
+            fields.appendReplacement(rest," ");
+        }
+        fields.appendTail(rest);head=(when+rest.toString().trim()).trim();
+        // 只在日期之后识别动词，不在标题、人名或对白中做全局替换。
+        String prefix=SearchIntent.datePrefix(head);String body=head.substring(prefix.length()).trim();
+        if(!prefix.isEmpty()&&body.matches("^(?:保存|下载|收到|导入)的?.*")){
+            saved=true;body=body.replaceFirst("^(?:保存|下载|收到|导入)的?\\s*","");
+        }
+        if(body.startsWith("收藏的")||body.equals("收藏")){
+            types.add("收藏");body=body.replaceFirst("^收藏的?\\s*","");
+        }
+        body=body.replaceFirst("^(?:拍摄|拍|录制|录)的\\s*","");
+        if(tail.isEmpty()){
+            if(body.matches("(?:屏幕)?截[图屏](?:照片|图片)?")){types.add("截图");body="";}
+            else if(body.equals("动态照片")||body.equals("实况照片")){types.add("动态");body="";}
+        }
+        remaining=(prefix+" "+body+" "+tail).trim().replaceAll("\\s+"," ");
+        if(!when.isEmpty()){
+            SearchIntent date=new SearchIntent(when.trim(),Collections.emptyList(),java.time.LocalDate.now());
+            if(!date.dated()||!date.content.isEmpty())invalid=true;
+        }
+    }
+    boolean any(){return !tags.isEmpty()||!people.isEmpty()||!places.isEmpty()||!types.isEmpty()||invalid;}
+    private static boolean includes(String text,String word){
+        for(String entry:split(text))if(entry.equalsIgnoreCase(word))return true;
+        return false;
+    }
+    static boolean screenshot(Media m){
+        if(m.video)return false;
+        String source=Search.norm(m.dir)+" "+Search.norm(m.name);
+        return source.contains("screenshot")||source.contains("屏幕快照")||source.contains("屏幕截图")||
+               source.contains("截屏")||source.contains("截图")||includes(m.tags(),"截图")||includes(m.tags(),"截屏");
+    }
+    private boolean basic(Main a,Media m){
+        if(invalid)return false;
+        for(String type:types)switch(type){
+            case "图片":case "照片":if(m.video)return false;break;
+            case "视频":if(!m.video)return false;break;
+            case "截图":case "截屏":if(!screenshot(m))return false;break;
+            case "动态":case "动态照片":if(!m.motion())return false;break;
+            case "收藏":if(!a.fav(m))return false;break;
+            default:return false;
+        }
+        for(String tag:tags)if(!includes(m.tags(),tag))return false;
+        for(String place:places)if(!m.place().toLowerCase(Locale.ROOT).contains(place))return false;
+        return true;
+    }
+    void narrow(Main a,Map<String,Media> pool){
+        if(!any())return;
+        pool.values().removeIf(m->!basic(a,m));
+        if(people.isEmpty()||pool.isEmpty())return;
+        // 手填姓名按完整名字匹配；旧版已有姓名的用户可用本地人脸向量补充证据。
+        Map<String,List<byte[]>> names=new HashMap<>();
+        for(Map.Entry<String,?> e:a.p.getAll().entrySet())if(e.getKey().startsWith("person:")){
+            String name=String.valueOf(e.getValue()).trim().toLowerCase(Locale.ROOT);
+            if(people.contains(name))try{
+                names.computeIfAbsent(name,k->new ArrayList<>()).add(Base64.decode(e.getKey().substring(7),Base64.NO_WRAP));
+            }catch(IllegalArgumentException malformed){/* 旧数据损坏时仍可凭手动人物检索。 */}
+        }
+        Map<Media,Set<String>> matched=new HashMap<>();
+        if(!names.isEmpty())try(Cursor c=a.db.rows("face",pool.keySet())){
+            while(c.moveToNext()){
+                Media m=pool.get(c.getString(0));if(m==null||!m.stamp().equals(c.getString(4)))continue;
+                byte[] face=c.getBlob(2);
+                for(String name:names.keySet())for(byte[] vector:names.get(name))if(Engine.sim(face,vector)>.47){
+                    matched.computeIfAbsent(m,k->new HashSet<>()).add(name);break;
+                }
+            }
+        }
+        pool.values().removeIf(m->{
+            for(String name:people)if(!includes(m.str("people"),name)&&!matched.getOrDefault(m,Collections.emptySet()).contains(name))return true;
+            return false;
+        });
+    }
+    String summary(){
+        List<String> parts=new ArrayList<>(types);
+        if(!tags.isEmpty())parts.add("标签："+join(tags));
+        if(!places.isEmpty())parts.add("地点："+join(places));
+        if(!people.isEmpty())parts.add("人物："+join(people));
+        if(saved)parts.add("按系统添加日期");
+        return String.join(" · ",parts);
+    }
+    static void form(Main a){
+        Ui.Sheet sheet=a.new Sheet("组合搜索");
+        sheet.box.addView(a.body("只填需要的条件。多个标签或人物用空格分隔，结果需全部符合。"));
+        String[] labels={"时间","地点","标签","人物","画面或文字"};
+        String[] examples={"去年、上个月、2025年7月","洛阳","旅行","小林","汉服、文字：取件码、对白：出发"};
+        EditText[] fields=new EditText[labels.length];
+        Spinner type=new Spinner(a);String[] kinds={"全部类型","照片","视频","截图","动态","收藏"};
+        type.setAdapter(new ArrayAdapter<String>(a,android.R.layout.simple_spinner_item,kinds){
+            @Override public android.view.View getView(int i,android.view.View recycled,android.view.ViewGroup parent){
+                TextView label=a.txt(kinds[i]+"  ▾",15,a.accent,true);a.pad(label,14,10);return label;
+            }
+            @Override public android.view.View getDropDownView(int i,android.view.View recycled,android.view.ViewGroup parent){
+                TextView label=a.txt(kinds[i],15,a.ink,false);a.pad(label,16,12);label.setBackgroundColor(a.surface);return label;
+            }
+        });
+        type.setBackground(a.bg(a.tint,16));type.setContentDescription("媒体类型");sheet.box.addView(type);
+        for(int i=0;i<labels.length;i++){
+            sheet.box.addView(a.body(labels[i]));fields[i]=a.field(examples[i],"");sheet.box.addView(fields[i]);
+        }
+        sheet.confirm("搜索",()->{
+            List<String> terms=new ArrayList<>();int choice=type.getSelectedItemPosition();
+            if(choice>0)terms.add("类型："+kinds[choice]);
+            String date=fields[0].getText().toString().trim().replaceAll("\\s+","");
+            if(!date.isEmpty()){
+                SearchIntent intent=new SearchIntent(date,Collections.emptyList(),java.time.LocalDate.now());
+                if(!intent.dated()||!intent.content.isEmpty()){fields[0].setError("请填写有效的日期或时间范围");return;}
+                terms.add(date);
+            }
+            for(int i=1;i<=3;i++)for(String word:split(fields[i].getText().toString()))terms.add(labels[i]+"："+word);
+            String body=fields[4].getText().toString().trim();if(!body.isEmpty())terms.add(body);
+            if(terms.isEmpty()){a.toast("请至少选择一个条件");return;}
+            sheet.d.dismiss();a.input.setText(join(terms));a.input.setSelection(a.input.length());a.hideKeyboard();a.runSearch(true);
+        });
+        sheet.open();
+    }
+}

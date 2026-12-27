@@ -169,7 +169,7 @@ public class PhotoDateTest {
     @Test @Config(shadows=Scanner.class) public void scannerSeesSaveThenCaptureTimeAndCanRefreshWithoutRewriting()throws Exception{
         Context ctx=RuntimeEnvironment.getApplication();
         GalleryTest.GalleryProvider provider=Robolectric.setupContentProvider(GalleryTest.GalleryProvider.class,"media");
-        File f=provider.photo=source();Media m=image();m.size=f.length();
+        File f=provider.photo=source();Media m=image();m.key=m.uri+"#1000";m.name="0.jpg";m.size=f.length();
         provider.date=TARGET;
         Metadata.edit(ctx,m,date(),false,Metadata.DateWrite.ONLY);
         long written=f.lastModified();

@@ -102,6 +102,10 @@ abstract class Ui extends Activity {
                     case "select":c.drawCircle(12,12,9.3f,p);a.moveTo(8,12);a.lineTo(11,15);a.lineTo(16.5f,9);break;
                     case "back":a.moveTo(15,4);a.lineTo(7,12);a.lineTo(15,20);break;
                     case "next":a.moveTo(9,6);a.lineTo(15,12);a.lineTo(9,18);break;
+                    case "top":case "bottom":
+                        if(key.equals("bottom"))c.rotate(180,12,12);
+                        c.drawLine(5,3,19,3,p);c.drawLine(12,7,12,21,p);
+                        a.moveTo(5.5f,13.5f);a.lineTo(12,7);a.lineTo(18.5f,13.5f);break;
                     case "close":c.drawLine(5,5,19,19,p);c.drawLine(19,5,5,19,p);break;
                     case "favorite":case "heart":a.moveTo(12,21);a.cubicTo(7,17,1,13,2,7);a.cubicTo(3,2,9,2,12,6);a.cubicTo(16,1,22,3,22,9);a.quadTo(22,13,12,21);if(key.equals("heart"))p.setStyle(Paint.Style.FILL);break;
                     case "share":c.drawCircle(6,12,3,p);c.drawCircle(18,5,3,p);c.drawCircle(18,19,3,p);c.drawLine(8.5f,10.5f,15.5f,6.5f,p);c.drawLine(8.5f,13.5f,15.5f,17.5f,p);break;

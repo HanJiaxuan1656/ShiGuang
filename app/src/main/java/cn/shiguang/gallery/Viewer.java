@@ -144,6 +144,10 @@ final class Viewer {
     }
     void more(){
         Ui.Sheet s=a.new Sheet("更多");
+        if(retained>0&&a.lastSearch!=null){
+            String why=a.lastSearch.explanation(m);
+            if(!why.isEmpty())s.option("info","为什么找到这项",why,()->a.showText("命中原因",why));
+        }
         if(retained>0&&a.lastSearch!=null&&!a.lastSearch.feedbackKey.isEmpty())
             s.option("search","调整搜索结果","标记相关或隐藏误匹配",()->a.searchFeedback(m));
         s.option("albums","加入相册","选择或新建虚拟相册",()->new CollectionsPage(a).add(Collections.singletonList(m)));

@@ -7,14 +7,17 @@ import java.util.regex.*;
 /** 从查询中分离时间、地名和画面。只解析可确认的表达，保留原句供视觉召回补漏。 */
 final class SearchIntent {
     private static final Pattern WHEN=Pattern.compile(
-        "^(今天|昨天|前天|本月|这个月|上个月|上月|(?:19|20)\\d{2}[-/.]\\d{1,2}[-/.]\\d{1,2}(?!\\d)|"+
+        "^(今天|昨天|前天|本周|这周|上周|上星期|最近(?:7|30|七|三十)天|本月|这个月|上个月|上月|(?:19|20)\\d{2}[-/.]\\d{1,2}[-/.]\\d{1,2}(?!\\d)|"+
         "(?:今年|去年|前年|(?:19|20)\\d{2}年)\\s*(?:[春夏秋冬][天季]|\\d{1,2}月(?:\\d{1,2}[日号])?)?)(?:的)?\\s*");
     private static final Pattern CHANNEL=Pattern.compile("^(截图|画面文字|文字|ocr|对白|字幕)\\s*(?:[:：]|里(?:的)?|中(?:的)?)\\s*(.+)$");
+    static String datePrefix(String text){
+        Matcher m=WHEN.matcher(text);return m.find()?m.group():"";
+    }
     static boolean explicitChannel(String text){
         // 复用日期和渠道的语法，避免“去年 文字：教学视频”先被截掉最后两个字。
         return CHANNEL.matcher(WHEN.matcher(text).replaceFirst("")).matches();
     }
-    private static final Pattern CITY=Pattern.compile("^在([\\u3400-\\u9fff]{2,8}?)(?=穿着?|拍的|拍摄的|旅游|旅行|\\s)");
+    private static final Pattern CITY=Pattern.compile("^在([\\u3400-\\u9fff]{2,8}?)(?=穿着?|拍的|拍摄的|拍摄?$|旅游|旅行|\\s)");
     private static final Map<String,String> ALIASES=new HashMap<>();
     static{
         // 仅整词扩展，不把「熊猫」当作「猫」。扩展词只作为辅助证据，不替代原始查询。
@@ -38,7 +41,12 @@ final class SearchIntent {
         if(when.find()){
             String date=when.group(1).replaceAll("\\s","");
             try{
-                if(date.endsWith("天")&&date.length()==2){
+                if(date.endsWith("周")||date.endsWith("星期")){
+                    first=today.minusDays(today.getDayOfWeek().getValue()-1).minusWeeks(date.startsWith("上")?1:0);
+                    end=first.plusWeeks(1);
+                }else if(date.startsWith("最近")){
+                    end=today.plusDays(1);first=end.minusDays(date.contains("30")||date.contains("三十")?30:7);
+                }else if(date.endsWith("天")&&date.length()==2){
                     first=today.minusDays(date.equals("今天")?0:date.equals("昨天")?1:2);end=first.plusDays(1);
                 }else if(date.endsWith("月")&&!date.contains("年")){
                     first=today.withDayOfMonth(1).minusMonths(date.startsWith("上")?1:0);end=first.plusMonths(1);
@@ -78,19 +86,19 @@ final class SearchIntent {
         if(channel.isEmpty()&&city.find())area=city.group(1);
         // 从本机已有地点中取最长前缀，不根据 GPS 猜城市，也不联网反查。无边界时不拆「北京工业大学」。
         String prefix=body.startsWith("在")?body.substring(1):body;
-        if(channel.isEmpty()&&prefix.length()>2&&prefix.matches(".*[ 的穿拍].*"))for(Media item:library){
+        if(channel.isEmpty()&&prefix.length()>=2&&(body.startsWith("在")||prefix.matches(".*[ 的穿拍].*")))for(Media item:library){
             String p=item.place();if(p.isEmpty())continue;
             for(String word:p.toLowerCase(Locale.ROOT).split("[·,，、/\\s]+")){
                 if(word.length()<2||word.length()<=area.length()||!prefix.startsWith(word))continue;
                 String after=prefix.substring(word.length());
-                if(after.startsWith(" ")||after.startsWith("的")||after.startsWith("穿")||after.startsWith("拍"))area=word;
+                if(after.isEmpty()||after.startsWith(" ")||after.startsWith("的")||after.startsWith("穿")||after.startsWith("拍"))area=word;
             }
         }
-        if(!area.isEmpty())body=prefix.substring(area.length()).replaceFirst("^\\s*(?:拍摄的|拍的|的)?\\s*","");
+        if(!area.isEmpty())body=prefix.substring(area.length()).replaceFirst("^\\s*(?:拍摄的|拍的|拍摄$|拍$|的)?\\s*","");
         place=area;
         scene=body.replaceFirst("^穿(?:着)?(?=.{2,})","").trim();
     }
-    boolean dated(){return until!=0;}
-    boolean missingDate(Media m){return m.date()<=0||m.inferredDate&&m.meta.optLong("date")<=0;}
+    boolean dated(){return from!=until;}
+    boolean missingDate(Media m){return !m.meta.has("date")&&(m.inferredDate||m.time==0);}
     boolean within(Media m){return !dated()||m.date()>=from&&m.date()<until;}
 }

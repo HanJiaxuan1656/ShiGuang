@@ -16,7 +16,8 @@ final class Editor {
     final Map<String,String> initial=new LinkedHashMap<>();
     static final String[] METHODS={"覆盖原件","另存新文件","仅保存在拾光内"};
     int save,offset,step;
-    long day=-1,hour=-1;
+    // 1970 年以前的时间戳为负，只有 null 表示用户没改这个字段。
+    Long day,hour;
     Ui.Sheet s;
     TextView dateButton,timeButton,shiftButton,saveButton;
     Editor(Main activity,List<Media> input){a=activity;items=new ArrayList<>(input);}
@@ -97,16 +98,16 @@ final class Editor {
         new AlertDialog.Builder(a).setTitle(title).setItems(names,(d,i)->action.pick(i)).show();
     }
     void date(){
-        Calendar c=Calendar.getInstance();c.setTimeInMillis(day<0?items.get(0).date():day);
+        Calendar c=Calendar.getInstance();c.setTimeInMillis(day==null?items.get(0).date():day);
         new DatePickerDialog(a,(v,y,m,d)->{c.set(y,m,d);day=c.getTimeInMillis();update();},c.get(1),c.get(2),c.get(5)).show();
     }
     void time(){
-        Calendar c=Calendar.getInstance();c.setTimeInMillis(hour<0?items.get(0).date():hour);
+        Calendar c=Calendar.getInstance();c.setTimeInMillis(hour==null?items.get(0).date():hour);
         new TimePickerDialog(a,(v,h,min)->{c.set(11,h);c.set(12,min);c.set(13,0);hour=c.getTimeInMillis();update();},c.get(11),c.get(12),true).show();
     }
     void update(){
-        dateButton.setText(day<0?commonTime("yyyy-MM-dd","日期不同"):fmt(day,"yyyy-MM-dd"));
-        timeButton.setText(hour<0?commonTime("HH:mm:ss","时间不同"):fmt(hour,"HH:mm:ss"));
+        dateButton.setText(day==null?commonTime("yyyy-MM-dd","日期不同"):fmt(day,"yyyy-MM-dd"));
+        timeButton.setText(hour==null?commonTime("HH:mm:ss","时间不同"):fmt(hour,"HH:mm:ss"));
         shiftButton.setText(offset!=0||step!=0?"偏移 "+offset+" 分钟，每项间隔 "+step+" 秒":"整体偏移 / 按顺序分配时间");
     }
     String commonTime(String pattern,String mixed){
@@ -119,7 +120,7 @@ final class Editor {
         b.box.addView(a.body("正数向后，负数向前。间隔按选择顺序累计。若要均匀排列，请先指定统一日期和时间。"));
         EditText min=a.field("整体偏移（分钟）",String.valueOf(offset)),sec=a.field("每项间隔（秒）",String.valueOf(step));
         a.section(b.box,"整体偏移 · 分钟");b.box.addView(min);a.section(b.box,"逐项间隔 · 秒");b.box.addView(sec);
-        b.box.addView(a.menu("close","取消全部时间修改","",()->{day=hour=-1;offset=step=0;b.d.dismiss();update();}));
+        b.box.addView(a.menu("close","取消全部时间修改","",()->{day=hour=null;offset=step=0;b.d.dismiss();update();}));
         b.confirm("应用",()->{try{
             int x=Integer.parseInt(min.getText().toString()),y=Integer.parseInt(sec.getText().toString());
             if(Math.abs((long)x)>52560000||Math.abs((long)y)>86400)throw new NumberFormatException();
@@ -153,8 +154,8 @@ final class Editor {
     }
     long dateFor(Media m,int index){
         Calendar src=Calendar.getInstance(),dst=Calendar.getInstance();dst.setTimeInMillis(m.date());
-        if(day>=0){src.setTimeInMillis(day);dst.set(src.get(1),src.get(2),src.get(5));}
-        if(hour>=0){src.setTimeInMillis(hour);for(int k:new int[]{11,12,13})dst.set(k,src.get(k));}
+        if(day!=null){src.setTimeInMillis(day);dst.set(src.get(1),src.get(2),src.get(5));}
+        if(hour!=null){src.setTimeInMillis(hour);for(int k:new int[]{11,12,13})dst.set(k,src.get(k));}
         return dst.getTimeInMillis()+offset*60000L+step*1000L*index;
     }
     Map<String,String> changes(){
@@ -168,7 +169,7 @@ final class Editor {
     }
     void preview(){
         Map<String,String> edits=changes();
-        boolean dateChange=hour>=0||day>=0||offset!=0||step!=0;
+        boolean dateChange=hour!=null||day!=null||offset!=0||step!=0;
         if(!dateChange&&edits.isEmpty()){a.toast("请先填写要修改的信息");return;}
         if(!edits.getOrDefault("gps","").isEmpty()&&Metadata.coords(edits.get("gps"))==null){a.toast("坐标格式应为 纬度,经度");return;}
         if(!edits.getOrDefault("stars","").isEmpty()&&!edits.get("stars").matches("[1-5]")){a.toast("评分范围 1–5");return;}
@@ -208,7 +209,7 @@ final class Editor {
         if(!q.has("tags"))put(q,"tags","");
         // m.date() 可能是仅本机的修改或系统添加日期，都不能自动写进原件。
         if(target!=null)put(q,"date",target);
-        else if(!q.has("date")&&!m.inferredDate&&m.time>0)put(q,"date",m.time);
+        else if(!q.has("date")&&!m.inferredDate&&m.time!=0)put(q,"date",m.time);
         return q;
     }
     enum Alternative { LOCAL, SPLIT, STILL }

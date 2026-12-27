@@ -57,7 +57,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.3.5",Updates.current(screen));
+        assertEquals("0.5.0",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -66,9 +66,9 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.3.4",Updates.current(screen),"0.3.6"}){
+        for(String v:new String[]{"0.3.4",Updates.current(screen),"0.5.1"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.3.6"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.5.1"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
@@ -516,22 +516,25 @@ public class GalleryTest {
         progress.finish(3,false);assertTrue(progress.rows[3].contains("8 / 75 个视频 · 失败 1"));
         progress.finish(3,true);assertTrue(progress.rows[3].contains("9 / 75 个视频"));
     }
-    @Test public void trashRemovesIndexAndBlocksLateFramesUntilNextRun()throws Exception{
+    @Test public void trashRetainsIndexAndBlocksLateFramesUntilNextRun()throws Exception{
         Media.Store db=Media.Store.get(RuntimeEnvironment.getApplication());
         Media m=example(0),other=example(1);m.meta.put("tags","保留");db.save(m);
         for(String kind:Indexer.KINDS)for(Media item:Arrays.asList(m,other)){
             db.add(item,kind,0,new byte[]{1},"example");db.mark(item,kind);
         }
-        db.removeAnalysis(Collections.singleton(m.key));
-        db.add(m,"visual",1000,new byte[]{2},"stale");db.mark(m,"visual");
+        db.suspendAnalysis(Collections.singleton(m.key));
+        db.begin(m,"visual");db.add(m,"visual",0,new byte[]{2},"stale");db.mark(m,"visual");
         for(String kind:Indexer.KINDS){
-            assertNull(db.first(m,kind));assertFalse(db.done(kind).containsKey(m.key));
+            assertNull(db.first(m,kind));assertTrue(db.done(kind).containsKey(m.key));
             assertNotNull(db.first(other,kind));assertTrue(db.done(kind).containsKey(other.key));
         }
         assertEquals("保留",db.allMeta().get(m.key).getString("tags"));
-        db.newSession();db.mark(m,"visual");assertTrue(db.done("visual").containsKey(m.key));
+        db.resumeAnalysis(Collections.singletonList(m));
+        db.begin(m,"visual");db.add(m,"visual",0,new byte[]{3},"late");
+        for(String kind:Indexer.KINDS)assertArrayEquals(new byte[]{1},db.first(m,kind));
+        db.newSession();db.add(m,"visual",0,new byte[]{4},null);assertArrayEquals(new byte[]{4},db.first(m,"visual"));
     }
-    @Test public void cancelledTrashKeepsIndexAndConfirmedTrashClearsIt()throws Exception{
+    @Test public void cancelledTrashKeepsIndexAndConfirmedTrashHidesIt()throws Exception{
         Main a=gallery(1);Media m=a.library.get(0);
         Robolectric.setupContentProvider(GalleryProvider.class,"media");
         m.key=Media.list(a,true).get(0).key;
@@ -541,7 +544,7 @@ public class GalleryTest {
         assertTrue(a.db.done("visual").containsKey(m.key));assertEquals(1,a.library.size());
         a.p.edit().putStringSet("trashRequest",Collections.singleton(m.key)).apply();
         a.onActivityResult(45,Activity.RESULT_OK,null);settle(a);finish(a);
-        assertFalse(a.db.done("visual").containsKey(m.key));assertNull(a.db.first(m,"visual"));
+        assertTrue(a.db.done("visual").containsKey(m.key));assertNull(a.db.first(m,"visual"));
         assertTrue(a.library.isEmpty());assertFalse(a.p.contains("trashRequest"));
     }
     private static void settle(Main a)throws Exception{
@@ -592,7 +595,9 @@ public class GalleryTest {
         public String getType(Uri uri){return "image/jpeg";}
         public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
             MatrixCursor c=new MatrixCursor(fields);
-            if(fields.length==4&&fields[0].equals(MediaStore.MediaColumns.DATE_TAKEN)){
+            if(fields.length==7&&photo!=null){
+                c.addRow(new Object[]{ContentUris.parseId(uri),1000,"0.jpg","image/jpeg",photo.length(),0,0});
+            }else if(fields.length==4&&fields[0].equals(MediaStore.MediaColumns.DATE_TAKEN)){
                 dateQueries++;
                 c.addRow(new Object[]{dateQueries<=staleReads?date-86400000:date,
                     photo==null?null:photo.lastModified()/1000,1000,photo==null?null:photo.getPath()});
@@ -600,7 +605,7 @@ public class GalleryTest {
             return c;
         }
         public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
-            if(fields.length==4)return query(uri,fields,null,null,null);
+            if(fields.length==4||fields.length==7)return query(uri,fields,null,null,null);
             MatrixCursor c=new MatrixCursor(fields);
             if(fields.length==1&&MediaStore.MediaColumns.DATE_ADDED.equals(fields[0])){
                 assertEquals(MediaStore.MATCH_INCLUDE,args.getInt(MediaStore.QUERY_ARG_MATCH_TRASHED));
@@ -617,9 +622,15 @@ public class GalleryTest {
     }
     public static class ChangingProvider extends GalleryProvider {
         volatile int count,reads;
-        volatile boolean deleted;
+        volatile boolean deleted,denyConfirmation;
         public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
             MatrixCursor c=new MatrixCursor(fields);
+            if(fields.length==1&&MediaStore.MediaColumns.DATE_ADDED.equals(fields[0])){
+                if(denyConfirmation){c.close();throw new SecurityException("volume unavailable");}
+                assertEquals(MediaStore.MATCH_INCLUDE,args.getInt(MediaStore.QUERY_ARG_MATCH_TRASHED));
+                assertEquals(MediaStore.MATCH_INCLUDE,args.getInt(MediaStore.QUERY_ARG_MATCH_PENDING));
+                if(count>0||deleted)c.addRow(new Object[]{1000});return c;
+            }
             if(uri.equals(MediaStore.Files.getContentUri("external"))){
                 assertEquals(MediaStore.MATCH_INCLUDE,args.getInt(MediaStore.QUERY_ARG_MATCH_TRASHED));
                 if(deleted){
@@ -637,6 +648,100 @@ public class GalleryTest {
     private void changed(Main a)throws Exception{
         for(int i=0;i<3;i++)a.getContentResolver().notifyChange(Uri.parse("content://media/external_primary/images/media/3"),null,0);
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500));settle(a);
+    }
+    @Test public void restoreReusesVisualTextAndFeedbackWithoutReindexing()throws Exception{
+        Main a=gallery(0);
+        try{
+            ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+            p.count=1;a.load();settle(a);Media item=a.library.get(0);
+            a.db.add(item,"visual",0,new byte[]{9},null);a.db.mark(item,"visual");
+            a.db.add(item,"ocr",0,null,"登机口");a.db.mark(item,"ocr");
+            Search initial=new Search(a,a.library);initial.find("文字：登机口",null);assertTrue(initial.matches.containsKey(item));
+            a.db.vote(initial.feedbackKey,item,1);
+            a.trash(Collections.singletonList(item));p.count=0;p.deleted=true;
+            a.onActivityResult(45,Activity.RESULT_OK,null);settle(a);assertTrue(a.library.isEmpty());
+            a.recentlyDeleted();settle(a);assertEquals(1,a.shown.size());Media trash=a.shown.get(0);
+            for(String text:new String[]{"文字：登机口","example"}){
+                Search hidden=new Search(a,Arrays.asList(item,trash));hidden.find(text,null);
+                assertTrue(hidden.matches.isEmpty());assertTrue(hidden.votes.isEmpty());
+            }
+            assertTrue(a.db.done("ocr").containsKey(item.key));assertNull(a.db.first(item,"visual"));
+            a.trash(Collections.singletonList(trash));p.count=1;p.deleted=false;
+            a.onActivityResult(47,Activity.RESULT_OK,null);settle(a);Media restored=a.library.get(0);
+            assertArrayEquals(new byte[]{9},a.db.first(restored,"visual"));
+            Indexer.Progress progress=new Indexer.Progress(a.library,a.db);
+            assertTrue(progress.pending.get(0).isEmpty());assertTrue(progress.pending.get(1).isEmpty());
+            Search result=new Search(a,a.library);result.find("文字：登机口",null);
+            assertTrue(result.matches.containsKey(restored));assertEquals(Integer.valueOf(1),result.votes.get(restored));
+            restored.version++;assertNull(a.db.first(restored,"visual"));
+            Search changed=new Search(a,a.library);changed.find("文字：登机口",null);
+            assertTrue(changed.matches.isEmpty());assertTrue(changed.votes.isEmpty());
+            assertEquals(1,new Indexer.Progress(a.library,a.db).pending.get(0).size());
+        }finally{finish(a);}
+    }
+    @Test public void expiredTrashIsCleanedOnlyAfterSystemRemovalEvenWithSameLibrary()throws Exception{
+        Main a=gallery(0);
+        try{
+            org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
+            ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+            p.count=1;a.onPause();a.onResume();settle(a);Media m=a.library.get(0);
+            a.db.add(m,"visual",0,new byte[]{4},null);a.db.mark(m,"visual");a.db.vote("地点",m,1);
+            p.count=0;p.deleted=true;changed(a);assertTrue(a.library.isEmpty());
+            assertTrue(a.db.hiddenKeys().contains(m.key));assertTrue(a.db.analysisKeys().contains(m.key));
+            // 系统过期时间已到但尚未移除原件时不能删。查询失败同样不能视为已删除。
+            p.deleted=false;p.denyConfirmation=true;changed(a);assertTrue(a.db.analysisKeys().contains(m.key));
+            p.denyConfirmation=false;changed(a);assertFalse(a.db.analysisKeys().contains(m.key));
+            assertTrue(a.db.hiddenKeys().isEmpty());a.onPause();
+        }finally{finish(a);}
+    }
+    @Test public void restartAndExternalRestoreReusePersistedIndexAndCleanupAfterOfflineExpiry()throws Exception{
+        Main a=gallery(0);
+        try{
+            org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
+            ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+            p.count=1;Media m=Media.list(a).get(0);a.db.add(m,"visual",0,new byte[]{7},null);a.db.mark(m,"visual");
+            a.db.add(m,"ocr",0,null,"停车场");a.db.mark(m,"ocr");
+            p.count=0;p.deleted=true;new TrashIndex(a).libraryChanged(Media.list(a));
+            assertTrue(a.db.hiddenKeys().contains(m.key));
+            assertTrue(new Indexer.Progress(Collections.singletonList(m),a.db).rows[0].contains("0 / 0"));
+            // 模拟关闭应用时从其他图库还原，重新打开数据库，不能依赖旧进程的隐藏集合。
+            a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);
+            p.count=1;p.deleted=false;List<Media> active=Media.list(a);new TrashIndex(a).libraryChanged(active);
+            assertArrayEquals(new byte[]{7},a.db.first(active.get(0),"visual"));
+            Search result=new Search(a,active);result.find("文字：停车场",null);assertEquals(1,result.matches.size());
+            // 应用关闭期间被移入回收站并彻底清除，冷启动也要清掉已经没有原件的记录。
+            a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);
+            p.count=0;new TrashIndex(a).libraryChanged(Media.list(a));assertTrue(a.db.analysisKeys().isEmpty());
+        }finally{finish(a);}
+    }
+    @Test public void watchingTrashDoesNotPurgeAnExternallyRestoredItem()throws Exception{
+        Main a=gallery(0);
+        try{
+            org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
+            ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+            p.count=1;Media m=Media.list(a).get(0);a.db.add(m,"visual",0,new byte[]{8},null);a.db.mark(m,"visual");
+            p.count=0;p.deleted=true;a.recentlyDeleted();settle(a);assertNull(a.db.first(m,"visual"));
+            p.deleted=false;p.count=1;a.recentlyDeleted();settle(a);assertTrue(a.db.analysisKeys().contains(m.key));
+            a.navigate(0);a.load();settle(a);assertArrayEquals(new byte[]{8},a.db.first(a.library.get(0),"visual"));
+        }finally{finish(a);}
+    }
+    @Test public void coldStartKeepsIndexOnPartialAccessAndUnmountThenCleansConfirmedOrphans()throws Exception{
+        Main a=gallery(0);
+        try{
+            ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
+            p.count=1;Media m=Media.list(a).get(0);p.count=0;
+            a.db.add(m,"ocr",0,null,"半成品");a.db.vote("风景",m,1);
+            org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
+            Application app=RuntimeEnvironment.getApplication();
+            Shadows.shadowOf(app).denyPermissions(android.Manifest.permission.READ_MEDIA_IMAGES);
+            Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
+            new TrashIndex(a).libraryChanged(Collections.emptyList());assertTrue(a.db.analysisKeys().contains(m.key));
+            Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.READ_MEDIA_IMAGES);
+            org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(Environment.MEDIA_UNMOUNTED);
+            new TrashIndex(a).libraryChanged(Collections.emptyList());assertTrue(a.db.analysisKeys().contains(m.key));
+            org.robolectric.shadows.ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
+            new TrashIndex(a).libraryChanged(Collections.emptyList());assertFalse(a.db.analysisKeys().contains(m.key));
+        }finally{finish(a);}
     }
     @Test public void liveCameraChangesAreMergedAndDoNotBreakSelection()throws Exception{
         Main a=gallery(0);ChangingProvider p=Robolectric.setupContentProvider(ChangingProvider.class,"media");
@@ -690,7 +795,7 @@ public class GalleryTest {
             CheckBox option=(CheckBox)Shadows.shadowOf(dialog).getView();
             assertEquals("将照片的文件修改时间同步为拍摄时间",option.getText().toString());
             assertTrue(option.isChecked());option.performClick();assertFalse(option.isChecked());
-            dialog.dismiss();e.day=-1;e.fields.get("tags").setText("测试");e.preview();
+            dialog.dismiss();e.day=null;e.fields.get("tags").setText("测试");e.preview();
             AlertDialog tagDialog=ShadowAlertDialog.getLatestAlertDialog();
             assertNotSame(dialog,tagDialog);assertNull(Shadows.shadowOf(tagDialog).getView());
             tagDialog.dismiss();e.s.d.dismiss();finish(a);
@@ -739,7 +844,7 @@ public class GalleryTest {
         try(FileInputStream in=new FileInputStream(System.getProperty("sample"));FileOutputStream out=new FileOutputStream(photo)){
             Metadata.copy(in,out);
         }
-        Media m=example(0);m.size=photo.length();long expected=provider.date=1524567890123L;
+        Media m=example(0);m.key=m.uri+"#1000";m.size=photo.length();long expected=provider.date=1524567890123L;
         JSONObject q=new JSONObject().put("tags","原图").put("date",expected);
         Uri written=Metadata.edit(c,m,q,false);
         assertEquals(m.uri,written);assertEquals(expected,PhotoDates.fileCapture(c,m));
@@ -792,7 +897,8 @@ public class GalleryTest {
         provider.remaining.add(remaining.uri);
         Set<String> keys=new HashSet<>(Arrays.asList(deleted.key,remaining.key));
         for(Media m:trash){
-            m.meta.put("tags","保留");a.db.save(m);a.db.mark(m,"visual");
+            m.meta.put("tags","保留");a.db.save(m);
+            m.trashed=false;a.db.mark(m,"visual");m.trashed=true;
             a.p.edit().putBoolean("fav:"+m.key,true).apply();
         }
         a.p.edit().putStringSet("album:A",keys).putStringSet(Main.DELETE_KEYS,keys).apply();
@@ -806,6 +912,7 @@ public class GalleryTest {
         assertEquals(Collections.singleton(remaining.key),a.p.getStringSet("album:A",null));
         assertFalse(a.db.allMeta().containsKey(deleted.key));assertTrue(a.db.allMeta().containsKey(remaining.key));
         assertFalse(a.db.done("visual").containsKey(deleted.key));
+        assertTrue(a.db.done("visual").containsKey(remaining.key));
         Shadows.shadowOf(Looper.getMainLooper()).idle();finish(a);assertTrue(a.inTrash);
     }
     @Test public void foregroundIndexCanRestartButNotAfterPause()throws Exception{
@@ -878,6 +985,37 @@ public class GalleryTest {
         main.root.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));
         main.root.layout(0,0,width,height);
+    }
+    private static View arrow(Main a,String label){
+        ArrayList<View> hits=new ArrayList<>();a.root.findViewsWithText(hits,label,View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        assertEquals(label,1,hits.size());return hits.get(0);
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void arrowsJumpAcrossDayHeadersAndRespectFilters()throws Exception{
+        Main a=gallery(127);
+        try{
+            for(int i=0;i<a.library.size();i++){
+                Media m=a.library.get(i);m.time-=(i/7)*86400000L;m.video=i%2==0;
+            }
+            a.render();layoutPhone(a);byLabel(a.root,"照片 63").performClick();layoutPhone(a);
+            View up=arrow(a,"回到顶部"),down=arrow(a,"滑到底部");
+            assertFalse(up.isEnabled());assertTrue(down.isEnabled());
+            assertTrue(down.getWidth()>=a.dp(44));assertTrue(down.getRight()<=a.root.getWidth());
+            assertTrue(a.grid.getHeight()>a.root.getHeight()/2);
+            down.performClick();layoutPhone(a);assertEquals(a.grid.getCount()-1,a.grid.getLastVisiblePosition());
+            assertFalse(a.grid.canScrollList(1));assertFalse(down.isEnabled());assertTrue(up.isEnabled());
+            assertFalse(a.shown.get(a.shown.size()-1).video);assertEquals(1,a.filter);
+            up.performClick();layoutPhone(a);assertEquals(0,a.grid.getFirstVisiblePosition());assertFalse(a.grid.canScrollList(-1));
+            assertFalse(up.isEnabled());assertTrue(down.isEnabled());
+            a.grid.setSelectionFromTop(10,-50);layoutPhone(a);assertTrue(up.isEnabled());assertTrue(down.isEnabled());
+            a.toggle(a.shown.get(15));down.performClick();layoutPhone(a);
+            assertEquals(Collections.singleton(a.shown.get(15)),a.selected);assertFalse(a.grid.canScrollList(1));
+            a.navigate(2);layoutPhone(a);assertTrue(android.text.TextUtils.isEmpty(a.input.getHint()));
+        }finally{finish(a);}
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void shortTimelineDisablesBothArrows()throws Exception{
+        Main a=gallery(1);
+        try{assertFalse(arrow(a,"回到顶部").isEnabled());assertFalse(arrow(a,"滑到底部").isEnabled());}
+        finally{finish(a);}
     }
     @Test public void calendarInputDefaultsToFirstDayAndRejectsImpossibleDates(){
         for(String value:new String[]{"2024年","2024","２０２４ 年"})assertEquals(LocalDate.of(2024,1,1),Timeline.parse(value));
@@ -1015,11 +1153,11 @@ public class GalleryTest {
         try{
             Media m=a.library.get(0);
             a.p.edit().putBoolean("fav:"+m.key,true).putStringSet("album:收藏",Collections.singleton(m.key)).apply();
-            a.navigate(1);((View)byLabel(a.root,"收藏  1").getParent()).performClick();
+            a.navigate(1);layoutPhone(a);((View)byLabel(a.root,"收藏  1").getParent()).performClick();
             a.viewer=new Viewer(a);a.viewer.show(m);
             ((View)byLabel(a.viewer.dock,"收藏").getParent()).performClick();
             a.viewer.close();assertFalse(a.fav(m));assertTrue(a.shown.isEmpty());
-            a.onBackPressed();((View)byLabel(a.root,"收藏  ·  1").getParent()).performClick();
+            a.onBackPressed();layoutPhone(a);((View)byLabel(a.root,"收藏  ·  1").getParent()).performClick();
             assertEquals(Collections.singletonList(m),a.shown);
         }finally{finish(a);}
     }

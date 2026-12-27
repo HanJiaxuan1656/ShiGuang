@@ -15,6 +15,28 @@ final class Search {
         Hit(double s,String w,long t){score=s;why=w;ms=t;}
     }
     String hint="";
+    private Query parsed;
+    String explanation(Media m){
+        Hit h=matches.getOrDefault(m,related.get(m));if(h==null)return "";
+        List<String> reasons=new ArrayList<>();
+        reasons.add((matches.containsKey(m)?"命中依据：":"可能相关：")+h.why);
+        if(parsed!=null){
+            String filters=parsed.filters.summary();if(!filters.isEmpty())reasons.add(filters);
+            if(parsed.intent.dated()){
+                long time=parsed.filters.saved?m.added:m.date();
+                String label=parsed.filters.saved||parsed.intent.missingDate(m)?"系统添加：":"拍摄日期：";
+                reasons.add(label+fmt(time,"yyyy-MM-dd"));
+            }
+            if(parsed.intent.channel.isEmpty()){
+                if(!parsed.found(norm(m.tags())).isEmpty())reasons.add("标签："+m.tags());
+                if(!parsed.found(norm(m.place())).isEmpty())reasons.add("地点："+m.place());
+                if(!parsed.found(norm(m.str("people"))).isEmpty())reasons.add("人物："+m.str("people"));
+                if(!parsed.found(norm(m.name)).isEmpty())reasons.add("文件名："+m.name);
+            }
+        }
+        if(m.video&&h.ms>0)reasons.add("定位到 "+duration(h.ms));
+        return String.join("\n",reasons);
+    }
     boolean expanded;
     final Map<Media,Hit> matches=new LinkedHashMap<>(),related=new LinkedHashMap<>();
     private final Map<String,Media> media=new LinkedHashMap<>();
@@ -26,8 +48,17 @@ final class Search {
     Map<Media,Integer> votes=Collections.emptyMap();
     private final Set<Media> uncertain=new HashSet<>();
     private final Map<Media,Double> coverage=new HashMap<>();
-    Search(Main context,List<Media> items){a=context;for(Media m:items)media.put(m.key,m);}
+    Search(Main context,List<Media> items){
+        a=context;
+        // 搜索只使用正常图库，连标签、文件名和旧反馈也不能让已移入回收站的项目重新出现。
+        Set<String> hidden=a.db.hiddenKeys();
+        for(Media m:items)if(!m.trashed&&!hidden.contains(m.key))media.put(m.key,m);
+    }
 
+    void exactTag(String tag){
+        for(Media m:media.values())if(split(m.tags()).contains(tag))hit(m,6,"标签："+tag,0);
+        media.clear();hint="精确标签 · "+tag;
+    }
     void hit(Media m,double score,String why,long ms){
         if(!matches.containsKey(m)||matches.get(m).score<score)matches.put(m,new Hit(score,why,ms));
         related.remove(m);
@@ -77,10 +108,12 @@ final class Search {
         final List<String> terms=new ArrayList<>();
         final boolean photos,videos,numeric;
         final SearchIntent intent;
+        final SearchFilters filters;
         final String[] aliases;
         Query(String input){this(input,Collections.emptyList(),java.time.LocalDate.now());}
         Query(String input,Collection<Media> library,java.time.LocalDate today){
             String text=Normalizer.normalize(input,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).trim();
+            filters=new SearchFilters(text);text=filters.remaining;
             boolean p=false,v=false;
             // 先隔离渠道正文。允许“照片 文字：教学视频”限定来源，但冒号后面的
             // “照片 / 图片 / 视频”即使单独成词也属于待查文字，不是筛选命令。
@@ -114,6 +147,7 @@ final class Search {
             if(photos!=videos&&m.video!=videos)return false;
             if(intent.channel.equals("voice")&&!m.video)return false;
             if(!intent.dated())return true;
+            if(filters.saved)return m.added>0&&m.added>=intent.from&&m.added<intent.until;
             // 只有系统添加时间时它可能是微信收图日期，不能据此硬排除。
             return intent.within(m)||!terms.isEmpty()&&intent.missingDate(m);
         }
@@ -141,13 +175,16 @@ final class Search {
     }
 
     void keywords(Query q){
+        parsed=q;q.filters.narrow(a,media);
+        if(q.filters.invalid){hint="请检查时间或媒体类型";return;}
         int count=q.terms.size();
         Map<Media,Evidence> found=new LinkedHashMap<>();
         SimpleDateFormat date=q.compact.matches(".*[0-9].*")?new SimpleDateFormat("yyyy年M月d日 yyyyMMdd",Locale.CHINA):null;
         for(Media m:media.values()){
             if(superseded())return;
             if(!q.accepts(m))continue;
-            if(count==0&&q.intent.dated()){hit(m,4,q.intent.missingDate(m)?"添加日期":"日期",0);continue;}
+            if(count==0&&q.intent.dated()){hit(m,4,q.filters.saved||q.intent.missingDate(m)?"添加日期":"日期",0);continue;}
+            if(count==0&&q.filters.any()){hit(m,5,q.filters.summary(),0);continue;}
             if(q.typeOnly()){hit(m,4,m.video?"视频":"照片",0);continue;}
             if(count==0)continue;
             Evidence e=new Evidence();found.put(m,e);
@@ -173,9 +210,11 @@ final class Search {
         }
         if(found.isEmpty()||superseded())return;
         if(q.intent.channel.isEmpty()&&Indexer.hasNames(a.p))namedFaces(q,found);
+        List<String> keys=null;
+        if(found.size()<=400){keys=new ArrayList<>();for(Media m:found.keySet())keys.add(m.key);}
         for(String kind:new String[]{"ocr",Indexer.STRIPS,"voice"}){
             if(!q.intent.channel.isEmpty()&&q.intent.channel.equals("voice")!=kind.equals("voice"))continue;
-            try(Cursor c=a.db.rows(kind)){
+            try(Cursor c=a.db.rows(kind,keys)){
                 while(c.moveToNext()){
                     if(superseded())return;
                     Media m=media.get(c.getString(0));Evidence e=found.get(m);
@@ -198,7 +237,7 @@ final class Search {
         for(Map.Entry<Media,Evidence> row:found.entrySet()){
             Media m=row.getKey();Evidence e=row.getValue();
             // 地点也可能来自标签或截图正文，要在所有通道都查完后判断是否缺失。
-            boolean missingDate=q.intent.dated()&&q.intent.missingDate(m);
+            boolean missingDate=q.intent.dated()&&!q.filters.saved&&q.intent.missingDate(m);
             boolean missingPlace=!q.intent.place.isEmpty()&&!e.all.get(0);
             if(missingDate||missingPlace)uncertain.add(m);
             int covered=e.all.cardinality();
@@ -242,7 +281,7 @@ final class Search {
         Query q=new Query(term,media.values(),java.time.LocalDate.now());
         if(example==null){
             keywords(q);
-            if(superseded())return;
+            if(superseded()||q.filters.invalid)return;
             if(!q.terms.isEmpty()){
                 // 保留词边界和媒体类型，避免「猫 视频」的反馈影响「猫」或下一年的「去年」。
                 feedbackKey=Normalizer.normalize(term.trim(),Normalizer.Form.NFKC).toLowerCase(Locale.ROOT)
@@ -251,9 +290,17 @@ final class Search {
             }
         }
         try{
-            if(example==null&&(q.terms.isEmpty()||q.numeric||!q.intent.channel.isEmpty()))return;
-            try(Cursor c=a.db.visualRows()){
-                if(!c.moveToFirst()){hint="暂未分析画面 · 可在工具中建立索引";return;}
+            if(example==null&&(q.terms.isEmpty()||q.numeric||!q.intent.channel.isEmpty()||!q.intent.place.isEmpty()&&q.intent.scene.isEmpty()))return;
+            List<String> candidates=new ArrayList<>();
+            for(Media m:media.values())if(q.accepts(m)){
+                candidates.add(m.key);if(candidates.size()>400)break;
+            }
+            if(candidates.isEmpty())return;
+            try(Cursor c=a.db.visualRows(candidates)){
+                // 存在向量不等于有可搜索的画面：索引可能全部来自回收站或旧文件。
+                // 先定位第一条可用记录，否则会为一个空结果无谓地加载文本模型。
+                while(c.moveToNext())if(sameVersion(media.get(c.getString(0)),c.getString(3)))break;
+                if(c.isAfterLast()||c.getCount()==0){if(matches.isEmpty())hint="暂未分析画面 · 可在工具中建立索引";return;}
                 VisualRank rank;
                 if(example==null){
                     if(shared!=null)rank=VisualRank.text(shared,q);

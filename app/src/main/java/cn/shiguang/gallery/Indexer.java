@@ -9,7 +9,19 @@ import java.util.*;
 import java.io.*;
 
 public class Indexer extends Service {
-    static volatile boolean stop,active;
+    static volatile boolean stop,active,automatic;
+    // 自动任务和前台服务共用一套完成标记、去重与停止逻辑。旧任务完全退出前不能重置 stop。
+    static synchronized boolean claim(boolean auto){
+        if(active||auto&&(Main.changingFiles||Main.visible))return false;
+        automatic=auto;stop=false;counts=null;stage=-1;status="正在整理本机媒体";active=true;return true;
+    }
+    static synchronized void release(){stage=-1;automatic=false;active=false;}
+    static boolean[] enabled(SharedPreferences p){
+        boolean[] enabled=new boolean[KINDS.length];
+        for(int i=0;i<KINDS.length;i++)enabled[i]=p.getBoolean("enable"+KINDS[i],i==0)
+            &&(!"face".equals(KINDS[i])||hasNames(p));
+        return enabled;
+    }
     static volatile String status="";
     // 版本写入补充特征类型，升级分块/抽帧算法时可独立失效；旧版主向量继续兼容。
     static final String DETAIL="detail_v1",STRIPS="ocrTiles_v1";
@@ -23,11 +35,13 @@ public class Indexer extends Service {
 
         Progress(List<Media> library,Media.Store db){
             Map<String,String> full=db.done("visualFull");
+            Set<String> hidden=db.hiddenKeys();
             for(int i=0;i<KINDS.length;i++){
                 Map<String,String> done=db.done(KINDS[i]);
                 List<Media> queue=new ArrayList<>();pending.add(queue);
                 List<Media> extra=new ArrayList<>();
                 for(Media m:library){
+                    if(m.trashed||hidden.contains(m.key))continue;
                     if(!IndexViews.eligible(m,KINDS[i]))continue;
                     total[i]++;
                     if(m.stamp().equals(done.get(m.key))){
@@ -64,7 +78,7 @@ public class Indexer extends Service {
     }
     static volatile String[] counts;
     static volatile int stage=-1;
-    private boolean timedOut;
+    private boolean timedOut,ownsRun;
     private NotificationManager nm;
     private long last;
     private Notification note(){
@@ -83,21 +97,22 @@ public class Indexer extends Service {
     public int onStartCommand(Intent intent,int flags,int startId){
         SharedPreferences p=getSharedPreferences("sg",0);
         if(intent!=null&&"pause".equals(intent.getAction())||intent==null&&!p.getBoolean("indexRunning",false)){
-            pause(this);if(!active)stopSelf();return START_NOT_STICKY;
+            if(!automatic)pause(this);if(!ownsRun)stopSelf();return START_NOT_STICKY;
         }
-        if(active)return START_STICKY;
-        stop=false;active=true;counts=null;stage=-1;status="正在整理本机媒体";
+        if(!claim(false)){
+            if(ownsRun)return START_STICKY;
+            stopSelf();return START_NOT_STICKY;
+        }
+        ownsRun=true;
         nm=getSystemService(NotificationManager.class);
         try{
             nm.createNotificationChannel(new NotificationChannel("index","本地分析",NotificationManager.IMPORTANCE_LOW));
             startForeground(23,note());
         }catch(RuntimeException e){
-            active=false;status="系统未允许后台分析，请回到前台重试";stopSelf();return START_NOT_STICKY;
+            ownsRun=false;release();status="系统未允许后台分析，请回到前台重试";stopSelf();return START_NOT_STICKY;
         }
         p.edit().putBoolean("indexRunning",true).apply();
-        boolean[] enabled=new boolean[KINDS.length];
-        for(int i=0;i<KINDS.length;i++)enabled[i]=p.getBoolean("enable"+KINDS[i],i==0)
-            &&(!"face".equals(KINDS[i])||hasNames(p));
+        boolean[] enabled=enabled(p);
         new Thread(()->{
             PowerManager power=getSystemService(PowerManager.class);
             PowerManager.WakeLock lock=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"shiguang:index");
@@ -109,7 +124,7 @@ public class Indexer extends Service {
                     if(!stop&&active){lock.acquire(30*60*1000L);handler.postDelayed(this,20*60*1000L);}
                 }
             };
-            try{renew.run();runIndex(power,enabled);}
+            try{renew.run();runIndex(this,enabled,this::publish);}
             catch(Throwable e){status="分析暂停 · "+e.getClass().getSimpleName();}
             finally{
                 handler.post(()->{
@@ -117,32 +132,40 @@ public class Indexer extends Service {
                     if(lock.isHeld())lock.release();
                     if(timedOut)status="已达到系统后台时限，打开应用可继续分析";
                     p.edit().putString("lastIndex",status).putBoolean("indexRunning",false).apply();
-                    stage=-1;active=false;stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
+                    ownsRun=false;release();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
                 });
             }
         },"SG-index").start();
         return START_STICKY;
     }
     public void onTimeout(int startId,int fgsType){timedOut=true;pause(this);stopSelf();}
-    public void onDestroy(){stop=true;super.onDestroy();}
+    public void onDestroy(){if(ownsRun)stop=true;super.onDestroy();}
     private void publish(Progress progress){
         counts=progress.rows.clone();
         if(SystemClock.elapsedRealtime()-last>1500){
             nm.notify(23,note());last=SystemClock.elapsedRealtime();
         }
     }
-    private void runIndex(PowerManager power,boolean[] enabled)throws Exception{
-        Media.Store db=Media.Store.get(this);
-        db.newSession();
-        Progress progress=new Progress(Media.list(this),db);
+    interface Reporter {void show(Progress progress);}
+    static void runIndex(Context ctx,boolean[] enabled,Reporter reporter)throws Exception{
+        Media.Store db=Media.Store.get(ctx);db.newSession();
+        try{analyze(ctx,db,enabled,reporter);}finally{db.endSession();}
+    }
+    private static void analyze(Context ctx,Media.Store db,boolean[] enabled,Reporter reporter)throws Exception{
+        PowerManager power=ctx.getSystemService(PowerManager.class);
+        // 索引只需要系统清单和版本，不反序列化标签、备注或 EXIF。先处理较新的文件。
+        List<Media> activeMedia=Media.inventory(ctx);Media.sort(activeMedia);
+        db.resumeAnalysis(activeMedia);
+        Progress progress=new Progress(activeMedia,db);
+        for(int k=0;k<KINDS.length;k++)if(enabled[k])db.queue(progress.pending.get(k));
         counts=progress.rows.clone();
-        SharedPreferences p=getSharedPreferences("sg",0);
+        SharedPreferences p=ctx.getSharedPreferences("sg",0);
         int errors=0;
         for(int k=0;k<KINDS.length&&!stop;k++){
             if(!enabled[k]||progress.pending.get(k).isEmpty())continue;
             int consecutive=0;
-            stage=k;status="正在分析 · "+LABELS[k];last=0;publish(progress);
-            try(Engine engine=new Engine(this);Speech voice=new Speech()){
+            stage=k;status="正在分析 · "+LABELS[k];reporter.show(progress);
+            try(Engine engine=new Engine(ctx);Speech voice=new Speech()){
                 for(Media m:progress.pending.get(k)){
                     if(stop)break;
                     if(db.removed(m))continue;
@@ -151,15 +174,15 @@ public class Indexer extends Service {
                     boolean both=k==0&&!extra&&m.needsFullFrame();
                     if(extra)status="正在补充完整画面";
                     if(power.getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE){status="温度较高，已暂停";return;}
-                    if(p.getBoolean("charge",false)&&!getSystemService(BatteryManager.class).isCharging()){status="连接充电器后请继续分析";return;}
+                    if((automatic||p.getBoolean("charge",false))&&!ctx.getSystemService(BatteryManager.class).isCharging()){status="连接充电器后请继续分析";return;}
                     db.begin(m,kind);
                     if(both)db.begin(m,"visualFull");
                     try{
-                        if(kind.equals("voice"))voice.transcript(this,m,db);
+                        if(kind.equals("voice"))voice.transcript(ctx,m,db);
                         else if(m.video){
                             MediaMetadataRetriever r=new MediaMetadataRetriever();
                             try{
-                                r.setDataSource(this,m.uri);
+                                r.setDataSource(ctx,m.uri);
                                 boolean detail=DETAIL.equals(kind);
                                 long step=IndexViews.step(m.duration,detail);
                                 int got=0;int[] prev=null;
@@ -180,20 +203,20 @@ public class Indexer extends Service {
                                 if(got==0&&!stop)throw new IOException();
                             }finally{r.release();}
                         }else{
-                            Bitmap photo=STRIPS.equals(kind)?Engine.photo(this,m,6144,5000000):Engine.photo(this,m,k==0?512:1024);
+                            Bitmap photo=STRIPS.equals(kind)?Engine.photo(ctx,m,6144,5000000):Engine.photo(ctx,m,k==0?512:1024);
                             try{frame(engine,db,m,kind,0,photo);}finally{photo.recycle();}
                         }
                         if(!stop&&!db.removed(m)){
                             db.mark(m,kind);if(both)db.mark(m,"visualFull");
                             if(extra)progress.finishExtra(m,true);else progress.finish(k,true);
-                            publish(progress);consecutive=0;
+                            reporter.show(progress);consecutive=0;
                         }
                     }catch(Exception e){
                         if(stop||db.removed(m))continue;
                         db.begin(m,kind);if(both)db.begin(m,"visualFull");
                         errors++;
                         if(extra)progress.finishExtra(m,false);else progress.finish(k,false);
-                        publish(progress);
+                        reporter.show(progress);
                         if(++consecutive>=8){status=LABELS[k]+" 暂停 · "+e.getClass().getSimpleName()+"，请重试";return;}
                     }
                 }
@@ -201,7 +224,7 @@ public class Indexer extends Service {
         }
         status=stop?"已暂停，可继续分析":errors>0?"有项目分析失败，可继续重试":"所选分析已完成";
     }
-    private void frame(Engine e,Media.Store db,Media m,String kind,long ms,Bitmap b)throws Exception{
+    private static void frame(Engine e,Media.Store db,Media m,String kind,long ms,Bitmap b)throws Exception{
         if(kind.equals("visual")){
             db.add(m,kind,ms,e.visual(b),null);
             if(m.needsFullFrame()&&!stop)db.add(m,"visualFull",ms,e.fullFrame(b),null);

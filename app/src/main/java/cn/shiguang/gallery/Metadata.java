@@ -286,7 +286,7 @@ final class Metadata {
                 throw new UnsupportedPhoto("特殊照片的附加内容无法安全改写",false);
             Long originalTime=captureTime(e);
             if(!q.has("date")&&originalTime!=null)put(q,"date",originalTime);
-            if(!q.has("date")&&!m.inferredDate&&m.time>0)put(q,"date",m.time);
+            if(!q.has("date")&&!m.inferredDate&&m.time!=0)put(q,"date",m.time);
             if(q.has("date")&&(dates!=DateWrite.KEEP||!Objects.equals(originalTime,q.getLong("date"))
                     ||e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)==null)){
                 long date=q.getLong("date");
@@ -371,6 +371,9 @@ final class Metadata {
         if(!expected.equals(hash(m.open(c,true))))throw new IOException("文件回读失败");
     }
     static Uri duplicate(Context c,Media m,File file,String folder,String newName)throws Exception{
+        return duplicate(c,m,file,folder,newName,null);
+    }
+    static Uri duplicate(Context c,Media m,File file,String folder,String newName,String expected)throws Exception{
         ContentResolver resolver=c.getContentResolver();ContentValues v=new ContentValues();
         String mime=m.mime;
         if(!m.video){
@@ -385,6 +388,7 @@ final class Metadata {
             try(InputStream in=new FileInputStream(file);OutputStream o=resolver.openOutputStream(dst)){
                 if(o==null)throw new IOException();copy(in,o);
             }
+            if(expected!=null&&!expected.equals(hash(resolver.openInputStream(dst))))throw new IOException("恢复副本校验失败，临时原件已保留");
             v.clear();v.put("is_pending",0);
             // 写完流不等于副本已发布。更新 0 行也不会抛异常，不能把它计为成功。
             if(resolver.update(dst,v,null,null)!=1)throw new IOException("副本未能发布到系统图库");
@@ -427,9 +431,9 @@ final class Metadata {
         if(!m.writable())throw new IOException("暂不支持此格式");
         File dir=c.getCacheDir();
         if(dir.getUsableSpace()<m.size*3+67108864L)throw new IOException("空间不足");
-        File source=File.createTempFile("source-", ".tmp",dir);
+        File source=asCopy?File.createTempFile("source-", ".tmp",dir):WriteRecovery.create(c);
         File tmp=null;
-        boolean rollbackFailed=false;
+        boolean incomplete=false;
         try{
             tmp=File.createTempFile("stage-", ".tmp",dir);
             try(InputStream s=m.open(c,true);FileOutputStream out=new FileOutputStream(source)){copy(s,out);out.getFD().sync();}
@@ -447,10 +451,18 @@ final class Metadata {
             if(asCopy)return duplicate(c,m,tmp,"拾光","SG_"+m.name);
             String savedHash=hash(new FileInputStream(tmp)),originalHash=hash(new FileInputStream(source));
             if(!originalHash.equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
-            OutputStream stream=openForWrite(c,m);
-            try{send(c,m,tmp,stream,savedHash);}catch(Exception ex){
-                try{send(c,m,source,openForWrite(c,m),originalHash);}catch(Exception failed){
-                    rollbackFailed=true;throw new IOException("原件回写失败，请保留缓存中的临时文件 "+source.getName());
+            WriteRecovery.arm(source,m,originalHash,savedHash);
+            // 大小相同也可能是同一地址的新记录。先完成耗时的准备和散列，再紧贴写入操作复核身份。
+            if(!m.matchesRecord(c,source.length()))throw new IOException("文件仍在变化或原件已更换，请刷新后重试");
+            incomplete=true;
+            OutputStream stream;
+            try{stream=openForWrite(c,m);}catch(WriteDenied denied){incomplete=false;throw denied;}
+            try{send(c,m,tmp,stream,savedHash);incomplete=false;}catch(Exception ex){
+                try{
+                    if(!m.matchesRecord(c,-1))throw new IOException("记录已变化");
+                    send(c,m,source,openForWrite(c,m),originalHash);incomplete=false;
+                }catch(Exception failed){
+                    throw new IOException("未能确认原件完整，请到工具页恢复为副本，不要卸载应用",failed);
                 }
                 throw ex;
             }
@@ -463,7 +475,7 @@ final class Metadata {
             return m.uri;
         }finally{
             if(tmp!=null)tmp.delete();
-            if(!rollbackFailed)source.delete();
+            if(asCopy)source.delete();else WriteRecovery.finish(source,incomplete);
         }
     }
 }

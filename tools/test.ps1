@@ -1,4 +1,4 @@
-param([string]$Kit="$env:LOCALAPPDATA\ShiGuangDev",[string]$Compile,[switch]$Evaluate)
+param([string]$Kit="$env:LOCALAPPDATA\ShiGuangDev",[string]$Compile,[switch]$Evaluate,[switch]$Gallery)
 $ErrorActionPreference='Stop'
 Set-Location (Split-Path $PSScriptRoot)
 if(!$Compile){$Compile=Join-Path $Kit 'compile'}
@@ -10,16 +10,20 @@ $cp=(($test,"$Compile\classes","$Kit\testing\*","$Kit\testdeps\monitor-1.7.2\cla
 $apk=([uri](Resolve-Path "$Compile\aligned.apk").Path).AbsoluteUri
 $manifest=([uri](Resolve-Path 'app\src\main\AndroidManifest.xml').Path).AbsoluteUri
 "android_resource_apk=$apk`nandroid_merged_manifest=$manifest`nandroid_custom_package=cn.shiguang.gallery" | Set-Content "$test\com\android\tools\test_config.properties" -Encoding ascii
-$tests=@('cn.shiguang.gallery.GalleryTest','cn.shiguang.gallery.PhotoDateTest','cn.shiguang.gallery.BatchDateTest')
+$tests=@('cn.shiguang.gallery.GalleryTest','cn.shiguang.gallery.PhotoDateTest','cn.shiguang.gallery.BatchDateTest','cn.shiguang.gallery.GalleryAuditTest','cn.shiguang.gallery.RefreshMeasure')
 $dateFixtures=@()
 if ((Test-Path -LiteralPath "$Kit\date-audit\apple_gainmap_old.jpg") -and (Test-Path -LiteralPath "$Kit\date-audit\apple_gainmap_new.jpg")) {
     $dateFixtures=@("-Ddate.samples=$Kit\date-audit")
+}
+if($Gallery){
+    if(!(Test-Path 'out\gallery-eval.json')){throw 'Run tools/prepare_gallery_eval.py first'}
+    $tests+='cn.shiguang.gallery.GalleryEval'
 }
 if($Evaluate){
     if(!(Test-Path 'out\retrieval.eval')){throw 'Run tools/prepare_retrieval_eval.py first'}
     $tests+='cn.shiguang.gallery.RetrievalEval'
 }
-& "$java\javac.exe" '-J-Duser.language=en' -proc:none -encoding UTF-8 -cp "$Kit\sdk\platforms\android-35\android.jar;$cp" -d $test tools\GalleryTest.java tools\PhotoDateTest.java tools\BatchDateTest.java tools\RetrievalEval.java
+& "$java\javac.exe" '-J-Duser.language=en' -proc:none -encoding UTF-8 -cp "$Kit\sdk\platforms\android-35\android.jar;$cp" -d $test tools\GalleryTest.java tools\PhotoDateTest.java tools\BatchDateTest.java tools\GalleryAuditTest.java tools\RefreshMeasure.java tools\RetrievalEval.java tools\GalleryEval.java
 if($LASTEXITCODE){throw 'test compile failed'}
-& "$java\java.exe" -Xmx3g '--add-opens=java.base/java.io=ALL-UNNAMED' '-Dfile.encoding=UTF-8' '-Drobolectric.offline=true' "-Drobolectric.dependency.dir=$Kit\testing" "-Dsample=$Kit\sample.jpg" @dateFixtures -cp $cp org.junit.runner.JUnitCore @tests
+& "$java\java.exe" -Xmx3g '--add-opens=java.base/java.io=ALL-UNNAMED' '-Dfile.encoding=UTF-8' '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' '-Drobolectric.offline=true' "-Drobolectric.dependency.dir=$Kit\testing" "-Dsample=$Kit\sample.jpg" @dateFixtures -cp $cp org.junit.runner.JUnitCore @tests
 if($LASTEXITCODE){throw 'tests failed'}
