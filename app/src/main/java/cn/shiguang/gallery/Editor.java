@@ -206,9 +206,9 @@ final class Editor {
         JSONObject q=json(source.toString());
         for(String k:changes.keySet())put(q,k,changes.get(k));
         if(!q.has("tags"))put(q,"tags","");
-        // Keep a stable capture time even for downloads that have no EXIF timestamp.
+        // m.date() 可能是仅本机的修改或系统添加日期，都不能自动写进原件。
         if(target!=null)put(q,"date",target);
-        else if(!q.has("date")&&m.date()>0)put(q,"date",m.date());
+        else if(!q.has("date")&&!m.inferredDate&&m.time>0)put(q,"date",m.time);
         return q;
     }
     // 每张照片固定对应最初确认的目标时间。补授权时保留原来的顺序和间隔，
@@ -236,16 +236,20 @@ final class Editor {
         void write(int i,boolean first){
             Media m=list.get(i);
             try{
-                JSONObject q=edited(m,save==2?m.meta:Metadata.scan(a,m,true),changes,dates?targets[i]:null);
                 if(save==2){
-                    put(q,"local",true);m.meta=q;a.db.save(m);
+                    // 仅记录用户真的改过的字段，包括主动清空的空字符串。
+                    JSONObject local=Metadata.localChanges(m);
+                    for(String key:changes.keySet())put(local,key,changes.get(key));
+                    if(dates)put(local,"date",targets[i]);
+                    m.meta=Metadata.withLocal(m.meta,local);a.db.save(m);
                 }else{
+                    JSONObject q=edited(m,Metadata.readFile(a,m,true),changes,dates?targets[i]:null);
                     Metadata.DateWrite mode=!dates?Metadata.DateWrite.KEEP:
                             changes.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
-                    Uri written=Metadata.edit(a,m,q,save==1,mode);
+                    Uri written=Metadata.edit(a,m,q,save==1,mode,changes.keySet());
                     if(!m.video){
-                        long expected=q.optLong("date");
-                        Long modified=dates&&syncModified?Long.valueOf(expected):null;
+                        Long expected=q.has("date")?q.getLong("date"):null;
+                        Long modified=dates&&syncModified?expected:null;
                         if(!dates&&save==0&&m.version>0)modified=m.version*1000L;
                         PhotoDates system=PhotoDates.afterWrite(a,written,m.mime,expected,modified,dates);
                         String warning=system.warning(expected,modified);

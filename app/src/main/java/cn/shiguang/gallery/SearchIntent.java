@@ -9,6 +9,11 @@ final class SearchIntent {
     private static final Pattern WHEN=Pattern.compile(
         "^(今天|昨天|前天|本月|这个月|上个月|上月|(?:19|20)\\d{2}[-/.]\\d{1,2}[-/.]\\d{1,2}(?!\\d)|"+
         "(?:今年|去年|前年|(?:19|20)\\d{2}年)\\s*(?:[春夏秋冬][天季]|\\d{1,2}月(?:\\d{1,2}[日号])?)?)(?:的)?\\s*");
+    private static final Pattern CHANNEL=Pattern.compile("^(截图|画面文字|文字|ocr|对白|字幕)\\s*(?:[:：]|里(?:的)?|中(?:的)?)\\s*(.+)$");
+    static boolean explicitChannel(String text){
+        // 复用日期和渠道的语法，避免“去年 文字：教学视频”先被截掉最后两个字。
+        return CHANNEL.matcher(WHEN.matcher(text).replaceFirst("")).matches();
+    }
     private static final Pattern CITY=Pattern.compile("^在([\\u3400-\\u9fff]{2,8}?)(?=穿着?|拍的|拍摄的|旅游|旅行|\\s)");
     private static final Map<String,String> ALIASES=new HashMap<>();
     static{
@@ -61,7 +66,7 @@ final class SearchIntent {
         from=first==null?0:first.atStartOfDay(zone).toInstant().toEpochMilli();
         until=end==null?0:end.atStartOfDay(zone).toInstant().toEpochMilli();
         // 明确指定文字来源时不混入纯画面候选；没有前缀则全部通道联合查找。
-        Matcher requested=Pattern.compile("^(截图|画面文字|文字|ocr|对白|字幕)\\s*(?:[:：]|里(?:的)?|中(?:的)?)\\s*(.+)$").matcher(rest);
+        Matcher requested=CHANNEL.matcher(rest);
         if(requested.matches()){
             channel=requested.group(1).equals("对白")?"voice":"ocr";
             rest=requested.group(2);

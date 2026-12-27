@@ -30,6 +30,8 @@ public class Main extends Ui {
     final Set<Media> selected=new LinkedHashSet<>();
     final Map<Media,Search.Hit> hits=new HashMap<>();
     Set<String> subset;
+    enum AlbumKind { FIXED, FAVORITES, VIRTUAL }
+    AlbumKind albumKind=AlbumKind.FIXED;
     int tab,filter,span,trashQuery,scrollY,scrollRow;
     volatile int epoch,queryId;
     Search similar,lastSearch;
@@ -133,6 +135,7 @@ public class Main extends Ui {
             refreshDue=false;
             if(showing)viewer.stop();
             epoch++;trashQuery++;showing=false;loaded=false;inTrash=false;trashItems=null;similar=null;
+            subset=null;category="";albumKind=AlbumKind.FIXED;
             library=new ArrayList<>();shown=new ArrayList<>();hits.clear();selected.clear();images.evictAll();render();
         }
         else{
@@ -170,7 +173,8 @@ public class Main extends Ui {
                 int token=++epoch;
                 if(grid!=null)remember();
                 loaded=true;library=list;selected.clear();
-                if(!showing&&(!automatic||tab!=3&&similar==null))render();
+                if(similar!=null){similar.refreshSimilar(list);syncSimilarKeys();}
+                if(!showing&&(!automatic||tab!=3||similar!=null))render();
                 if(scan.isShutdown())return;
                 scan.execute(()->{
                     // 权限缩小或存储卡卸载也会造成项目消失，只清理系统明确标为已删除的项目。
@@ -182,7 +186,7 @@ public class Main extends Ui {
                     boolean full=has("ACCESS_MEDIA_LOCATION");int updates=0;
                     for(Media m:list){
                         if(token!=epoch||isDestroyed())return;
-                        if(m.meta.optBoolean("local")||m.str("stamp").equals(Metadata.stamp(m,full)))continue;
+                        if(m.str("stamp").equals(Metadata.stamp(m,full)))continue;
                         try{
                             org.json.JSONObject q=Metadata.scan(this,m,full);
                             if(token!=epoch)return;
@@ -201,13 +205,13 @@ public class Main extends Ui {
     }
     void navigate(int page){
         boolean leavingTrash=inTrash;
-        inTrash=false;trashItems=null;similar=null;
+        inTrash=false;trashItems=null;similar=null;albumKind=AlbumKind.FIXED;
         selected.clear();category="";subset=null;query="";hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
         hideKeyboard();render();
         if(leavingTrash)refreshMedia.run();
     }
-    void album(String title,Collection<Media> items){
-        similar=null;
+    void album(String title,Collection<Media> items,AlbumKind kind){
+        similar=null;albumKind=kind;
         category=title;subset=new HashSet<>();for(Media m:items)subset.add(m.key);
         filter=0;scrollY=scrollRow=0;render();
     }
@@ -305,7 +309,10 @@ public class Main extends Ui {
     void timeline(){
         shown=new ArrayList<>();int pictures=0,videos=0;
         for(Media m:library){
-            if(subset!=null&&!subset.contains(m.key))continue;
+            // 收藏是动态条件。不能按标题判断，否则会误改名为“收藏”的虚拟相册或标签。
+            if(albumKind==AlbumKind.FAVORITES){
+                if(!fav(m))continue;
+            }else if(subset!=null&&!subset.contains(m.key))continue;
             if(m.video)videos++;else pictures++;
             if(filter==1&&m.video||filter==2&&!m.video||filter==3&&!m.motion()||filter==4&&!fav(m))continue;shown.add(m);
         }
@@ -313,7 +320,15 @@ public class Main extends Ui {
         HorizontalScrollView hs=new HorizontalScrollView(this);hs.setHorizontalScrollBarEnabled(false);
         LinearLayout l=row();pad(l,16,6);hs.addView(l);
         String[] labels={"全部","照片 "+pictures,"视频 "+videos,"动态","收藏"};
-        for(int i=0;i<labels.length;i++){int f=i;l.addView(pill(labels[i],i==filter,()->{filter=f;scrollRow=scrollY=0;render();}));space(l,7);}
+        for(int i=0;i<labels.length;i++){
+            int f=i;
+            l.addView(pill(labels[i],i==filter,()->{
+                if(f==filter)return;
+                // 工具栏会捕获选择快照，必须在重绘工具栏前清空，避免把隐藏项交给回收站、分享或编辑。
+                if(!selected.isEmpty()){selected.clear();toast("已切换筛选，已取消多选");}
+                filter=f;scrollRow=scrollY=0;render();
+            }));space(l,7);
+        }
         root.addView(hs);
         if(!loaded){fill(root,center("正在读取本机媒体…"));return;}
         if(shown.isEmpty()){
@@ -497,10 +512,13 @@ public class Main extends Ui {
         else results.addView(pill("检查本地索引",true,()->navigate(3)),WRAP,WRAP);
     }
     void showSimilar(Search answer){
-        similar=answer;category="相似画面";subset=new HashSet<>();
-        for(Media m:answer.matches.keySet())subset.add(m.key);
-        for(Media m:answer.related.keySet())subset.add(m.key);
+        similar=answer;category="相似画面";albumKind=AlbumKind.FIXED;syncSimilarKeys();
         scrollRow=scrollY=0;render();
+    }
+    private void syncSimilarKeys(){
+        subset=new HashSet<>();
+        for(Media m:similar.matches.keySet())subset.add(m.key);
+        for(Media m:similar.related.keySet())subset.add(m.key);
     }
     void tools(LinearLayout l){
         Updates.Release release=Updates.pending(this);
@@ -658,7 +676,7 @@ public class Main extends Ui {
     void fileActions(List<Media> items){
         Sheet s=new Sheet("管理所选文件");
         s.option("edit","重命名","保留每个文件的原始扩展名",()->rename(items));
-        if(subset!=null&&p.contains("album:"+category))s.option("albums","从这个虚拟相册移除","保留系统图库中的文件",()->{
+        if(albumKind==AlbumKind.VIRTUAL&&p.contains("album:"+category))s.option("albums","从这个虚拟相册移除","保留系统图库中的文件",()->{
             Set<String> keys=new LinkedHashSet<>(p.getStringSet("album:"+category,Collections.emptySet()));
             for(Media m:items)keys.remove(m.key);
             p.edit().putStringSet("album:"+category,keys).apply();navigate(1);

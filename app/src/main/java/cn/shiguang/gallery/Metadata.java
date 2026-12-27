@@ -17,6 +17,7 @@ import org.json.*;
 import static cn.shiguang.gallery.Media.*;
 
 final class Metadata {
+    private static final String[] EDITABLE={"tags","place","gps","title","note","author","model","stars","date","people"};
     static final String BEGIN="<!--sg-v1-->",END="<!--/sg-v1-->";
     static final byte[] XMP_ID={-66,122,-49,-53,-105,-87,66,-24,-100,113,-103,-108,-111,-29,-81,-84};
     static String xml(JSONObject o,byte[] old)throws Exception{
@@ -38,7 +39,7 @@ final class Metadata {
         int pos=x.lastIndexOf("</rdf:RDF>");
         if(pos<0||x.contains("\uFFFD")||x.contains("\u0000"))throw new IOException("原 XMP 格式不兼容");
         JSONObject exported=new JSONObject();
-        for(String key:new String[]{"tags","place","gps","title","note","author","model","stars","date","people"})
+        for(String key:EDITABLE)
             if(o.has(key))exported.put(key,o.get(key));
         String data=Base64.encodeToString(exported.toString().getBytes(StandardCharsets.UTF_8),Base64.NO_WRAP);
         StringBuilder node=new StringBuilder(BEGIN+"<rdf:Description rdf:about=\"\" xmlns:sg=\"urn:shiguang:1/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><sg:data>"+data+"</sg:data>");
@@ -66,7 +67,7 @@ final class Metadata {
         if(a<0||b<=a+9||b-a>60000)return;
         try{
             JSONObject q=new JSONObject(new String(Base64.decode(s.substring(a+9,b),Base64.DEFAULT),StandardCharsets.UTF_8));
-            for(String k:new String[]{"tags","place","gps","title","note","author","model","stars","date","people"})
+            for(String k:EDITABLE)
                 if(q.has(k))put(result,k,q.get(k));
         }catch(Exception ignored){}
     }
@@ -125,7 +126,8 @@ final class Metadata {
         return null;
     }
     static String stamp(Media m,boolean original){return "2:"+m.stamp()+(original?"*":"");}
-    static JSONObject scan(Context ctx,Media m,boolean original)throws Exception{
+    // 写入和另存只能以磁盘内容为底稿；扫描、编辑界面另行叠加本机改动。
+    static JSONObject readFile(Context ctx,Media m,boolean original)throws Exception{
         JSONObject q=new JSONObject();
         if(!m.video){
             try(InputStream s=m.open(ctx,original)){readPhoto(q,new ExifInterface(s));}
@@ -150,16 +152,38 @@ final class Metadata {
                 }catch(Exception ignored){}finally{r.release();}
             }
         }
-        mergeLocal(q,m.meta);
+        return q;
+    }
+    static JSONObject scan(Context ctx,Media m,boolean original)throws Exception{
+        JSONObject q=withLocal(readFile(ctx,m,original),localChanges(m));
         put(q,"stamp",stamp(m,original));
         return q;
     }
-    private static void mergeLocal(JSONObject q,JSONObject local)throws Exception{
-        if(local.optBoolean("local")){
-            for(Iterator<String> it=local.keys();it.hasNext();){
-                String key=it.next();put(q,key,local.get(key));
+    // 返回独立的改动集：文件保存失败或选择另存时，不能提前改变原件的本机记录。
+    static JSONObject localChanges(Media m){
+        JSONObject cached=m.meta;
+        JSONObject changes=cached.optJSONObject("overrides");
+        if(changes!=null)return json(changes.toString());
+        changes=new JSONObject();
+        if(cached.optBoolean("local")){
+            // 旧版只保留合并后的快照，无法判断当时改了哪些字段。保留显示值，
+            // 但绝不把这些值当作文件原值；旧版自动补上的添加日期不视为拍摄日期。
+            for(String key:EDITABLE)if(cached.has(key)){
+                if(key.equals("date")&&m.inferredDate&&cached.optLong(key)==m.time)continue;
+                put(changes,key,cached.opt(key));
             }
         }
+        return changes;
+    }
+    static JSONObject withLocal(JSONObject base,JSONObject changes){
+        if(changes.length()==0&&!base.has("local")&&!base.has("overrides"))return base;
+        JSONObject display=json(base.toString());
+        display.remove("overrides");display.remove("local");
+        if(changes.length()>0){
+            for(String key:EDITABLE)if(changes.has(key))put(display,key,changes.opt(key));
+            put(display,"overrides",changes);put(display,"local",true);
+        }
+        return display;
     }
     static void skip(InputStream s,long n)throws IOException{
         while(n>0){long a=s.skip(n);if(a<=0){if(s.read()<0)throw new EOFException();a=1;}n-=a;}
@@ -251,7 +275,7 @@ final class Metadata {
                 throw new IOException("保留特殊照片原件");
             Long originalTime=captureTime(e);
             if(!q.has("date")&&originalTime!=null)put(q,"date",originalTime);
-            if(!q.has("date")&&m.date()>0)put(q,"date",m.date());
+            if(!q.has("date")&&!m.inferredDate&&m.time>0)put(q,"date",m.time);
             if(q.has("date")&&(dates!=DateWrite.KEEP||!Objects.equals(originalTime,q.getLong("date"))
                     ||e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)==null)){
                 long date=q.getLong("date");
@@ -343,13 +367,24 @@ final class Metadata {
             try(InputStream in=new FileInputStream(file);OutputStream o=resolver.openOutputStream(dst)){
                 if(o==null)throw new IOException();copy(in,o);
             }
-            v.clear();v.put("is_pending",0);resolver.update(dst,v,null,null);return dst;
-        }catch(Exception ex){resolver.delete(dst,null,null);throw ex;}
+            v.clear();v.put("is_pending",0);
+            // 写完流不等于副本已发布。更新 0 行也不会抛异常，不能把它计为成功。
+            if(resolver.update(dst,v,null,null)!=1)throw new IOException("副本未能发布到系统图库");
+            return dst;
+        }catch(Exception ex){
+            // 只清理本次新建且仍待发布的副本；保留原始失败原因。
+            try{resolver.delete(dst,"is_pending=1",null);}catch(RuntimeException cleanup){ex.addSuppressed(cleanup);}
+            throw ex;
+        }
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy)throws Exception{
         return edit(c,m,q,asCopy,DateWrite.KEEP);
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates)throws Exception{
+        return edit(c,m,q,asCopy,dates,Collections.emptySet());
+    }
+    static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates,Set<String> changed)throws Exception{
+        if(q.optBoolean("local")||q.has("overrides"))throw new IOException("请重新读取原件后再保存");
         if(!m.writable())throw new IOException("暂不支持此格式");
         File dir=c.getCacheDir();
         if(dir.getUsableSpace()<m.size*3+67108864L)throw new IOException("空间不足");
@@ -367,10 +402,9 @@ final class Metadata {
                 for(Iterator<String> it=q.keys();it.hasNext();){it.next();it.remove();}
                 readPhoto(q,new ExifInterface(source));
                 if(!q.has("tags"))put(q,"tags","");
-                mergeLocal(q,m.meta);
                 put(q,"date",target);
             }
-            boolean patched=prepare(source,tmp,m,q,dates);
+            prepare(source,tmp,m,q,dates);
             if(asCopy)return duplicate(c,m,tmp,"拾光","SG_"+m.name);
             String savedHash=hash(new FileInputStream(tmp)),originalHash=hash(new FileInputStream(source));
             if(!originalHash.equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
@@ -381,8 +415,12 @@ final class Metadata {
                 }
                 throw ex;
             }
-            if(!patched)q.remove("local");
-            q.remove("stamp");m.meta=q;Store.get(c).save(m);
+            // 只有原件回读成功后，才撤下本次明确写入的字段对应的本机覆盖值。
+            // q 保持为文件数据，调用方还要用它核对系统时间，不能混入本机日期。
+            JSONObject remaining=localChanges(m);
+            for(String key:changed)remaining.remove(key);
+            if(dates!=DateWrite.KEEP)remaining.remove("date");
+            q.remove("stamp");m.meta=withLocal(q,remaining);Store.get(c).save(m);
             return m.uri;
         }finally{
             if(tmp!=null)tmp.delete();

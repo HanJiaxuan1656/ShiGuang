@@ -55,7 +55,7 @@ final class PhotoGrid extends ListView {
         selectThrough(index);
     }
     private void selectThrough(int index){
-        if(last==index)return;
+        if(a.grid!=this||last==index)return;
         last=index;
         a.selected.clear();a.selected.addAll(before);
         List<Media> range=a.shown.subList(Math.min(anchor,index),Math.max(anchor,index)+1);
@@ -77,7 +77,7 @@ final class PhotoGrid extends ListView {
     }
     private final Runnable scrollEdge=new Runnable(){
         public void run(){
-            if(anchor<0||edge==0||!canScrollList(edge))return;
+            if(a.grid!=PhotoGrid.this||anchor<0||edge==0||!canScrollList(edge))return;
             scrollListBy(edge*a.dp(7));selectAtFinger();postOnAnimation(this);
         }
     };

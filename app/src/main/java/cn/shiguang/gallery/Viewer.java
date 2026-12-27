@@ -170,13 +170,13 @@ final class Viewer {
                 String details=PhotoDates.read(a,item.uri).detailsWithFile(a,item);
                 a.ui.post(()->dates.setText(details));
             });
-            if(android.os.Build.VERSION.SDK_INT>=30&&!item.meta.optBoolean("local")&&item.writable())
+            if(android.os.Build.VERSION.SDK_INT>=30&&!Metadata.localChanges(item).has("date")&&item.writable())
                 s.option("photo","重新同步日期","让系统重新读取原图拍摄时间",()->resync(item));
         }
         String[] keys={"title","tags","people","place","gps","note","model","author","stars"};
         String[] labels={"标题","标签","人物","地点","坐标","描述","设备","摄影者","评分"};
         for(int i=0;i<keys.length;i++)if(!m.str(keys[i]).isEmpty())s.box.addView(a.body(labels[i]+"    "+m.str(keys[i])));
-        if(m.meta.optBoolean("local"))s.box.addView(a.body("本次修改仅保存在拾光内"));
+        if(m.meta.optBoolean("local"))s.box.addView(a.body("部分信息仅保存在拾光内，未写入原件"));
         if(!m.str("gps").isEmpty()||!m.place().isEmpty())s.option("pin","外部地图查看","主动打开时向地图应用传递地点",()->new CollectionsPage(a).map(m));
         s.confirm("编辑信息",()->{s.d.dismiss();new Editor(a,Collections.singletonList(m)).open();});s.open();
     }

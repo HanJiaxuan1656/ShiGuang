@@ -58,10 +58,10 @@ final class PhotoDates {
     static boolean sameSecond(Long value,long expected){
         return value!=null&&Math.floorDiv(value,1000L)==Math.floorDiv(expected,1000L);
     }
-    String warning(long expected,Long targetModified){
-        if(!sameSecond(taken,expected))return "文件拍摄时间为 "+format(expected)+"，系统拍摄时间"+(taken==null?"尚未读取到":"仍为 "+format(taken))+"。可在详情中重新同步日期。";
+    String warning(Long expected,Long targetModified){
+        if(expected!=null&&!sameSecond(taken,expected))return "文件拍摄时间为 "+format(expected)+"，系统拍摄时间"+(taken==null?"尚未读取到":"仍为 "+format(taken))+"。可在详情中重新同步日期。";
         if(targetModified!=null&&!sameSecond(modified,targetModified))
-            return "系统拍摄时间已同步，文件修改时间"+(modified==null?"未读取到":"为 "+format(modified))+"。按修改时间排序时位置可能不同。";
+            return (expected==null?"":"系统拍摄时间已同步，")+"文件修改时间"+(modified==null?"未读取到":"为 "+format(modified))+"。按修改时间排序时位置可能不同。";
         return "";
     }
     private static void notifyItem(Context ctx,Uri uri){
@@ -110,10 +110,10 @@ final class PhotoDates {
     static PhotoDates sync(Context ctx,Uri uri,String mime,long expected,Long targetModified){
         return refresh(ctx,uri,mime,expected,targetModified,false,true);
     }
-    static PhotoDates afterWrite(Context ctx,Uri uri,String mime,long expected,Long targetModified,boolean dateEdited){
+    static PhotoDates afterWrite(Context ctx,Uri uri,String mime,Long expected,Long targetModified,boolean dateEdited){
         return refresh(ctx,uri,mime,expected,targetModified,dateEdited,dateEdited);
     }
-    private static PhotoDates refresh(Context ctx,Uri uri,String mime,long expected,Long targetModified,
+    private static PhotoDates refresh(Context ctx,Uri uri,String mime,Long expected,Long targetModified,
                                       boolean dateEdited,boolean refreshRow){
         if(!MediaStore.AUTHORITY.equals(uri.getAuthority()))return UNKNOWN;
         PhotoDates current=read(ctx,uri);
@@ -124,7 +124,7 @@ final class PhotoDates {
             if(checkModified){
                 // First expose the freshly written file with its actual save time. Backdating
                 // it before the scan can hide this change from incremental gallery observers.
-                if(dateEdited||sameSecond(current.modified,targetModified)&&!sameSecond(current.taken,expected)){
+                if(dateEdited||expected!=null&&sameSecond(current.modified,targetModified)&&!sameSecond(current.taken,expected)){
                     scan(ctx,uri,path,mime);
                     current=read(ctx,uri);
                     if(!path.equals(current.path)||!java.util.Objects.equals(added,current.added))return current;
@@ -140,7 +140,7 @@ final class PhotoDates {
             for(int delay:new int[]{0,100,250,450}){
                 if(delay>0)Thread.sleep(delay);
                 current=read(ctx,uri);
-                if(sameSecond(current.taken,expected)&&(!checkModified||sameSecond(current.modified,targetModified)))break;
+                if((expected==null||sameSecond(current.taken,expected))&&(!checkModified||sameSecond(current.modified,targetModified)))break;
             }
         }catch(InterruptedException e){Thread.currentThread().interrupt();}
         return current;

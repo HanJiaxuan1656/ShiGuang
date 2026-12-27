@@ -20,6 +20,7 @@ final class Search {
     private final Map<String,Media> media=new LinkedHashMap<>();
     private final Main a;
     private int runId=-1;
+    private String exampleKey,exampleStamp;
     private boolean superseded(){return runId>=0&&(runId!=a.queryId||Thread.currentThread().isInterrupted());}
     String feedbackKey="";
     Map<Media,Integer> votes=Collections.emptyMap();
@@ -42,6 +43,29 @@ final class Search {
     List<Media> sorted(){return ranked(matches);}
     List<Media> sortedRelated(){return ranked(related);}
 
+    // 相似结果保存的是上一轮的 Media 对象。刷新后只保留键和版本都未变的命中，
+    // 并换成新对象，让名称、收藏和文件操作都使用当前图库；不重新按日期排序。
+    void refreshSimilar(List<Media> library){
+        Map<String,Media> current=new HashMap<>();
+        for(Media item:library)current.put(item.key,item);
+        if(exampleKey!=null&&!sameVersion(current.get(exampleKey),exampleStamp)){
+            matches.clear();related.clear();hint="参考图片已变化或不可用，请重新查找相似画面";
+            return;
+        }
+        rebind(matches,current);rebind(related,current);
+    }
+    private static boolean sameVersion(Media item,String stamp){
+        return item!=null&&!item.trashed&&item.stamp().equals(stamp);
+    }
+    private static void rebind(Map<Media,Hit> hits,Map<String,Media> current){
+        Map<Media,Hit> kept=new LinkedHashMap<>();
+        for(Map.Entry<Media,Hit> row:hits.entrySet()){
+            Media old=row.getKey(),item=current.get(old.key);
+            if(sameVersion(item,old.stamp()))kept.put(item,row.getValue());
+        }
+        hits.clear();hits.putAll(kept);
+    }
+
     private static final Pattern SEP=Pattern.compile("[\\s\\p{Z}\\p{P}]+");
     private static final Pattern LINK=Pattern.compile("(?<=[\\u3400-\\u9fff]{2})的(?=[\\u3400-\\u9fff]{2})");
     static String norm(String text){
@@ -56,22 +80,32 @@ final class Search {
         final String[] aliases;
         Query(String input){this(input,Collections.emptyList(),java.time.LocalDate.now());}
         Query(String input,Collection<Media> library,java.time.LocalDate today){
-            Set<String> words=split(Normalizer.normalize(input,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT));
-            boolean p=words.contains("照片")||words.contains("图片"),v=words.contains("视频");
-            words.removeAll(Arrays.asList("照片","图片","视频"));
-            String text=join(words);
-            if(text.endsWith("照片")||text.endsWith("图片")||text.endsWith("视频")){
-                if(text.endsWith("视频"))v=true;else p=true;
-                text=text.substring(0,text.length()-2).trim();
+            String text=Normalizer.normalize(input,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).trim();
+            boolean p=false,v=false;
+            // 先隔离渠道正文。允许“照片 文字：教学视频”限定来源，但冒号后面的
+            // “照片 / 图片 / 视频”即使单独成词也属于待查文字，不是筛选命令。
+            String body=text.replaceFirst("^(照片|图片|视频)\\s+","");
+            if(SearchIntent.explicitChannel(body)){
+                if(!body.equals(text)){v=text.startsWith("视频");p=!v;}
+                text=body;
+            }else{
+                Set<String> words=split(text);
+                p=words.contains("照片")||words.contains("图片");v=words.contains("视频");
+                words.removeAll(Arrays.asList("照片","图片","视频"));
+                text=join(words);
+                if(text.endsWith("照片")||text.endsWith("图片")||text.endsWith("视频")){
+                    if(text.endsWith("视频"))v=true;else p=true;
+                    text=text.substring(0,text.length()-2).trim();
+                }
+                if((p||v)&&text.endsWith("的"))text=text.substring(0,text.length()-1).trim();
             }
-            if((p||v)&&text.endsWith("的"))text=text.substring(0,text.length()-1).trim();
             photos=p;videos=v;
             intent=new SearchIntent(text,library,today);
             phrase=intent.content;compact=norm(phrase);aliases=SearchIntent.aliases(compact);
             numeric=compact.matches("[0-9]+");
             text=intent.place.isEmpty()?phrase:intent.place+" "+intent.scene;
             // Keep the original sentence for CLIP, but allow "洛阳的汉服" to span place and tags.
-            for(String token:split(LINK.matcher(text).replaceAll(" "))){
+            for(String token:split(intent.channel.isEmpty()?LINK.matcher(text).replaceAll(" "):text)){
                 String t=norm(token);
                 if(!t.isEmpty()&&!terms.contains(t))terms.add(t);
             }
@@ -204,6 +238,7 @@ final class Search {
     }
     void find(String term,Media example)throws Exception{find(term,example,null);}
     private void find(String term,Media example,Engine shared)throws Exception{
+        if(example!=null){exampleKey=example.key;exampleStamp=example.stamp();}
         Query q=new Query(term,media.values(),java.time.LocalDate.now());
         if(example==null){
             keywords(q);

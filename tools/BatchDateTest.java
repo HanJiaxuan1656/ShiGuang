@@ -6,6 +6,7 @@ import android.database.*;
 import android.net.Uri;
 import android.os.*;
 import androidx.exifinterface.media.ExifInterface;
+import org.json.JSONObject;
 import java.io.*;
 import java.util.*;
 import org.junit.*;
@@ -30,6 +31,23 @@ public class BatchDateTest {
         final Set<Long> denyWrites=new HashSet<>(),replaced=new HashSet<>(),failReadback=new HashSet<>();
         final Map<Long,Integer> attempts=new HashMap<>();
         int delayed;
+        // 789 仅指本次另存的新行，和原片使用不同文件；发布失败只能清理该行。
+        final Uri copyUri=Uri.parse("content://media/external_primary/images/media/789");
+        boolean rejectPublication,pending,cleaned;
+        @Override public Uri insert(Uri uri,ContentValues values){
+            assertTrue(photos.containsKey(789L));assertEquals(1,(int)values.getAsInteger("is_pending"));
+            pending=true;return copyUri;
+        }
+        @Override public int update(Uri uri,ContentValues values,String where,String[] args){
+            if(!copyUri.equals(uri)||where!=null)return super.update(uri,values,where,args);
+            assertTrue(pending);assertEquals(0,(int)values.getAsInteger("is_pending"));
+            if(rejectPublication)return 0;
+            pending=false;return 1;
+        }
+        @Override public int delete(Uri uri,String where,String[] args){
+            assertEquals(copyUri,uri);assertTrue(pending);assertEquals("is_pending=1",where);
+            cleaned=true;return 1;
+        }
         private File at(Uri uri){return photos.get(ContentUris.parseId(uri));}
         @Override public Bundle call(String method,String arg,Bundle extras){
             if(!"create_write_request".equals(method))return super.call(method,arg,extras);
@@ -198,5 +216,65 @@ public class BatchDateTest {
         assertEquals(expected[0],PhotoDates.fileCapture(main,items.get(0)));
         assertEquals(items.get(1).time,PhotoDates.fileCapture(main,items.get(1)));
         assertEquals(Integer.valueOf(1),provider.attempts.get(8L));
+    }
+
+    private Editor.Batch write(int mode,Map<String,String> edits,boolean date){
+        Editor e=new Editor(main,items);e.save=mode;
+        if(date)e.day=START-86400000L;
+        Editor.Batch batch=e.new Batch(items,edits,date,false);
+        batch.write(0,true);return batch;
+    }
+    private static JSONObject readDisk(File file)throws Exception{
+        JSONObject result=new JSONObject();Metadata.readPhoto(result,new ExifInterface(file));return result;
+    }
+    @Test public void dateOnlyKeepsLocalFieldsOffDiskAndInTheDatabase()throws Exception{
+        select(1);Media m=items.get(0);File file=files.get(0);
+        ExifInterface source=new ExifInterface(file);source.setAttribute(ExifInterface.TAG_XMP,null);
+        source.setLatLong(30.1,111.1);source.saveAttributes();m.size=file.length();m.meta=Metadata.scan(main,m,true);
+        Map<String,String> local=new LinkedHashMap<>();local.put("tags","本机标签");local.put("note","私有备注");local.put("gps","33.25,115.75");
+        assertTrue(write(2,local,false).errors.isEmpty());assertEquals("30.100000,111.100000",readDisk(file).getString("gps"));
+        Editor.Batch date=write(0,Collections.emptyMap(),true);assertTrue(date.errors.toString(),date.errors.isEmpty());
+        JSONObject disk=readDisk(file);assertEquals(date.targets[0],disk.getLong("date"));
+        assertNotEquals("本机标签",disk.optString("tags"));assertNotEquals("私有备注",disk.optString("note"));
+        assertEquals("30.100000,111.100000",disk.getString("gps"));
+        m.meta=main.db.allMeta().get(m.key);m.meta=Metadata.scan(main,m,true);
+        for(String key:local.keySet())assertEquals(local.get(key),m.str(key));
+        // 之后主动改了标签才覆盖该字段。本机备注、坐标继续保留，不能一起导出。
+        m.size=file.length();assertTrue(write(0,Collections.singletonMap("tags","公开"),false).errors.isEmpty());
+        assertEquals("公开",readDisk(file).getString("tags"));assertEquals("公开",m.tags());
+        assertFalse(Metadata.localChanges(m).has("tags"));assertEquals("私有备注",m.str("note"));
+    }
+    @Test public void legacySnapshotDoesNotLeakWhenCameraSizeChanges()throws Exception{
+        select(1);Media m=items.get(0);m.size--;
+        m.meta.put("local",true).put("tags","旧版私有").put("place","旧版地点");
+        Editor.Batch result=write(0,Collections.emptyMap(),true);assertTrue(result.errors.toString(),result.errors.isEmpty());
+        JSONObject disk=readDisk(files.get(0));assertNotEquals("旧版私有",disk.optString("tags"));
+        assertNotEquals("旧版地点",disk.optString("place"));assertEquals(result.targets[0],m.date());
+        assertEquals("旧版私有",m.tags());assertEquals("旧版地点",m.place());
+    }
+    @Test public void copyKeepsLocalDatePrivateAndFailedPublishDoesNotCountAsSuccess()throws Exception{
+        select(1);Media m=items.get(0);File original=files.get(0),copy=File.createTempFile("sg-copy-",".jpg");
+        files.add(copy);provider.photos.put(789L,copy);String before=Metadata.hash(new FileInputStream(original));
+        long fileDate=m.date();assertTrue(write(2,Collections.singletonMap("note","不可导出"),true).errors.isEmpty());
+        long localDate=m.date();assertNotEquals(fileDate,localDate);
+        provider.rejectPublication=true;Editor.Batch failed=write(1,Collections.singletonMap("tags","副本"),false);
+        assertTrue(failed.errors.get(0).contains("发布"));assertTrue(provider.cleaned);assertEquals(0,failed.unconfirmed);
+        provider.rejectPublication=false;provider.cleaned=false;
+        Editor.Batch success=write(1,Collections.singletonMap("tags","副本"),false);
+        assertTrue(success.errors.toString(),success.errors.isEmpty());assertFalse(provider.pending);assertFalse(provider.cleaned);
+        JSONObject disk=readDisk(copy);assertEquals(fileDate,disk.getLong("date"));assertEquals("副本",disk.getString("tags"));
+        assertNotEquals("不可导出",disk.optString("note"));assertEquals(localDate,m.date());assertEquals("不可导出",m.str("note"));
+        assertEquals(before,Metadata.hash(new FileInputStream(original)));
+    }
+    @Test public void tagOnlyDoesNotWriteAnInferredOrLocalDateIntoUndatedJpeg()throws Exception{
+        select(1);Media m=items.get(0);File file=files.get(0);ExifInterface e=new ExifInterface(file);
+        e.setAttribute(ExifInterface.TAG_XMP,null);e.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL,null);
+        e.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED,null);e.saveAttributes();
+        m.size=file.length();m.inferredDate=true;m.meta=Metadata.scan(main,m,true);
+        assertTrue(write(2,Collections.emptyMap(),true).errors.isEmpty());long localDate=m.date();
+        JSONObject disk=Metadata.readFile(main,m,true);assertFalse(disk.has("date"));
+        Editor editor=new Editor(main,items);JSONObject edited=editor.edited(m,disk,Collections.singletonMap("tags","无日期"),null);
+        Metadata.edit(main,m,edited,false,Metadata.DateWrite.KEEP,Collections.singleton("tags"));
+        assertFalse(readDisk(file).has("date"));assertEquals(localDate,m.date());
     }
 }

@@ -106,7 +106,14 @@ final class Media {
                     m.size=c.getLong(4); m.time=c.getLong(5); m.inferredDate=m.time<=0;
                     if(m.inferredDate)m.time=c.getLong(6)*1000;
                     m.version=c.getLong(7);m.w=c.getInt(8);m.h=c.getInt(9);m.duration=video?c.getLong(10):0;
-                    if(known.containsKey(m.key))m.meta=known.get(m.key);
+                    if(known.containsKey(m.key)){
+                        m.meta=known.get(m.key);
+                        if(m.meta.optBoolean("local")&&!m.meta.has("overrides")){
+                            // 旧版把添加时间填入了本机快照。升级只修正缓存，不改用户文件。
+                            if(m.inferredDate&&m.meta.optLong("date")==m.time)m.meta.remove("date");
+                            m.meta.remove("stamp");
+                        }
+                    }
                     result.add(m);
                 }
                 readable++;
@@ -181,7 +188,9 @@ final class Media {
         }
         public void onUpgrade(SQLiteDatabase d,int old,int now){if(old<2)createFeedback(d);}
         synchronized void vote(String query,Media m,int vote){
-            if(removed(m)||query.isEmpty())return;
+            // removed 仅用于拦截旧索引任务的迟到结果。恢复后用户可立即对当前媒体反馈，
+            // 不必等下一次分析；回收站项自身仍不能参与反馈。
+            if(m.trashed||query.isEmpty())return;
             if(vote==0)getWritableDatabase().delete("feedback","query=? AND k=?",new String[]{query,m.key});
             else getWritableDatabase().execSQL("REPLACE INTO feedback VALUES (?,?,?,?)",new Object[]{query,m.key,m.stamp(),vote});
         }

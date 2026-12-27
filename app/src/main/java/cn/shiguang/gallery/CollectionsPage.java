@@ -24,22 +24,24 @@ final class CollectionsPage {
             for(String tag:split(m.tags()))tags.computeIfAbsent(tag,k->new ArrayList<>()).add(m);
         }
         LinearLayout row=a.row();l.addView(row);a.pad(row,0,9);
-        row.addView(tile("heart","收藏",favs),a.weight());a.space(row,8);row.addView(tile("play","视频",videos),a.weight());a.space(row,8);row.addView(tile("photo","动态",motion),a.weight());
+        row.addView(tile("heart","收藏",favs,Main.AlbumKind.FAVORITES),a.weight());a.space(row,8);
+        row.addView(tile("play","视频",videos,Main.AlbumKind.FIXED),a.weight());a.space(row,8);
+        row.addView(tile("photo","动态",motion,Main.AlbumKind.FIXED),a.weight());
         if(android.os.Build.VERSION.SDK_INT>=30)
             l.addView(a.menu("trash","最近删除","Android 回收站 · 通常保留 30 天",a::recentlyDeleted));
         l.addView(a.menu("select","全部标签",tags.size()+" 个标签",()->{
             Ui.Sheet s=a.new Sheet("全部标签");
             if(tags.isEmpty())s.box.addView(a.body("在照片详情中添加标签后，这里就会出现对应相册。"));
-            for(String t:tags.keySet())s.option("photo",t,tags.get(t).size()+" 项",()->a.album(t,tags.get(t)));s.open();
+            for(String t:tags.keySet())s.option("photo",t,tags.get(t).size()+" 项",()->a.album(t,tags.get(t),Main.AlbumKind.FIXED));s.open();
         }));
         a.section(l,"我的相册");
         Map<String,List<Media>> albums=new TreeMap<>();
         for(String k:a.p.getAll().keySet())if(k.startsWith("album:"))albums.put(k.substring(6),members(k.substring(6)));
         if(albums.isEmpty())l.addView(a.menu("plus","新建虚拟相册","保留原始文件位置",this::create));else covers(l,albums);
     }
-    View tile(String icon,String name,List<Media> list){
+    View tile(String icon,String name,List<Media> list,Main.AlbumKind kind){
         LinearLayout l=a.col();l.setBackground(a.bg(a.tint,18));a.pad(l,12,13);l.addView(a.glyph(icon,22,a.accent),a.dp(28),a.dp(27));a.space(l,12);
-        l.addView(a.txt(name+"  "+list.size(),14,a.accent,true));a.click(l,()->a.album(name,list));return l;
+        l.addView(a.txt(name+"  "+list.size(),14,a.accent,true));a.click(l,()->a.album(name,list,kind));return l;
     }
     void covers(LinearLayout l,Map<String,List<Media>> groups){
         int n=0;LinearLayout r=null;
@@ -50,7 +52,7 @@ final class CollectionsPage {
             if(!list.isEmpty()){a.thumb(list.get(0),image);image.setBackground(a.bg(a.faint,16));}
             card.addView(image,MATCH,Math.min(a.dp(165),a.width()/3));a.space(card,7);
             TextView label=a.txt(name+"  ·  "+list.size(),14,a.ink,true);label.setSingleLine();card.addView(label);a.space(card,17);
-            a.click(card,()->a.album(name,list));
+            a.click(card,()->a.album(name,list,Main.AlbumKind.VIRTUAL));
             card.setOnLongClickListener(v->{
                 new AlertDialog.Builder(a).setTitle("移除虚拟相册「"+name+"」？").setMessage("照片和视频仍保留在原位置。").setNegativeButton("取消",null).setPositiveButton("移除",(d,i)->{a.p.edit().remove("album:"+name).apply();a.render();}).show();return true;});
             r.addView(card,a.weight());
