@@ -34,7 +34,7 @@ public class MoveTest {
         Entry(long id,File file,String name,String mime,String path){this.id=id;this.file=file;this.name=name;this.mime=mime;this.path=path;}
     }
     public static final class Store extends GalleryTest.GalleryProvider {
-        final Map<Long,Entry> entries=new ConcurrentHashMap<>();long next=100;boolean breakWrite,unavailable;
+        final Map<Long,Entry> entries=new ConcurrentHashMap<>();long next=100;boolean breakWrite,unavailable,lateError;
         volatile Thread sender;
         boolean visible(long id){return sender==null||(Thread.currentThread()==sender)==(id<100);}
         public Uri insert(Uri uri,ContentValues v){
@@ -44,7 +44,7 @@ public class MoveTest {
         }
         public int update(Uri uri,ContentValues v,String where,String[] args){
             Entry e=entries.get(ContentUris.parseId(uri));assertTrue(e.pending);assertTrue(e.file.length()>0);
-            assertEquals(Integer.valueOf(0),v.getAsInteger("is_pending"));e.pending=false;return 1;
+            assertEquals(Integer.valueOf(0),v.getAsInteger("is_pending"));e.pending=false;if(lateError)throw new IllegalStateException("发布成功但提供程序未返回");return 1;
         }
         public int delete(Uri uri,String s,String[] args){Entry e=entries.remove(ContentUris.parseId(uri));assertTrue(e.pending);e.file.delete();return 1;}
         public ParcelFileDescriptor openFile(Uri uri,String mode)throws FileNotFoundException{
@@ -55,10 +55,10 @@ public class MoveTest {
         }
         public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
             MatrixCursor c=new MatrixCursor(fields);Entry e=entries.get(ContentUris.parseId(uri));
-            if(e!=null)c.addRow(new Object[]{e.id,1000+e.id,e.name,e.mime,e.file.length(),e.pending?1:0,0});return c;
+            if(e!=null)c.addRow(Arrays.copyOf(new Object[]{e.id,1000+e.id,e.name,e.mime,e.file.length(),e.pending?1:0,0},fields.length));return c;
         }
         public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
-            if(fields.length==7)return query(uri,fields,null,null,null);
+            if(fields.length==6||fields.length==7)return query(uri,fields,null,null,null);
             if(unavailable&&uri.toString().contains("/video/"))return null;
             MatrixCursor c=new MatrixCursor(fields);if(fields.length!=13)return c;
             for(Entry e:entries.values()){
@@ -90,7 +90,7 @@ public class MoveTest {
     MoveBook.Result restore(byte[] data)throws Exception{return new MoveTransfer(a,silent).receive(read(data),null,text->{});}
     void switchPhone(){
         store.entries.clear();a.p.edit().clear().commit();Updates.prefs(a).edit().clear().commit();
-        for(String t:new String[]{"info","edit_history","feedback","done","features","move_dates","move_files"})a.db.getWritableDatabase().delete(t,null,null);
+        for(String t:new String[]{"info","edit_history","feedback","done","features","move_dates","move_files","move_targets","move_seen"})a.db.getWritableDatabase().delete(t,null,null);
         a.db.recheckIndexes();
     }
     @Test public void allEditsIndexesHistoryAndDatesFollowNewIdsAndRemainUndoable()throws Exception{
@@ -181,14 +181,19 @@ public class MoveTest {
         for(String invalid:new String[]{"https://example.org",code.replace("192.168.10.2","8.8.8.8"),code.replace("45001","88888"),code+"|more"})
             assertThrows(IOException.class,()->new MoveLink.Ticket(invalid));
     }
+    private X509Certificate leaf;
     @SuppressWarnings("deprecation")
-    @Test public void encryptedLoopbackRequiresBothConfirmationsAndReturnsVerifiedReceipt()throws Exception{
-        add(1,"photo.jpg",photo);KeyPairGenerator g=KeyPairGenerator.getInstance("EC");g.initialize(256);KeyPair pair=g.generateKeyPair();
+    private SSLServerSocket listener()throws Exception{
+        KeyPairGenerator g=KeyPairGenerator.getInstance("EC");g.initialize(256);KeyPair pair=g.generateKeyPair();
         X509V3CertificateGenerator cert=new X509V3CertificateGenerator();X500Principal name=new X500Principal("CN=ShiGuang Test");
         cert.setSubjectDN(name);cert.setIssuerDN(name);cert.setSerialNumber(BigInteger.ONE);cert.setPublicKey(pair.getPublic());
         cert.setNotBefore(new Date(System.currentTimeMillis()-10000));cert.setNotAfter(new Date(System.currentTimeMillis()+100000));cert.setSignatureAlgorithm("SHA256withECDSA");
-        X509Certificate leaf=cert.generate(pair.getPrivate());SSLContext server=MoveLink.serverContext(pair.getPrivate(),leaf);
-        try(SSLServerSocket listener=(SSLServerSocket)server.getServerSocketFactory().createServerSocket(0,1,InetAddress.getLoopbackAddress())){
+        leaf=cert.generate(pair.getPrivate());SSLContext server=MoveLink.serverContext(pair.getPrivate(),leaf);
+        return (SSLServerSocket)server.getServerSocketFactory().createServerSocket(0,1,InetAddress.getLoopbackAddress());
+    }
+    @Test public void encryptedLoopbackRequiresBothConfirmationsAndReturnsVerifiedReceipt()throws Exception{
+        add(1,"photo.jpg",photo);
+        try(SSLServerSocket listener=listener()){
             MoveLink.Ticket t=new MoveLink.Ticket(MoveLink.invite(InetAddress.getByName("192.168.0.2"),listener.getLocalPort(),leaf));
             List<String> steps=Collections.synchronizedList(new ArrayList<>());
             Future<String> old=a.io.submit(()->{store.sender=Thread.currentThread();try(SSLSocket s=(SSLSocket)listener.accept()){
@@ -204,5 +209,157 @@ public class MoveTest {
     @Test public void entryPageOpensWithoutCameraAndLeavesNoRunningJob(){
         org.robolectric.android.controller.ActivityController<MoveActivity> screen=Robolectric.buildActivity(MoveActivity.class).create().start().resume();
         assertNotNull(screen.get().root);assertFalse(MoveActivity.running);screen.pause().stop().destroy();
+    }
+    @Test public void retryAfterLostAckDoesNotReapplyUndoOrDeletedMemberships()throws Exception{
+        Media x=add(1,"x.jpg",photo);EditHistory h=new EditHistory(a,"原机修改");h.local(x,new JSONObject().put("tags","旧标签"));
+        a.p.edit().putBoolean("fav:"+x.key,true).putStringSet("album:周末",Collections.singleton(x.key)).putString("tagGroup:旧标签","之前").commit();
+        a.db.vote("周末",x,1);byte[] data=archive(false);switchPhone();restore(data);
+        Media y=Media.forMove(a).get(0);assertEquals(1,EditHistory.undo(a,h.batch,Media.forMove(a)));
+        a.p.edit().putBoolean("fav:"+y.key,false).remove("album:周末").remove("tagGroup:旧标签").commit();a.db.resetVotes("周末");
+        assertEquals(0,restore(data).copied);assertEquals(1,store.entries.size());
+        assertEquals(0,Metadata.localChanges(Media.forMove(a).get(0)).length());assertFalse(a.fav(y));
+        assertFalse(a.p.contains("album:周末"));assertFalse(a.p.contains("tagGroup:旧标签"));
+        assertTrue(a.db.votes("周末",Collections.singletonMap(y.key,y)).isEmpty());
+    }
+    @Test public void retryAfterNewEditsDoesNotCloneAnAlreadyMigratedFile()throws Exception{
+        Media x=add(1,"x.jpg",photo);new EditHistory(a,"旧机").local(x,new JSONObject().put("date",1484444444444L));
+        byte[] data=archive(false);switchPhone();restore(data);Media y=Media.forMove(a).get(0);
+        new EditHistory(a,"新机").local(y,new JSONObject().put("tags","新机标签"));
+        for(int i=0;i<2;i++)assertEquals(0,restore(data).copied);
+        assertEquals(1,store.entries.size());assertEquals("新机标签",Media.forMove(a).get(0).tags());assertEquals(2,EditHistory.groups(a).size());
+    }
+    @Test public void reusedItemMustNotAcquireFieldsIfReeditedDuringConfirmation()throws Exception{
+        Media x=add(1,"x.jpg",photo);new EditHistory(a,"旧机").local(x,new JSONObject().put("place","北京"));
+        byte[] data=archive(false);switchPhone();Media y=add(2,"x.jpg",photo);
+        assertThrows(IOException.class,()->new MoveTransfer(a,silent).receive(read(data),null,t->new EditHistory(a,"刚刚编辑").local(y,new JSONObject().put("tags","新机"))));
+        Media m=Media.forMove(a).get(0);assertEquals("新机",m.tags());assertEquals("",m.place());
+    }
+    @Test public void publishedBeforeProviderErrorIsNeverDeletedAndRetryFindsCorrectTwin()throws Exception{
+        Media x=add(1,"x.jpg",photo);new EditHistory(a,"旧机").local(x,new JSONObject().put("tags","第一次"));
+        byte[] data=archive(false);switchPhone();store.lateError=true;
+        assertThrows(Exception.class,()->restore(data));assertEquals(1,store.entries.size());assertFalse(store.entries.get(100L).pending);
+        store.lateError=false;add(9,"x.jpg",photo);assertEquals(0,restore(data).copied);
+        for(Media m:Media.forMove(a))assertEquals(ContentUris.parseId(m.uri)==100?"第一次":"",m.tags());
+    }
+    @Test public void noSuccessWhenReusedSourceChangedWithoutLengthOrTimestampChange()throws Exception{
+        add(1,"x.jpg",photo);ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        try(DataOutputStream offsets=new DataOutputStream(bytes)){offsets.writeLong(photo.length);}
+        MoveTransfer task=new MoveTransfer(a,(t,n,total)->{
+            if(t.startsWith("发送整理清单"))try{byte[] changed=photo.clone();changed[0]^=3;Files.write(store.entries.get(1L).file.toPath(),changed);}catch(Exception e){throw new AssertionError(e);}
+        });
+        assertThrows(IOException.class,()->task.send(new DataOutputStream(new ByteArrayOutputStream()),read(bytes.toByteArray()),false));
+    }
+    @Test public void noSuccessWhenSourceCollectionChangesDuringSend()throws Exception{
+        Media x=add(1,"x.jpg",photo);MoveTransfer task=new MoveTransfer(a,(t,n,total)->{
+            if(t.startsWith("写入备份"))a.p.edit().putBoolean("fav:"+x.key,true).commit();
+        });
+        assertThrows(IOException.class,()->task.send(new DataOutputStream(new ByteArrayOutputStream()),null,false));
+    }
+    @Test public void alternateBackupVersionsReuseTheRightEditedTwin()throws Exception{
+        Media x=add(1,"x.jpg",photo);new EditHistory(a,"旧机 A").local(x,new JSONObject().put("tags","版本A"));byte[] a1=archive(false);
+        new EditHistory(a,"旧机 B").local(x,new JSONObject().put("tags","版本B"));byte[] a2=archive(false);switchPhone();
+        restore(a1);restore(a2);for(byte[] data:new byte[][]{a1,a2,a1,a2})assertEquals(0,restore(data).copied);
+        assertEquals(2,store.entries.size());Set<String> tags=new HashSet<>();for(Media m:Media.forMove(a))tags.add(m.tags());
+        assertEquals(new HashSet<>(Arrays.asList("版本A","版本B")),tags);
+    }
+    @Test public void newIndexOnReceiverSurvivesReplayingOlderBackup()throws Exception{
+        Media x=add(1,"x.jpg",photo);a.db.add(x,"ocr",0,null,"旧文字");a.db.mark(x,"ocr");byte[] data=archive(true);
+        switchPhone();restore(data);Media dst=Media.forMove(a).get(0);a.db.begin(dst,"ocr");a.db.add(dst,"ocr",0,null,"新文字");a.db.mark(dst,"ocr");
+        restore(data);try(Cursor cur=a.db.rows("ocr")){assertTrue(cur.moveToFirst());assertEquals("新文字",cur.getString(3));}
+    }
+    @Test public void offlineDocumentRejectsOverwriteAndTruncationBeforeCreatingPhotos()throws Exception{
+        Media m=add(1,"first.jpg",photo);add(2,"second.jpg",photo);
+        new EditHistory(a,"日期").local(m,new JSONObject().put("date",1234567890L));
+        OrganizerTest.Documents docs=Robolectric.setupContentProvider(OrganizerTest.Documents.class,"move-docs");
+        docs.file=File.createTempFile("archive-", ".sgmove",a.getFilesDir());Uri uri=Uri.parse("content://move-docs/backup");
+        MoveBook exported=new MoveTransfer(a,silent).export(uri,true);assertEquals(2,exported.items.size());
+        byte[] original=Files.readAllBytes(docs.file.toPath());assertTrue(original.length>2*photo.length);
+        assertThrows(IOException.class,()->new MoveTransfer(a,silent).export(uri,true));assertArrayEquals(original,Files.readAllBytes(docs.file.toPath()));
+        switchPhone();Files.write(docs.file.toPath(),Arrays.copyOf(original,original.length-1));
+        assertThrows(IOException.class,()->new MoveTransfer(a,silent).restore(uri,t->fail("不完整的归档不应进入确认")));
+        assertTrue(store.entries.isEmpty());Files.write(docs.file.toPath(),original);
+        assertEquals(2,new MoveTransfer(a,silent).restore(uri,t->{}).copied);assertEquals(2,store.entries.size());
+    }
+    @Test public void transactionFailureLeavesFilesRetryableWithoutHalfMergedChanges()throws Exception{
+        Media x=add(1,"x.jpg",photo),y=add(2,"y.jpg",photo);EditHistory h=new EditHistory(a,"同一批");
+        h.local(x,new JSONObject().put("tags","甲"));h.local(y,new JSONObject().put("tags","乙"));
+        a.p.edit().putStringSet("album:两张",new HashSet<>(Arrays.asList(x.key,y.key))).commit();byte[] data=archive(true);switchPhone();
+        android.database.sqlite.SQLiteDatabase db=a.db.getWritableDatabase();
+        db.execSQL("CREATE TRIGGER fail_log BEFORE INSERT ON edit_history BEGIN SELECT RAISE(ABORT,'模拟记录写入失败'); END");
+        assertThrows(Exception.class,()->restore(data));assertEquals(2,store.entries.size());assertTrue(a.db.allMeta().isEmpty());
+        assertFalse(a.p.contains("album:两张"));assertTrue(EditHistory.groups(a).isEmpty());
+        db.execSQL("DROP TRIGGER fail_log");assertEquals(2,restore(data).reused);assertEquals(2,a.p.getStringSet("album:两张",null).size());
+        assertEquals(1,EditHistory.groups(a).size());assertEquals(2,a.db.allMeta().size());assertEquals(2,store.entries.size());
+    }
+    @Test public void conflictIsStillReportedOnRetryAndNeverOverridesNewerFeedback()throws Exception{
+        Media x=add(1,"x.jpg",photo);a.db.vote("天空",x,1);a.p.edit().putString("tagGroup:天空","蓝色").commit();byte[] data=archive(false);
+        switchPhone();Media y=add(2,"x.jpg",photo);a.db.vote("天空",y,-1);a.p.edit().putString("tagGroup:天空","风景").commit();
+        for(int i=0;i<2;i++)assertEquals(2,restore(data).conflicts);
+        assertEquals(Integer.valueOf(-1),a.db.votes("天空",Collections.singletonMap(y.key,y)).get(y));assertEquals("风景",a.p.getString("tagGroup:天空",null));
+    }
+    @Test public void retryAfterAppRestartKeepsNewEditsAndAppliesNewAlbumOnly()throws Exception{
+        Media m=add(1,"x.jpg",photo);new EditHistory(a,"旧机").local(m,new JSONObject().put("note","最初"));
+        a.p.edit().putBoolean("fav:"+m.key,true).commit();byte[] first=archive(false);
+        a.p.edit().putStringSet("album:新增",Collections.singleton(m.key)).commit();byte[] second=archive(true);
+        switchPhone();restore(first);Media y=Media.forMove(a).get(0);new EditHistory(a,"新机").local(y,new JSONObject().put("note","新机改动"));
+        a.p.edit().putBoolean("fav:"+y.key,false).commit();a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);
+        assertEquals(1,restore(second).reused);assertEquals(1,store.entries.size());assertFalse(a.fav(y));
+        assertEquals(Collections.singleton(y.key),a.p.getStringSet("album:新增",null));assertEquals("新机改动",Media.forMove(a).get(0).str("note"));
+    }
+    @Test public void legacyVersionFiveMigrationPreservesUndoneEdits()throws Exception{
+        Media m=add(1,"old.jpg",photo);EditHistory h=new EditHistory(a,"旧机");h.local(m,new JSONObject().put("tags","测试"));
+        byte[] data=archive(false);String origin=a.p.getString("moveOrigin",null);
+        String id=MoveTransfer.digest((origin+":"+m.key).getBytes(java.nio.charset.StandardCharsets.UTF_8));switchPhone();restore(data);
+        Media dst=Media.forMove(a).get(0);assertEquals(1,EditHistory.undo(a,h.batch,Media.forMove(a)));
+        android.database.sqlite.SQLiteDatabase db=a.db.getWritableDatabase();db.execSQL("DROP TABLE move_targets");db.execSQL("DROP TABLE move_seen");
+        db.execSQL("INSERT INTO move_files VALUES(?,?,?)",new Object[]{id,MoveTransfer.digest(photo),dst.key});db.setVersion(5);
+        a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);assertEquals(6,a.db.getReadableDatabase().getVersion());
+        assertEquals(0,restore(data).copied);assertEquals(0,Metadata.localChanges(Media.forMove(a).get(0)).length());
+    }
+    @Test public void subnetMatchingAlsoWorksBeforeAndroidThirteen()throws Exception{
+        InetAddress local=InetAddress.getByName("192.168.11.129");
+        assertTrue(MoveLink.sameSubnet(local,25,InetAddress.getByName("192.168.11.255")));
+        assertFalse(MoveLink.sameSubnet(local,25,InetAddress.getByName("192.168.11.127")));
+        assertFalse(MoveLink.sameSubnet(local,24,InetAddress.getByName("192.168.12.129")));
+        assertFalse(MoveLink.sameSubnet(local,-1,local));assertFalse(MoveLink.sameSubnet(local,0,local));
+    }
+    @Test public void realTlsDisconnectInSecondFileThenLostAckAndRepeatedTransfer()throws Exception{
+        byte[] video=new byte[1390201];new Random(90).nextBytes(video);Media x=add(1,"trip.mp4",video);add(2,"first.jpg",photo);
+        new EditHistory(a,"测试断网").local(x,new JSONObject().put("tags","旅行").put("date",890000L));
+        long[] firstProgress={0};
+        for(int turn=0;turn<3;turn++){
+            int round=turn;
+            try(SSLServerSocket listener=listener()){
+                MoveLink.Ticket t=new MoveLink.Ticket(MoveLink.invite(InetAddress.getByName("192.168.0.2"),listener.getLocalPort(),leaf));
+                Future<String> old=a.io.submit(()->{store.sender=Thread.currentThread();try(SSLSocket s=(SSLSocket)listener.accept()){
+                    s.setSoTimeout(15000);s.startHandshake();return MoveLink.send(s,t,new MoveTransfer(a,silent),false,text->{});
+                }});
+                try(SSLSocket s=(SSLSocket)MoveLink.clientContext(t.pin).getSocketFactory().createSocket(InetAddress.getLoopbackAddress(),t.port)){
+                    s.setSoTimeout(15000);s.startHandshake();MoveTransfer receiver=new MoveTransfer(a,(title,n,total)->{
+                        if(title.startsWith("接收原件")&&title.contains("trip.mp4")){
+                            if(round==1&&firstProgress[0]==0)firstProgress[0]=n-photo.length;
+                            if(round==0&&n>photo.length+400000)try{s.close();}catch(IOException ignored){}
+                        }
+                        if(round==1&&title.startsWith("保存整理记录"))try{s.close();}catch(IOException ignored){}
+                    });
+                    if(round==0){
+                        assertThrows(IOException.class,()->MoveLink.receive(s,t,receiver,text->{}));
+                        assertEquals(1,Media.forMove(a).size());assertEquals("first.jpg",Media.forMove(a).get(0).name);
+                    }else{
+                        MoveBook.Result r=MoveLink.receive(s,t,receiver,text->{});assertEquals(round==1?1:0,r.copied);assertEquals(2,Media.forMove(a).size());
+                        Media dst=Media.forMove(a).stream().filter(m->m.video).findFirst().get();
+                        assertEquals("旅行",dst.tags());assertEquals(890000L,dst.date());
+                        assertArrayEquals(video,Files.readAllBytes(store.entries.get(ContentUris.parseId(dst.uri)).file.toPath()));
+                    }
+                }
+                if(round<2)assertThrows(ExecutionException.class,()->old.get(20,TimeUnit.SECONDS));
+                else {
+                    // 两个线程用不同的媒体集合，但测试进程共用一个 SQLite 库，旧端会看到新端历史的库外引用。
+                    String receipt=old.get(20,TimeUnit.SECONDS);assertTrue(receipt,receipt.contains("新复制 0，复用 2"));
+                }
+            }
+        }
+        assertTrue("必须从已收偏移量继续",firstProgress[0]>400000);assertEquals(4,store.entries.size());
+        try(Cursor cur=a.db.getReadableDatabase().rawQuery("SELECT COUNT(*) FROM edit_history",null)){cur.moveToFirst();assertEquals(2,cur.getInt(0));}
     }
 }

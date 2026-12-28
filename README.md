@@ -2,11 +2,11 @@
 
 用中文描述一个画面，找回手机里的照片和视频。拾光也能搜索手写标签、图片文字和视频对白，支持批量补上微信收图后缺失的拍摄时间和地点。
 
-**[下载 Android 完整版 v0.8.0](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.8.0/ShiGuang-0.8.0.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.8.0/ShiGuang-0.8.0.apk.sha256)
+**[下载 Android 完整版 v0.8.1](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.8.1/ShiGuang-0.8.1.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.8.1/ShiGuang-0.8.1.apk.sha256)
 
 Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装包约 292 MB，含离线 AI 模型，无需账号、API Key 或个人服务器。
 
-**[v0.8.0 更新说明](https://github.com/HanJiaxuan1656/ShiGuang/releases/tag/v0.8.0)** · 新增[扫码换机与完整备份](docs/拾光-v0.8.0-换机.md)。两台手机通过本地网络直接传输，或使用包含原件的 `.sgmove` 文件恢复。
+**[v0.8.1 更新说明](https://github.com/HanJiaxuan1656/ShiGuang/releases/tag/v0.8.1)** · 修复[扫码换机与完整备份](docs/拾光-v0.8.0-换机.md)中断重试时可能重复复制照片、重新应用已撤销修改的问题。恢复 `.sgmove` 文件前会先校验整份备份。
 
 使用指南：[整理、迁移与时间修复](docs/拾光-v0.7.0.md) · [空间清理、对比选片、动态照片和搜图](docs/拾光-v0.6.0.md)
 

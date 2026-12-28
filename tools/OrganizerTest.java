@@ -314,7 +314,7 @@ public class OrganizerTest {
         android.database.sqlite.SQLiteDatabase db=a.db.getWritableDatabase();db.execSQL("DROP TABLE edit_history");db.setVersion(3);
         a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);
         assertEquals("旧值",a.db.allMeta().get(m.key).getString("tags"));assertArrayEquals(new byte[]{1,2},a.db.first(m,"visual"));
-        assertTrue(EditHistory.groups(a).isEmpty());assertEquals(5,a.db.getReadableDatabase().getVersion());
+        assertTrue(EditHistory.groups(a).isEmpty());assertEquals(6,a.db.getReadableDatabase().getVersion());
     }
     @Test public void dateRepairRejectsSaveTimeAndChecksFileBeforeApplying()throws Exception{
         byte[] original=sample();

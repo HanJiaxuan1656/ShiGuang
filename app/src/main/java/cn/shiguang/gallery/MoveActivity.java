@@ -120,15 +120,10 @@ public final class MoveActivity extends Ui {
         if((request!=EXPORT&&request!=IMPORT)||result!=RESULT_OK||data==null||data.getData()==null)return;
         Uri uri=data.getData();if(!"content".equals(uri.getScheme())||!canStart())return;
         if(request==EXPORT)start("导出完整备份",job->{
-            MoveBook book;OutputStream sink=getContentResolver().openOutputStream(uri,"wt");if(sink==null)throw new IOException("无法打开备份位置");
-            try(DataOutputStream out=MoveLink.output(sink)){book=job.send(out,null,exportAI);}
-            try(DataInputStream in=read(uri)){job.verifyArchive(in);}
+            MoveBook book=job.export(uri,exportAI);
             return (book.excluded==0?"已导出并回读校验。":"备份已校验，部分关联未包含。")+"\n"+book.summary();
         });
-        else start("恢复完整备份",job->{try(DataInputStream in=read(uri)){return report(job.receive(in,null,t->confirm("确认恢复",t)));}});
-    }
-    private DataInputStream read(Uri uri)throws IOException{
-        InputStream stream=getContentResolver().openInputStream(uri);if(stream==null)throw new IOException("无法读取备份文件");return MoveLink.input(stream);
+        else start("恢复完整备份",job->report(job.restore(uri,t->confirm("确认恢复",t))));
     }
     private String report(MoveBook.Result result){return (result.complete()?"原件与整理记录已核对。":"仍有项目需要核对。")+"\n"+result.message();}
     private interface Work {String run(MoveTransfer task)throws Exception;}
@@ -160,7 +155,7 @@ public final class MoveActivity extends Ui {
                 if(isDestroyed()||isFinishing())return;busy=false;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 if(prompt!=null)prompt.dismiss();screen(ok?"核对结果":"迁移未确认完成");
                 page.addView(txt(text,16,ink,true));space(page,16);
-                page.addView(body((ok?"":"已发布到新机的完整文件会保留。中断的文件备份请重新导出。\n")+"请在新机查看照片、视频、日期和相册。确认无误前，请勿卸载旧机拾光或清空旧手机。"));
+                page.addView(body((ok?"":"已发布到新机的文件会保留，但整理记录可能还未合并。请重新扫码或重新选择同一备份，直至核对完成。中断的导出请另选新文件。\n")+"请在新机查看照片、视频、日期和相册。确认无误前，请勿卸载旧机拾光或清空旧手机。"));
                 page.addView(primary(ok?"返回图库":"返回重试",ok?this::finish:this::home));
                 if(ok){space(page,10);page.addView(pill("返回换机首页",false,this::home));}
             });

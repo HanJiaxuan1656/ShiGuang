@@ -323,7 +323,7 @@ final class Media {
     static final class Store extends SQLiteOpenHelper {
         static Store instance;
         static synchronized Store get(Context c){if(instance==null)instance=new Store(c.getApplicationContext());return instance;}
-        Store(Context c){super(c,"gallery.sqlite",null,5);setWriteAheadLoggingEnabled(true);}
+        Store(Context c){super(c,"gallery.sqlite",null,6);setWriteAheadLoggingEnabled(true);}
         public void onCreate(SQLiteDatabase d){
             d.execSQL("CREATE TABLE info (k TEXT PRIMARY KEY, v TEXT)");
             d.execSQL("CREATE TABLE features (k TEXT,kind TEXT,ms INTEGER,v BLOB,words TEXT, PRIMARY KEY(k,kind,ms))");
@@ -344,6 +344,7 @@ final class Media {
             if(old<3)createIndexes(d);
             if(old<4)EditHistory.create(d);
             if(old<5)MoveBook.createTables(d);
+            else if(old<6)MoveJournal.create(d);
         }
         synchronized void vote(String query,Media m,int vote){
             // removed 仅用于拦截旧索引任务的迟到结果。恢复后用户可立即对当前媒体反馈，
@@ -551,7 +552,8 @@ final class Media {
                     String where="k IN ("+placeholders(batch.length)+")";
                     d.delete("features",where,batch);d.delete("done",where,batch);d.delete("feedback",where,batch);
                     if(permanent){d.delete("info",where,batch);d.delete("edit_history",where,batch);
-                        d.delete("move_dates",where,batch);d.delete("move_files",where,batch);}
+                        d.delete("move_dates",where,batch);d.delete("move_files",where,batch);
+                        d.delete("move_targets",where,batch);d.delete("move_seen",where,batch);}
                 }
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}

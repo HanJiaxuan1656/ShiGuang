@@ -3,7 +3,7 @@ package cn.shiguang.gallery;
 import android.Manifest;
 import android.content.*;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
+import android.os.ParcelFileDescriptor;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
@@ -23,6 +23,10 @@ final class MoveTransfer {
     final Status status;
     final byte[] buffer=new byte[BLOCK];
     final Result result=new Result();
+    private byte[] verifiedArchive;
+    private MoveJournal journal;
+    interface ReadDeadline {void streaming(boolean active)throws IOException;}
+    ReadDeadline deadline=active->{};
     MoveTransfer(Context c,Status s){this.c=c;status=s;}
     private boolean granted(String permission){return c.checkSelfPermission(permission)==PackageManager.PERMISSION_GRANTED;}
     void ready()throws IOException{
@@ -60,6 +64,8 @@ final class MoveTransfer {
         MessageDigest digest=MessageDigest.getInstance("SHA-256");
         try(OutputStream out=new FileOutputStream(file)){pump(in,out,size,"核对整理清单…",0,size,digest);}
         byte[] expected=new byte[32];in.readFully(expected);check(MessageDigest.isEqual(expected,digest.digest()));
+        if(verifiedArchive!=null&&!MessageDigest.isEqual(expected,verifiedArchive))throw new IOException("两次读取的备份不同，请重新选择");
+        verifiedArchive=expected;
         return MoveBook.read(file);
     }
     private void space(long needed)throws IOException{
@@ -75,6 +81,29 @@ final class MoveTransfer {
                     !EditHistory.same(Metadata.localChanges(old),Metadata.localChanges(now)))throw new IOException("旧机文件或编辑已变化："+old.name+"，请重试");
         }
     }
+    // 用同一个非截断描述符检查和写入，禁止文件选择器把旧备份或现有原件当作空目标。
+    MoveBook export(Uri uri,boolean ai)throws Exception{
+        ready();ContentResolver resolver=c.getContentResolver();MoveBook book;
+        ParcelFileDescriptor fd=resolver.openFileDescriptor(uri,"rw");
+        if(fd==null)throw new IOException("无法打开备份位置");
+        try(ParcelFileDescriptor owned=fd){
+            if(owned.getStatSize()!=0)throw new IOException("不能覆盖已有文件或无法确认文件为空，请选择新的本地文件");
+            try(DataOutputStream out=MoveLink.output(new ParcelFileDescriptor.AutoCloseOutputStream(owned))){
+                book=send(out,null,ai);out.flush();owned.getFileDescriptor().sync();
+            }
+        }
+        try(DataInputStream in=read(uri)){verifyArchive(in);}
+        return book;
+    }
+    private DataInputStream read(Uri uri)throws IOException{
+        InputStream stream=c.getContentResolver().openInputStream(uri);
+        if(stream==null)throw new IOException("无法读取备份文件");return MoveLink.input(stream);
+    }
+    Result restore(Uri uri,Confirm confirm)throws Exception{
+        // 在创建第一个系统文件之前，先确认整份离线备份可读、内容完整且有结束标志。
+        ready();try(DataInputStream in=read(uri)){verifyArchive(in);}
+        try(DataInputStream in=read(uri)){return receive(in,null,confirm);}
+    }
     MoveBook send(DataOutputStream out,DataInputStream requests,boolean ai)throws Exception{
         ready();File meta=File.createTempFile("sg-send-",".tmp",c.getCacheDir());
         try{
@@ -85,15 +114,18 @@ final class MoveTransfer {
                 active();String title=(requests==null?"写入备份  ":"发送原件  ")+(++i)+" / "+book.items.size()+"\n"+f.name;
                 long offset=requests==null?0:requests.readLong();check(offset>=0&&offset<=f.size);
                 if(offset<f.size){
+                    MessageDigest hash=MessageDigest.getInstance("SHA-256");
                     try(InputStream in=f.src.open(c,true)){
-                        Metadata.skip(in,offset);pump(in,out,f.size-offset,title,done+offset,book.total,null);
-                        if(in.read()!=-1)throw new IOException("原件长度已变化："+f.name);
+                        if(offset>0)pump(in,null,offset,"核对续传起点  ·  "+f.name,0,offset,hash);
+                        pump(in,out,f.size-offset,title,done+offset,book.total,hash);
+                        if(in.read()!=-1||!f.hash.equals(Base64.encodeToString(hash.digest(),Base64.NO_WRAP)))
+                            throw new IOException("发送期间原件已变化："+f.name);
                     }
                     if(requests!=null)out.flush();
-                }
+                }else if(!f.hash.equals(original(c,f.src)))throw new IOException("旧机原件已变化："+f.name);
                 done+=f.size;
             }
-            ready();unchanged(originals,Media.forMove(c));out.writeLong(END);out.flush();return book;
+            ready();unchanged(originals,Media.forMove(c));book.checkState(c);active();out.writeLong(END);out.flush();return book;
         }finally{meta.delete();}
     }
     void verifyArchive(DataInputStream in)throws Exception{
@@ -110,10 +142,8 @@ final class MoveTransfer {
     }
     // 用独立的来源编号跟踪每一份副本。同内容的两张照片仍需两个不同的目标，不能合并标签。
     private long match(MoveBook book)throws Exception{
-        Map<String,String> receipts=new HashMap<>();Map<String,Media> current=new HashMap<>();
-        try(Cursor cur=Media.Store.get(c).getReadableDatabase().rawQuery("SELECT source,digest,k FROM move_files",null)){
-            while(cur.moveToNext())receipts.put(cur.getString(0)+cur.getString(1),cur.getString(2));
-        }
+        Map<String,Media> current=new HashMap<>();
+        book.journal=journal=new MoveJournal(c,book.source);
         Set<Long> sizes=new HashSet<>();for(Item item:book.items)sizes.add(item.size);
         Map<Long,List<Media>> candidates=new HashMap<>();Set<String> used=new HashSet<>();
         Map<String,String> hashes=new HashMap<>();
@@ -121,10 +151,10 @@ final class MoveTransfer {
             current.put(m.key,m);candidates.computeIfAbsent(m.size,k->new ArrayList<>()).add(m);
         }
         for(Item item:book.items){
-            active();Media m=current.get(receipts.get(item.id+item.hash));
-            if(m!=null&&m.video==item.video&&!used.contains(m.key)&&matches(m,item,hashes)){
+            active();journal.lookup(item);Media m=current.get(item.previous);
+            if(m!=null&&m.video==item.video&&m.size==item.size&&!used.contains(m.key)&&matches(m,item,hashes)){
                 item.dst=m;used.add(m.key);
-            }
+            }else item.merged=false;
         }
         // 先为整批保留精确位置，再处理改名或换目录的文件，不能让排序靠前的同内容副本抢走精确匹配。
         for(int pass=0;pass<3;pass++){
@@ -145,7 +175,7 @@ final class MoveTransfer {
         // 新机已经单独编辑过的同一原件不能覆盖。另建一份，使两套标签、日期和撤销链都能保留。
         for(Item item:book.items)if(item.dst!=null){
             org.json.JSONObject local=Metadata.localChanges(item.dst);
-            if(local.length()!=0&&(item.overrides==null||!EditHistory.same(local,item.overrides))){
+            if(!item.merged&&local.length()!=0&&(item.overrides==null||!EditHistory.same(local,item.overrides))){
                 item.dst=null;result.separate++;
             }
         }
@@ -159,9 +189,6 @@ final class MoveTransfer {
     private boolean matches(Media m,Item item,Map<String,String> hashes)throws Exception{
         if(!hashes.containsKey(m.key))try{hashes.put(m.key,original(c,m));}catch(IOException unavailable){hashes.put(m.key,"");}
         return item.hash.equals(hashes.get(m.key));
-    }
-    private void receipt(Item item,String key){
-        Media.Store.get(c).getWritableDatabase().execSQL("REPLACE INTO move_files VALUES(?,?,?)",new Object[]{item.id,item.hash,key});
     }
     static String directory(Item f){
         String path=f.path;
@@ -182,7 +209,8 @@ final class MoveTransfer {
         ContentResolver resolver=c.getContentResolver();Uri uri;
         try{uri=insert(item,directory(item));}catch(IllegalArgumentException path){uri=insert(item,"DCIM/拾光迁移/");}
         if(uri==null)throw new IOException("无法新建："+item.name);
-        boolean published=false;
+        boolean publishRequested=false;
+        String pendingKey=MoveJournal.pendingKey(c,uri);
         try{
             try(InputStream in=new FileInputStream(part);OutputStream out=resolver.openOutputStream(uri,"w")){
                 if(out==null)throw new IOException("无法写入新文件："+item.name);
@@ -191,8 +219,11 @@ final class MoveTransfer {
             InputStream read=resolver.openInputStream(MediaStore.setRequireOriginal(uri));
             if(read==null||!item.hash.equals(Metadata.hash(read,item.size)))throw new IOException("新文件回读校验失败："+item.name);
             active();ContentValues values=new ContentValues();values.put("is_pending",0);
-            if(resolver.update(uri,values,null,null)!=1)throw new IOException("无法发布新文件："+item.name);
-            published=true;
+            if(!pendingKey.equals(MoveJournal.pendingKey(c,uri)))throw new IOException("系统待发布项目发生变化");
+            journal.beforePublish(item,pendingKey);
+            // update 抛错也可能已生效。请求一旦发出，绝不能再对这一 URI 无条件执行删除。
+            active();publishRequested=true;
+            if(resolver.update(uri,values,null,null)!=1)throw new IOException("无法确认发布："+item.name);
             for(int delay:new int[]{0,150,350,700,1200}){
                 if(delay>0)Thread.sleep(delay);
                 Media m=Media.published(c,uri);
@@ -200,7 +231,7 @@ final class MoveTransfer {
             }
             throw new IOException("正在等待系统扫描："+item.name+"，请稍后重试");
         }finally{
-            if(!published)try{resolver.delete(uri,null,null);}catch(RuntimeException ignored){}
+            if(!publishRequested)try{resolver.delete(uri,"is_pending=1 AND date_added=?",new String[]{Uri.parse(pendingKey).getFragment()});}catch(RuntimeException ignored){}
         }
     }
     static File part(Context c,Item f){return new File(c.getNoBackupFilesDir(),"move-"+f.id.replace('/','_')+f.hash.replace('/','_')+".part");}
@@ -217,18 +248,27 @@ final class MoveTransfer {
         }
         if(!existing){
             if(offset<f.size)try(FileOutputStream out=new FileOutputStream(part,offset!=0)){
-                pump(in,out,f.size-offset,title,done+offset,total,null);out.getFD().sync();
+                // 旧机可能正在复核大视频的已有前缀。首字节到达后，才按网络正文空闲超时处理。
+                if(requests!=null){
+                    int first=in.read();if(first<0)throw new EOFException("传输已中断，请重新扫码");
+                    out.write(first);offset++;deadline.streaming(true);
+                }
+                try{pump(in,out,f.size-offset,title,done+offset,total,null);}finally{if(requests!=null)deadline.streaming(false);}
+                out.getFD().sync();
             }
             if(!f.hash.equals(Metadata.hash(new FileInputStream(part),f.size))){part.delete();throw new IOException("原件校验失败："+f.name+"。请重新迁移本项");}
             f.dst=publish(f,part);result.copied++;
         }else result.reused++;
-        receipt(f,f.dst.key);part.delete();
+        journal.fileReady(f);part.delete();
     }
     Result receive(DataInputStream in,DataOutputStream requests,Confirm confirm)throws Exception{
         ready();File meta=File.createTempFile("sg-receive-",".tmp",c.getCacheDir());
         try{
             MoveBook b=receiveBook(in,meta);long need=match(b);
+            String preview=MoveBook.state(c);
+            int repeated=0;for(Item item:b.items)if(item.merged)repeated++;
             confirm.ask(b.summary()+"\n预计新增 "+Media.size(need)+"，其余已核对的原件将复用。"+
+                    (repeated>0?"\n其中 "+repeated+" 项曾合并过，相同记录不重复应用，保留新机后续修改及撤销。":"")+
                     (result.separate>0?"\n其中 "+result.separate+" 项本机编辑不同，将另存以保留两份。":"")+"\n\n将合并相册、收藏、编辑、人物和搜索记录，保留新机已有的冲突值。不覆盖原件。"+
                     (Boolean.TRUE.equals(b.settings.get("autoIndex"))?"\n包含充电时自动分析设置。":"")+
                     (Integer.valueOf(Updates.AUTO).equals(b.settings.get("updateMode"))?"\n包含自动下载并更新设置。":""));
@@ -246,11 +286,14 @@ final class MoveTransfer {
                 Media m=current.remove(f.dst.key);
                 if(m==null||!m.stamp().equals(f.dst.stamp())||!m.name.equals(f.dst.name)||!f.hash.equals(original(c,m)))
                     throw new IOException("文件已变化，未合并记录："+f.name+"，请重新迁移");
+                if(!EditHistory.same(Metadata.localChanges(f.dst),Metadata.localChanges(m)))
+                    throw new IOException("新机编辑已变化，未合并记录："+f.name+"，请重新预览");
                 f.dst=m;if(!f.name.equals(m.name)||!f.path.equals(m.relativePath))result.renamed++;
             }
             status.show("保存整理记录并重新关联索引…",0,0);ready();
             List<Media> targets=new ArrayList<>();for(Item f:b.items)targets.add(f.dst);
             if(!targets.isEmpty())Media.requireCurrent(c,targets,false);
+            if(!preview.equals(MoveBook.state(c)))throw new IOException("新机收藏、相册或历史已变化，请重新预览");
             b.apply(c,meta,result);return result;
         }finally{meta.delete();}
     }

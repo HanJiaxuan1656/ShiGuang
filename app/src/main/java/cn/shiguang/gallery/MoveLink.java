@@ -45,6 +45,13 @@ final class MoveLink implements Closeable {
         InetAddress address;Network network;
         Route(InetAddress ip,Network net){address=ip;network=net;}
     }
+    // IpPrefix(InetAddress,int) 直到 API 33 才是公开接口，Android 10–12 也要能扫码接收。
+    static boolean sameSubnet(InetAddress local,int prefix,InetAddress peer){
+        if(!(local instanceof Inet4Address)||!(peer instanceof Inet4Address)||prefix<=0||prefix>32)return false;
+        byte[] a=local.getAddress(),b=peer.getAddress();
+        for(int i=0;i<prefix;i++)if(((a[i/8]^b[i/8])&(128>>(i%8)))!=0)return false;
+        return true;
+    }
     private static Route route(Context c,InetAddress peer)throws IOException{
         ConnectivityManager cm=c.getSystemService(ConnectivityManager.class);
         for(Network n:cm.getAllNetworks()){
@@ -52,7 +59,7 @@ final class MoveLink implements Closeable {
             if(caps==null||props==null||!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)&&!caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))continue;
             for(LinkAddress a:props.getLinkAddresses()){
                 InetAddress local=a.getAddress();if(!(local instanceof Inet4Address)||!local.isSiteLocalAddress())continue;
-                if(peer==null||new IpPrefix(local,a.getPrefixLength()).contains(peer))return new Route(local,n);
+                if(peer==null||sameSubnet(local,a.getPrefixLength(),peer))return new Route(local,n);
             }
         }
         // 热点宿主机通常没有对应的上行 Wi-Fi Network，只使用它自己的局域网网卡。
@@ -60,7 +67,7 @@ final class MoveLink implements Closeable {
             if(!ni.isUp()||!ni.getName().matches("(wlan|ap|swlan|softap|eth|wifi).*"))continue;
             for(InterfaceAddress a:ni.getInterfaceAddresses()){
                 InetAddress local=a.getAddress();if(!(local instanceof Inet4Address)||!local.isSiteLocalAddress())continue;
-                if(peer==null||new IpPrefix(local,a.getNetworkPrefixLength()).contains(peer))return new Route(local,null);
+                if(peer==null||sameSubnet(local,a.getNetworkPrefixLength(),peer))return new Route(local,null);
             }
         }
         throw new IOException("请将两台手机连到同一 Wi-Fi 或手机热点，确认局域网访问未被隔离");
@@ -111,7 +118,7 @@ final class MoveLink implements Closeable {
                 listener=server;checkOpen();server.setSoTimeout(TTL);
                 String text=invite(local.address,server.getLocalPort(),cert);Ticket ticket=new Ticket(text);qr.ready(text);
                 try(SSLSocket s=(SSLSocket)server.accept()){
-                    connection=s;checkOpen();server.close();s.setSoTimeout(15000);s.startHandshake();
+                    connection=s;checkOpen();server.close();s.setKeepAlive(true);s.setSoTimeout(15000);s.startHandshake();
                     return send(s,ticket,job,ai,confirm);
                 }
             }
@@ -129,7 +136,7 @@ final class MoveLink implements Closeable {
     MoveBook.Result join(String text,MoveTransfer job,MoveTransfer.Confirm confirm)throws Exception{
         Ticket t=new Ticket(text);Route local=route(job.c,t.host);job.ready();
         try(Socket raw=new Socket()){
-            connection=raw;checkOpen();if(local.network!=null)local.network.bindSocket(raw);
+            connection=raw;checkOpen();raw.setKeepAlive(true);if(local.network!=null)local.network.bindSocket(raw);
             raw.bind(new InetSocketAddress(local.address,0));raw.connect(new InetSocketAddress(t.host,t.port),15000);
             try(SSLSocket socket=(SSLSocket)clientContext(t.pin).getSocketFactory().createSocket(raw,t.host.getHostAddress(),t.port,true)){
                 socket.setSoTimeout(15000);socket.startHandshake();return receive(socket,t,job,confirm);
@@ -142,8 +149,13 @@ final class MoveLink implements Closeable {
         job.status.show("核对码  "+code+"\n请在旧手机上核对后确认发送",0,0);socket.setSoTimeout(TTL);
         if(!in.readBoolean())throw new IOException("对方取消了迁移");socket.setSoTimeout(IDLE);
         job.status.show("旧手机正在核对图库，请保持两台手机亮屏并停留在本页…",0,0);
+        // 生成清单、等待确认和逐项回读可能较慢；只有正在收取正文时才收紧网络空闲超时。
+        job.deadline=streaming->socket.setSoTimeout(streaming?90000:IDLE);
         MoveBook.Result result=job.receive(in,out,confirm);
-        try{out.writeUTF((result.complete()?"新机已完成核对。":"新机有未处理项，请查看新机结果。")+"\n"+result.message());out.flush();}
+        try{
+            String receipt=(result.complete()?"新机已完成核对。":"新机有未处理项，请查看新机结果。")+"\n"+result.message();
+            out.writeUTF(receipt.length()>10000?receipt.substring(0,10000)+"…请查看新手机":receipt);out.flush();
+        }
         catch(IOException lost){/* 本机已落盘，对端未收到回执时会提示核对。 */}
         return result;
     }
