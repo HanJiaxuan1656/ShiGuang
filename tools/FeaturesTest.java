@@ -54,6 +54,28 @@ public class FeaturesTest {
         only("横屏拍摄的视频",film);only("星期五拍摄的视频",film);
         only("2025年 周末 晚上八点以后 照片",shot);only("29点以后的照片");
     }
+    @Test public void qualifiedWeekendsAndWeekdaysUseTheRequestedWeek()throws Exception{
+        Media sat=make(false),sun=make(false),fri=make(false),thisSat=make(false);
+        ZoneId zone=ZoneId.systemDefault();LocalDate today=LocalDate.now();
+        LocalDate monday=today.minusDays(today.getDayOfWeek().getValue()-1).minusWeeks(1);
+        sat.time=monday.plusDays(5).atStartOfDay(zone).toInstant().toEpochMilli();
+        sun.time=monday.plusDays(6).atTime(23,59).atZone(zone).toInstant().toEpochMilli();
+        fri.time=monday.plusDays(4).atStartOfDay(zone).toInstant().toEpochMilli();
+        thisSat.time=monday.plusDays(12).atStartOfDay(zone).toInstant().toEpochMilli();
+        only("上周末拍的照片",sat,sun);only("本周末的照片",thisSat);only("上星期五的照片",fri);
+        only("上周日拍的照片",sun);only("上周的照片",sat,sun,fri);
+        fri.added=sun.time;only("上周末保存的照片",fri);
+    }
+    @Test public void midnightIsNotNoonAndInvalidHoursDoNotBroadenResults()throws Exception{
+        Media midnight=make(false),noon=make(false),night=make(false);
+        LocalDate day=LocalDate.of(2025,5,16);ZoneId zone=ZoneId.systemDefault();
+        midnight.time=day.atTime(0,20).atZone(zone).toInstant().toEpochMilli();
+        noon.time=day.atTime(12,20).atZone(zone).toInstant().toEpochMilli();
+        night.time=day.atTime(20,0).atZone(zone).toInstant().toEpochMilli();
+        only("凌晨十二点拍的照片",midnight);only("晚上12点的照片",midnight);only("零点的照片",midnight);
+        only("中午十二点的照片",noon);only("12点的照片",noon);only("晚上八点的照片",night);
+        only("中午12点以前拍的照片",midnight);only("24点的照片");only("1.5点的照片");
+    }
     @Test public void durationSizeStarsAndEmptyFields()throws Exception{
         Media big=make(false),small=make(false),video=make(true);
         video.duration=600001;big.size=104857601;small.size=104857600;
@@ -77,6 +99,29 @@ public class FeaturesTest {
         a.db.add(m,"ocr",0,null,"评分四星以上的照片，不要截图");a.db.mark(m,"ocr");
         only("文字：评分四星以上的照片，不要截图",m);only("标签：周末",m);
         only("类型：截图 文字：不要截图",m);
+    }
+    @Test public void dateAndTypeDoNotConsumeLiteralChannelWords()throws Exception{
+        Media shot=make(false),shorter=make(false),video=make(true),old=make(false);
+        old.time=LocalDate.of(2024,5,16).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        for(Media m:a.library){a.db.add(m,"ocr",0,null,m==shorter?"教学":"教学视频");a.db.mark(m,"ocr");}
+        a.db.add(video,"voice",12000,null,"请发照片");a.db.mark(video,"voice");
+        for(String text:new String[]{"2025年 照片 文字：教学视频","照片 2025年 文字：教学视频","2025年照片 文字：教学视频","类型：照片 2025年 文字：教学视频"}){
+            assertEquals("教学视频",new Search.Query(text).phrase);only(text,shot);
+        }
+        only("2025年文字：教学视频",shot,video);
+        shot.dir="Screenshots";only("2025年 截图 文字：教学视频",shot);
+        only("2025年 视频 对白：请发照片",video);
+        assertEquals("视频 图片 视频",new Search.Query("2025年 照片 文字：视频 图片 视频").phrase);
+    }
+    @Test public void joinedDateAndChannelAfterFiltersKeepLiteralWords()throws Exception{
+        Media shot=make(false),other=make(false),video=make(true);
+        for(Media m:a.library){
+            m.meta.put("tags","课程");m.added=m.time;
+            a.db.add(m,"ocr",0,null,m==other?"教学":"教学视频");a.db.mark(m,"ocr");
+        }
+        a.db.add(video,"voice",5000,null,"请发照片");a.db.mark(video,"voice");
+        only("类型：照片 2025年文字：教学视频",shot);only("标签：课程 2025年对白：请发照片",video);
+        only("2025年保存的文字：教学视频",shot,video);only("2025年拍的文字：教学视频",shot,video);
     }
     @Test public void historyIsExplicitBoundedAndDeduplicated(){
         SearchShortcuts h=new SearchShortcuts(a);h.submit("私密");assertTrue(h.history().isEmpty());

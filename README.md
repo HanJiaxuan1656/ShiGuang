@@ -2,13 +2,13 @@
 
 用中文描述一个画面，找回手机里的照片和视频。拾光也能搜索手写标签、图片文字和视频对白，支持批量补上微信收图后缺失的拍摄时间和地点。
 
-**[下载 Android 完整版 v0.6.0](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.6.0/ShiGuang-0.6.0.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.6.0/ShiGuang-0.6.0.apk.sha256)
+**[下载 Android 完整版 v0.7.2](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.7.2/ShiGuang-0.7.2.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.7.2/ShiGuang-0.7.2.apk.sha256)
 
 Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装包约 292 MB，含离线 AI 模型，无需账号、API Key 或个人服务器。
 
-**[v0.6.0 使用指南](docs/拾光-v0.6.0.md)** · 新增空间清理、对比选片、标签管理、动态照片工具、局部和外部以图搜图、自然语言筛选、文字提取与识码。
+**[v0.7.2 更新说明](https://github.com/HanJiaxuan1656/ShiGuang/releases/tag/v0.7.2)** · 支持整理记录备份与恢复、修改历史与撤销、智能时间修复、系统文件夹和智能相册。修复了批量日期、组合搜索、分享和回收站操作中的问题。
 
-**本地开发版 v0.7.0**：新增整理记录备份、修改历史、智能时间修复、系统文件夹和智能相册。见 [v0.7.0 使用与验证](docs/拾光-v0.7.0.md)。上方链接仍指向已经公开发布的版本。
+使用指南：[整理、迁移与时间修复](docs/拾光-v0.7.0.md) · [空间清理、对比选片、动态照片和搜图](docs/拾光-v0.6.0.md)
 
 ## 安装和第一次使用
 

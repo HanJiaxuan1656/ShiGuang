@@ -83,9 +83,12 @@ final class NaturalFilters {
             });
         });
         body=consume(body,"(?:^|\\s)(凌晨|早上|上午|中午|下午|晚上)?"+NUM+"[点时](以前|之前|以后|之后|前|后)?(?:拍摄|拍|录制)?的?",m->{
-            int h=(int)number(m.group(2));String period=m.group(1),when=m.group(3);
-            if(("晚上".equals(period)||"下午".equals(period)||"中午".equals(period))&&h<12)h+=12;
-            if(h>23||h<0)invalid=true;
+            double value=number(m.group(2));String period=m.group(1),when=m.group(3);
+            if(value<0||value>23||value!=Math.floor(value)){invalid=true;return;}
+            int h=(int)value;
+            // 裸写“12点”和“中午十二点”是正午；“凌晨/晚上十二点”是零点。
+            if(h==12&&("凌晨".equals(period)||"晚上".equals(period)))h=0;
+            else if(h>0&&h<12&&("晚上".equals(period)||"下午".equals(period)||"中午".equals(period)))h+=12;
             int hour=h;
             tests.add((a,item)->{
                 if(saved?item.added<=0:(!item.meta.has("date")&&item.inferredDate))return false;

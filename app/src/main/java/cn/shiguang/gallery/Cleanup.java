@@ -102,13 +102,13 @@ final class Cleanup {
             versions.put(m.key,m.stamp());
             if(m.size>=50L*1024*1024)big.add(m);
             if(m.size>0&&lengths.get(m.size)>1)try{
-                // 系统可能对未获位置权限的字节流做脱敏，不能据此认定原件完全一致。
+                // 存储卷断开或提供程序提前返回 EOF 时，不能把相同的文件头当成两份完整的原件。
                 String hash=Metadata.hash(new FilterInputStream(m.open(a,original)){
                     @Override public int read(byte[] b,int offset,int len)throws IOException{
                         if(stop())throw new InterruptedIOException();
                         return super.read(b,offset,len);
                     }
-                });
+                },m.size);
                 List<Media> group=byHash.computeIfAbsent(hash,k->new ArrayList<>());
                 group.add(m);if(group.size()>1)continue;
             }catch(Exception e){skipped++;}
@@ -244,15 +244,6 @@ final class Cleanup {
         for(int i=0;i<review.length;i++)review[i]=remove.get(i).name+"\n"+detail(remove.get(i));
         new AlertDialog.Builder(a).setTitle("移入回收站？ "+remove.size()+" 项 · "+size(total(remove))+"\n请核对动态片段与标签")
             .setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_list_item_1,review),null)
-            .setNegativeButton("取消",null).setPositiveButton("继续",(d,i)->a.work("核对文件…",()->{
-                Map<String,Media> now=new HashMap<>();
-                for(Media item:Media.inventory(a))now.put(item.key,item);
-                // 不仅检查淘汰项。保留项若已被另一款图库移除，当前组的删除计划也要作废。
-                for(Media item:group==null?remove:group){
-                    Media m=now.get(item.key);
-                    if(m==null||!m.stamp().equals(item.stamp())||!m.name.equals(item.name))
-                        throw new IOException("文件已经变化，请重新检查。");
-                }
-            },()->{proceed.run();a.trash(remove);})).show();
+            .setNegativeButton("取消",null).setPositiveButton("继续",(d,i)->a.trash(remove,group,proceed)).show();
     }
 }

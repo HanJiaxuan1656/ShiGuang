@@ -237,6 +237,9 @@ final class LibraryBackup {
     static final class Plan {
         final Data data;
         final Map<Record,Media> matches=new LinkedHashMap<>();
+        // 只记录预览时允许新增的字段，不保存对可变 Media.meta 的引用。
+        final Map<Record,Set<String>> additions=new HashMap<>();
+        final Set<String> newSettings=new HashSet<>();
         final List<String> examples=new ArrayList<>();
         final List<String> conflictExamples=new ArrayList<>();
         int unavailable,ambiguous,conflicts;
@@ -262,25 +265,24 @@ final class LibraryBackup {
             if(m==null||unreadable.contains(r.size)){plan.unavailable++;continue;}
             plan.matches.put(r,m);
             if(plan.examples.size()<6)plan.examples.add(r.name+" → "+m.name);
-            merge(r.edits,Metadata.localChanges(m),k->plan.conflict(m.name+" · "+field(k)));
+            JSONObject local=Metadata.localChanges(m);
+            for(Iterator<String> it=r.edits.keys();it.hasNext();){
+                String key=it.next();
+                if(!local.has(key))plan.additions.computeIfAbsent(r,ignored->new HashSet<>()).add(key);
+                else if(!local.optString(key).equals(r.edits.optString(key)))plan.conflict(m.name+" · "+field(key));
+            }
         }
         Map<String,?> prefs=a.p.getAll();
-        data.settings.forEach((key,value)->{if(prefs.containsKey(key)&&!Objects.equals(prefs.get(key),value))plan.conflict(settingLabel(key));});
+        data.settings.forEach((key,value)->{
+            if(!prefs.containsKey(key))plan.newSettings.add(key);
+            else if(!Objects.equals(prefs.get(key),value))plan.conflict(settingLabel(key));
+        });
         return plan;
     }
     private static String field(String key){
         switch(key){case "date":return "拍摄时间";case "tags":return "标签";case "place":return "地点";default:return key;}
     }
     private static String settingLabel(String key){return key.startsWith(SmartAlbums.PREFIX)?"智能相册 · "+key.substring(6):"标签设置 · "+key.substring(9);}
-    static JSONObject merge(JSONObject incoming,JSONObject current,java.util.function.Consumer<String> conflict){
-        JSONObject next=json(current.toString());
-        for(Iterator<String> it=incoming.keys();it.hasNext();){
-            String k=it.next();
-            if(!current.has(k))put(next,k,incoming.opt(k));
-            else if(!current.optString(k).equals(incoming.optString(k)))conflict.accept(k);
-        }
-        return next;
-    }
     private void preview(Plan p){
         StringBuilder text=new StringBuilder("备份记录 "+p.data.records.size()+" 项，可唯一匹配 "+p.matches.size()+" 项。\n找不到或无法验证 "+p.unavailable+
                 " 项，重复内容有歧义 "+p.ambiguous+" 项。\n虚拟相册 "+p.data.albums.size()+" 个，标签与智能相册设置 "+p.data.settings.size()+" 项。\n现有冲突值 "+p.conflicts+" 项将保留。\n\n收藏和同名虚拟相册会合并，不删除或改写媒体。还原本机字段后，可在修改历史中撤销这些字段。");
@@ -312,8 +314,11 @@ final class LibraryBackup {
             }
             try{
                 if(!m.matchesRecord(a,m.size)){result.skipped++;continue;}
-                JSONObject old=Metadata.localChanges(m),next=merge(r.edits,old,k->{});
-                if(!EditHistory.same(old,next)){history.local(m,next);result.edited++;}
+                // 两次都缺失才补入。预览说要保留的字段即使随后被撤销，也不能改成导入备份值。
+                JSONObject next=Metadata.localChanges(m);int oldCount=next.length();
+                for(String key:before.additions.getOrDefault(r,Collections.emptySet()))
+                    if(!next.has(key))put(next,key,r.edits.opt(key));
+                if(next.length()!=oldCount){history.local(m,next);result.edited++;}
                 if(r.favorite)prefsEdit.putBoolean("fav:"+m.key,true);
                 for(String album:r.albums)albums.get(album).add(m.key);
                 result.matched++;
@@ -322,7 +327,7 @@ final class LibraryBackup {
         }
         albums.forEach((album,keys)->prefsEdit.putStringSet("album:"+album,keys));
         before.data.settings.forEach((key,value)->{
-            if(!prefs.containsKey(key)){
+            if(before.newSettings.contains(key)&&!prefs.containsKey(key)){
                 if(value instanceof Integer)prefsEdit.putInt(key,(int)value);
                 else prefsEdit.putString(key,(String)value);
             }

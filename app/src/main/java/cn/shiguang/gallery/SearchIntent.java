@@ -6,16 +6,14 @@ import java.util.regex.*;
 
 /** 从查询中分离时间、地名和画面。只解析可确认的表达，保留原句供视觉召回补漏。 */
 final class SearchIntent {
-    private static final Pattern WHEN=Pattern.compile(
-        "^(今天|昨天|前天|本周|这周|上周|上星期|最近(?:7|30|七|三十)天|本月|这个月|上个月|上月|(?:19|20)\\d{2}[-/.]\\d{1,2}[-/.]\\d{1,2}(?!\\d)|"+
-        "(?:今年|去年|前年|(?:19|20)\\d{2}年)\\s*(?:[春夏秋冬][天季]|\\d{1,2}月(?:\\d{1,2}[日号])?)?)(?:的)?\\s*");
-    private static final Pattern CHANNEL=Pattern.compile("^(截图|画面文字|文字|ocr|对白|字幕)\\s*(?:[:：]|里(?:的)?|中(?:的)?)\\s*(.+)$");
+    static final String DATE_PREFIX=
+        "(今天|昨天|前天|(?:本|这|上)(?:周|星期)([末一二三四五六日天])?|最近(?:7|30|七|三十)天|本月|这个月|上个月|上月|(?:19|20)\\d{2}[-/.]\\d{1,2}[-/.]\\d{1,2}(?!\\d)|"+
+        "(?:今年|去年|前年|(?:19|20)\\d{2}年)(?:\\s*(?:[春夏秋冬][天季]|\\d{1,2}月(?:\\d{1,2}[日号])?))?)(?:的)?\\s*";
+    static final String CHANNEL_PREFIX="(截图|画面文字|文字|ocr|对白|字幕)\\s*(?:[:：]|里(?:的)?|中(?:的)?)";
+    private static final Pattern WHEN=Pattern.compile("^"+DATE_PREFIX);
+    private static final Pattern CHANNEL=Pattern.compile("^"+CHANNEL_PREFIX+"\\s*(.+)$");
     static String datePrefix(String text){
         Matcher m=WHEN.matcher(text);return m.find()?m.group():"";
-    }
-    static boolean explicitChannel(String text){
-        // 复用日期和渠道的语法，避免“去年 文字：教学视频”先被截掉最后两个字。
-        return CHANNEL.matcher(WHEN.matcher(text).replaceFirst("")).matches();
     }
     private static final Pattern CITY=Pattern.compile("^在([\\u3400-\\u9fff]{2,8}?)(?=穿着?|拍的|拍摄的|拍摄?$|旅游|旅行|\\s)");
     private static final Map<String,String> ALIASES=new HashMap<>();
@@ -41,9 +39,13 @@ final class SearchIntent {
         if(when.find()){
             String date=when.group(1).replaceAll("\\s","");
             try{
-                if(date.endsWith("周")||date.endsWith("星期")){
+                if(date.contains("周")||date.contains("星期")){
                     first=today.minusDays(today.getDayOfWeek().getValue()-1).minusWeeks(date.startsWith("上")?1:0);
-                    end=first.plusWeeks(1);
+                    // 先定位周一，再按自然日取子区间。不能把“上周末”拆成“上周”和检索词“末”。
+                    String day=when.group(2);
+                    if(day==null)end=first.plusWeeks(1);
+                    else if(day.equals("末")){first=first.plusDays(5);end=first.plusDays(2);}
+                    else{first=first.plusDays("一二三四五六日".indexOf(day.replace('天','日')));end=first.plusDays(1);}
                 }else if(date.startsWith("最近")){
                     end=today.plusDays(1);first=end.minusDays(date.contains("30")||date.contains("三十")?30:7);
                 }else if(date.endsWith("天")&&date.length()==2){

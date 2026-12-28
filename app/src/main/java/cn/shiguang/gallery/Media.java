@@ -22,6 +22,12 @@ final class Media {
     String str(String field){return meta.optString(field,"");}
     String tags(){return str("tags");}
     long date(){return meta.optLong("date",time);}
+    // 时间线可以用系统添加日期占位，但参考图只能提供明确的文件、本机或系统拍摄时间。
+    Long captureDate(){
+        JSONObject snapshot=meta;
+        if(snapshot.has("date"))return snapshot.optLong("date");
+        return inferredDate||time==0?null:Long.valueOf(time);
+    }
     String place(){return str("place");}
     boolean motion(){return meta.optLong("motion")>0;}
     String stamp(){return size+"@"+version;}
@@ -108,8 +114,28 @@ final class Media {
         for(Media m:list(ctx,true,false))keys.add(m.key);
         return keys;
     }
+    // 多选和大图期间会推迟图库刷新。系统操作只接收 URI，必须先核对它仍指向选中的媒体。
+    // 任一项不再可见、已被替换或状态变化时取消整批，不能悄悄改成操作其中的某几项。
+    static void requireCurrent(Context ctx,List<Media> items,boolean trash)throws IOException{
+        String message=trash?"回收站内容已变化，请重新打开最近删除并选择。":"文件已变化或不再可见，请刷新后重新选择。";
+        if(items.isEmpty())throw new IOException(message);
+        Map<String,Media> pending=new HashMap<>();Set<String> ids=new HashSet<>();
+        for(Media m:items){
+            if(m.trashed!=trash||pending.put(m.key,m)!=null)throw new IOException(message);
+            ids.add(m.uri.getLastPathSegment());
+        }
+        // 小批量按 ID 查，跨卷同号仍由完整 URI 和添加时间区分。大批量只读一次清单，不加载 EXIF。
+        String[] filter=ids.size()<=400?ids.toArray(new String[0]):null;
+        for(Media current:list(ctx,trash,false,null,filter)){
+            Media old=pending.remove(current.key);
+            if(old!=null&&(!current.uri.equals(old.uri)||!current.name.equals(old.name)||!current.mime.equals(old.mime)
+                    ||current.expires!=old.expires||!current.stamp().equals(old.stamp())))throw new IOException(message);
+        }
+        if(!pending.isEmpty())throw new IOException(message);
+    }
     private static List<Media> list(Context ctx,boolean trashed,boolean metadata){return list(ctx,trashed,metadata,null);}
-    private static List<Media> list(Context ctx,boolean trashed,boolean metadata,Uri item){
+    private static List<Media> list(Context ctx,boolean trashed,boolean metadata,Uri item){return list(ctx,trashed,metadata,item,null);}
+    private static List<Media> list(Context ctx,boolean trashed,boolean metadata,Uri item,String[] ids){
         if(trashed&&Build.VERSION.SDK_INT<30)throw new UnsupportedOperationException();
         List<Media> result=new ArrayList<>();
         Set<Uri> seen=new HashSet<>();
@@ -140,6 +166,11 @@ final class Media {
                 fields=Arrays.copyOf(fields,13);fields[12]=MediaStore.MediaColumns.RELATIVE_PATH;
                 args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_size>0 AND is_pending=0"+
                     (Build.VERSION.SDK_INT>=30?" AND is_trashed=0":""));
+            }
+            if(ids!=null){
+                String where=args.getString(ContentResolver.QUERY_ARG_SQL_SELECTION);
+                args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,(where==null?"":where+" AND ")+"_id IN ("+placeholders(ids.length)+")");
+                args.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,ids);
             }
             try(Cursor c=ctx.getContentResolver().query(collection,fields,args,null)){
                 if(c==null)continue;
@@ -236,7 +267,9 @@ final class Media {
     boolean writable(){
         if(video)return "video/mp4".equals(mime)||"video/quicktime".equals(mime);
         // 这里只决定编辑入口是否可用。真正写入时仍要重新核对本次读到的原件，不能信任缓存。
-        String type=meta.optString("imageMime",mime);
+        return supportedPhotoType(meta.optString("imageMime",mime));
+    }
+    static boolean supportedPhotoType(String type){
         return "image/jpeg".equals(type)||"image/png".equals(type)||"image/webp".equals(type);
     }
     // 多选期间不会刷新网格。相机可能在此时完成 HDR 合成，导致选中时的大小过期。
@@ -314,13 +347,66 @@ final class Media {
             return votes;
         }
         synchronized boolean saveScan(Media m,JSONObject before,JSONObject scan){
-            if(m.meta!=before||Main.changingFiles)return false;
-            getWritableDatabase().execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,scan.toString()});
-            // 数据库已写完，仍要防止覆盖此时刚刚赋给 m 的本机改动。
+            return !Main.changingFiles&&saveRead(m,before,scan);
+        }
+        // 导入、撤销和补时间通过新清单写入，旧清单中同一照片的 meta 引用可能完全没变。
+        // 首次扫描只能插入，已有记录只能按读取前的快照条件更新，绝不无条件替换新记录。
+        synchronized boolean saveRead(Media m,JSONObject before,JSONObject scan){
+            if(m.meta!=before)return false;
+            SQLiteDatabase db=getWritableDatabase();ContentValues values=new ContentValues();
+            values.put("v",scan.toString());
+            if(before.length()==0){
+                values.put("k",m.key);
+                if(db.insertWithOnConflict("info",null,values,SQLiteDatabase.CONFLICT_IGNORE)!=-1){
+                    if(m.meta!=before)return false;
+                    m.meta=scan;return true;
+                }
+                values.remove("k");
+            }
+            String raw;
+            try(Cursor c=db.rawQuery("SELECT v FROM info WHERE k=?",new String[]{m.key})){
+                if(!c.moveToFirst())return false;
+                raw=c.getString(0);
+            }
+            // 旧版本机快照在加载时修正过日期和 stamp，核对修正后的内容，SQL 仍比较磁盘原文。
+            if(!raw.equals(before.toString())){
+                JSONObject current=cached(m,raw);
+                if(!EditHistory.same(current,before)){
+                    if(m.meta==before)m.meta=current;
+                    return false;
+                }
+            }
+            if(m.meta!=before||db.update("info",values,"k=? AND v=?",new String[]{m.key,raw})!=1)return false;
             if(m.meta!=before)return false;
             m.meta=scan;return true;
         }
+        private static JSONObject cached(Media m,String raw){
+            JSONObject cached=json(raw);
+            if(cached.optBoolean("local")&&!cached.has("overrides")){
+                // 升级仅修正旧版将添加时间写入快照的问题，不改原件。
+                if(m.inferredDate&&cached.optLong("date")==m.time)cached.remove("date");
+                cached.remove("stamp");
+            }
+            return cached;
+        }
         synchronized void save(Media m){getWritableDatabase().execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,m.meta.toString()});}
+        // 恢复、撤销和编辑器可能各持有一份图库清单。只比较本机改动，允许后台扫描补全原图字段；
+        // 比较失败时不能用旧对象覆盖数据库，更不能把旧值登记成下一次撤销的起点。
+        synchronized JSONObject checkedSnapshot(Media m){
+            try(Cursor c=getReadableDatabase().rawQuery("SELECT v FROM info WHERE k=?",new String[]{m.key})){
+                if(c.moveToFirst()){
+                    JSONObject saved=cached(m,c.getString(0));
+                    if(EditHistory.same(Metadata.localChanges(m,saved),Metadata.localChanges(m)))return saved;
+                }else if(!m.meta.has("overrides"))return m.meta; // 首次编辑，尚无缓存行。
+            }
+            throw new IllegalStateException("本机信息已变化，请刷新后重新确认");
+        }
+        synchronized void saveFileEdit(Media m,JSONObject next){
+            // 原件回读和本机写入之间也可能出现新编辑；与其他写入共用 Store 锁，不跨文件 I/O 持锁。
+            checkedSnapshot(m);
+            getWritableDatabase().execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,next.toString()});
+            m.meta=next;
+        }
         void hydrate(List<Media> changed){
             for(int start=0;start<changed.size();start+=400){
                 Map<String,Media> target=new HashMap<>();
@@ -328,12 +414,7 @@ final class Media {
                 String sql="SELECT k,v FROM info WHERE k IN ("+placeholders(target.size())+")";
                 try(Cursor c=getReadableDatabase().rawQuery(sql,target.keySet().toArray(new String[0]))){
                     while(c.moveToNext()){
-                        Media m=target.get(c.getString(0));m.meta=json(c.getString(1));
-                        if(m.meta.optBoolean("local")&&!m.meta.has("overrides")){
-                            // 升级仅修正旧版将添加时间写入快照的问题，不改原件。
-                            if(m.inferredDate&&m.meta.optLong("date")==m.time)m.meta.remove("date");
-                            m.meta.remove("stamp");
-                        }
+                        Media m=target.get(c.getString(0));m.meta=cached(m,c.getString(1));
                     }
                 }
             }

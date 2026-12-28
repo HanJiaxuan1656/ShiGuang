@@ -10,18 +10,24 @@ import static cn.shiguang.gallery.Media.*;
 /** 显式条件先缩小候选范围，再做模糊检索；即使展开更多或有历史反馈，也不放宽这些条件。 */
 final class SearchFilters {
     private static final Pattern FIELD=Pattern.compile("(?:^|\\s)(标签|人物|地点|类型|时间|日期)[:：]([^\\s]+)");
-    private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:截图|画面文字|文字|ocr|对白|字幕)\\s*(?:[:：]|里(?:的)?|中(?:的)?)");
+    private static final String SAVED="(?:保存|下载|收到|导入)的?",SHOT="(?:拍摄|拍|录制|录)的";
+    private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:"+SearchIntent.DATE_PREFIX+"(?:"+SAVED+"\\s*)?)?"+
+            "(?:收藏的\\s*)?(?:"+SHOT+"\\s*)?(?="+SearchIntent.CHANNEL_PREFIX+")");
     private static final Pattern REQUEST=Pattern.compile("^(?:请)?(?:(?:帮我|给我)(?:找|查找|搜索)(?:一下)?|找一下|找一找|找找|查找一下|搜索一下)\\s*(?=.+)");
     final Set<String> tags=new LinkedHashSet<>(),people=new LinkedHashSet<>(),places=new LinkedHashSet<>();
     final List<String> types=new ArrayList<>();
     final NaturalFilters natural=new NaturalFilters();
-    final String remaining;
+    final String remaining,channelText;
     boolean saved,invalid;
     SearchFilters(String text){
         text=REQUEST.matcher(text).replaceFirst("").replaceFirst("^我(?=今天|昨天|前天|这|上个|上月|本月|去年|今年|前年|最近|在|拍的|保存的|收藏的)","");
         // 先隔离冒号后面的文案，例如“文字：标签：电影 视频”中的标记属于 OCR 正文。
-        Matcher channel=CHANNEL.matcher(text);int split=channel.find()?channel.start():text.length();
-        String tail=text.substring(split),head=text.substring(0,split),when="";
+        // 日期不一定在整句开头（如“类型：照片 去年保存的文字：教学视频”）。只从词边界
+        // 匹配可识别的前缀，停在渠道标记之前，既保留日期和动词，又不拆开“标签：文字”。
+        Matcher channel=CHANNEL.matcher(text);
+        int split=channel.find()?channel.end():text.length();
+        channelText=text.substring(split).trim().replaceAll("\\s+"," ");
+        String head=text.substring(0,split),when="";
         Matcher fields=FIELD.matcher(head);StringBuffer rest=new StringBuffer();
         while(fields.find()){
             String value=fields.group(2);
@@ -39,20 +45,18 @@ final class SearchFilters {
         fields.appendTail(rest);head=(when+rest.toString().trim()).trim();
         // 只在日期之后识别动词，不在标题、人名或对白中做全局替换。
         String prefix=SearchIntent.datePrefix(head);String body=head.substring(prefix.length()).trim();
-        if(!prefix.isEmpty()&&body.matches("^(?:保存|下载|收到|导入)的?.*")){
-            saved=true;body=body.replaceFirst("^(?:保存|下载|收到|导入)的?\\s*","");
+        if(!prefix.isEmpty()&&body.matches("^"+SAVED+".*")){
+            saved=true;body=body.replaceFirst("^"+SAVED+"\\s*","");
         }
         if(body.startsWith("收藏的")||body.equals("收藏")){
             types.add("收藏");body=body.replaceFirst("^收藏的?\\s*","");
         }
-        body=body.replaceFirst("^(?:拍摄|拍|录制|录)的\\s*","");
+        body=body.replaceFirst("^"+SHOT+"\\s*","");
         body=natural.parse(body,saved);
         invalid|=natural.invalid;
-        if(tail.isEmpty()){
-            if(body.matches("(?:屏幕)?截[图屏](?:照片|图片)?")){types.add("截图");body="";}
-            else if(body.equals("动态照片")||body.equals("实况照片")){types.add("动态");body="";}
-        }
-        remaining=(prefix+" "+body+" "+tail).trim().replaceAll("\\s+"," ");
+        if(body.matches("(?:屏幕)?截[图屏](?:照片|图片)?")){types.add("截图");body="";}
+        else if(body.equals("动态照片")||body.equals("实况照片")){types.add("动态");body="";}
+        remaining=(prefix+" "+body).trim().replaceAll("\\s+"," ");
         if(!when.isEmpty()){
             SearchIntent date=new SearchIntent(when.trim(),Collections.emptyList(),java.time.LocalDate.now());
             if(!date.dated()||!date.content.isEmpty())invalid=true;

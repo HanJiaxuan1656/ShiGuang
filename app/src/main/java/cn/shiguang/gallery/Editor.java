@@ -14,7 +14,7 @@ final class Editor {
     final Map<String,EditText> fields=new LinkedHashMap<>();
     final Map<String,String> titles=new LinkedHashMap<>();
     final Map<String,String> initial=new LinkedHashMap<>();
-    static final String[] METHODS={"覆盖原件","另存新文件","仅保存在拾光内"};
+    static final String[] METHODS={"覆盖原件",EditHistory.COPY,"仅保存在拾光内"};
     int save,offset,step;
     // 1970 年以前的时间戳为负，只有 null 表示用户没改这个字段。
     Long day,hour;
@@ -45,7 +45,10 @@ final class Editor {
         a.work("正在读取已有信息…",()->{
             int failed=0;
             for(Media m:pending){
-                try{m.meta=Metadata.scan(a,m,original);a.db.save(m);}
+                try{
+                    JSONObject before=m.meta;
+                    if(!a.db.saveRead(m,before,Metadata.scan(a,m,original)))failed++;
+                }
                 catch(Exception e){failed++;}
             }
             if(failed>0)a.toast(failed+" 项无法读取完整信息，已保留可用内容");
@@ -131,6 +134,11 @@ final class Editor {
             offset=x;step=y;b.d.dismiss();update();
         }catch(Exception e){a.toast("请输入有效整数");}});b.open();
     }
+    private String referenceLabel(Media m,Long time){
+        if(time==null)return "无拍摄时间，只能复制地点和标签";
+        String source=Metadata.localChanges(m).has("date")?"仅本机时间":m.meta.has("date")?"原图拍摄时间":"系统拍摄时间";
+        return source+"  "+PhotoDates.format(time);
+    }
     void reference(){
         AlertDialog.Builder b=new AlertDialog.Builder(a).setTitle("选择本机参考照片");
         List<Media> refs=new ArrayList<>();for(Media m:a.library)if(!m.video)refs.add(m);
@@ -139,20 +147,26 @@ final class Editor {
             public android.view.View getView(int i,android.view.View v,android.view.ViewGroup g){
                 Media m=refs.get(i);LinearLayout r=a.row();r.setBackgroundColor(a.surface);a.pad(r,14,5);
                 ImageView img=new ImageView(a);a.thumb(m,img);r.addView(img,a.dp(62),a.dp(62));a.space(r,9);
-                r.addView(a.txt(fmt(m.date(),"yyyy-MM-dd HH:mm:ss")+"\n"+(m.place().isEmpty()?m.str("gps"):m.place()),14,a.ink,false),a.weight());return r;
+                r.addView(a.txt(referenceLabel(m,m.captureDate())+"\n"+m.name+"  "+(m.place().isEmpty()?m.str("gps"):m.place()),14,a.ink,false),a.weight());return r;
             }
         },(dialog,i)->{
-            Media m=refs.get(i);
-            boolean[] chosen={true,false,true,false};
-            new AlertDialog.Builder(a).setTitle("复制参考信息").setMultiChoiceItems(new String[]{"拍摄日期","拍摄时间","地点名称与坐标","标签"},chosen,(d,k,on)->chosen[k]=on)
+            Media m=refs.get(i);Long time=m.captureDate();
+            // 固定用户看到的参考时间，不在确认时重新取可能回退到添加日期的 m.date()。
+            // 没有拍摄时间就不提供这两个选项；手工修正的本机日期仍可主动勾选。
+            String[] options=time==null?new String[]{"地点名称与坐标","标签"}:
+                    new String[]{"拍摄日期","拍摄时间","地点名称与坐标","标签"};
+            int location=options.length-2;
+            boolean[] chosen=new boolean[options.length];chosen[location]=true;
+            if(time!=null)chosen[0]=!Metadata.localChanges(m).has("date");
+            new AlertDialog.Builder(a).setTitle("复制参考信息\n"+referenceLabel(m,time)).setMultiChoiceItems(options,chosen,(d,k,on)->chosen[k]=on)
                 .setPositiveButton("复制",(d,k)->{
-                    if(chosen[0])day=m.date();if(chosen[1])hour=m.date();
-                    if(chosen[2]){
+                    if(time!=null){if(chosen[0])day=time;if(chosen[1])hour=time;}
+                    if(chosen[location]){
                         if(!m.place().isEmpty())fields.get("place").setText(m.place());
                         if(!m.str("gps").isEmpty())fields.get("gps").setText(m.str("gps"));
                         else a.toast("这张照片没有可读取的 GPS");
                     }
-                    if(chosen[3])fields.get("tags").setText(m.tags());update();
+                    if(chosen[location+1])fields.get("tags").setText(m.tags());update();
                 }).show();
         }).show();
     }
@@ -165,6 +179,11 @@ final class Editor {
             for(int k:new int[]{Calendar.HOUR_OF_DAY,Calendar.MINUTE,Calendar.SECOND,Calendar.MILLISECOND})dst.set(k,src.get(k));
         }
         return dst.getTimeInMillis()+offset*60000L+step*1000L*index;
+    }
+    private long[] dateTargets(List<Media> list){
+        long[] times=new long[list.size()];
+        for(int i=0;i<times.length;i++)times[i]=dateFor(list.get(i),i);
+        return times;
     }
     Map<String,String> changes(){
         Map<String,String> edits=new LinkedHashMap<>();
@@ -193,13 +212,16 @@ final class Editor {
             syncModified.setText("将照片的文件修改时间同步为拍摄时间");
             syncModified.setChecked(true);
         }
+        // 后台扫描可能在弹窗显示期间更新 m.date()。预览、授权和重试必须用同一组目标值，
+        // 只有“同步文件修改时间”这个开关需要等到用户点确认时再取值。
+        long[] targets=dateChange?dateTargets(eligible):null;
         if(dateChange){
             if(save!=2){
                 if(photoDate)text.append("写入照片拍摄时间并刷新系统媒体库。取消下方勾选，文件修改时间将由系统决定。\n");
                 if(eligible.stream().anyMatch(item->item.video))text.append("视频日期写入拾光扩展信息，系统图库可能仍显示原日期。\n");
             }
-            text.append("首项  "+fmt(dateFor(eligible.get(0),0),"yyyy-MM-dd HH:mm:ss")+"\n");
-            if(eligible.size()>1)text.append("末项  "+fmt(dateFor(eligible.get(eligible.size()-1),eligible.size()-1),"yyyy-MM-dd HH:mm:ss")+"\n");
+            text.append("首项  "+fmt(targets[0],"yyyy-MM-dd HH:mm:ss")+"\n");
+            if(targets.length>1)text.append("末项  "+fmt(targets[targets.length-1],"yyyy-MM-dd HH:mm:ss")+"\n");
         }
         for(String k:edits.keySet())text.append(title(k)).append("    ").append(edits.get(k).isEmpty()?"清空":edits.get(k)).append("\n");
         if(edits.containsKey("place")&&!edits.containsKey("gps"))text.append("保留原始 GPS 坐标。\n");
@@ -207,7 +229,7 @@ final class Editor {
         if(photoDate)dialog.setView(syncModified);
         dialog.setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
             if(save!=2&&!a.original())return;
-            Runnable go=new Batch(eligible,edits,dateChange,syncModified.isChecked())::start;
+            Runnable go=new Batch(eligible,edits,targets,syncModified.isChecked())::start;
             if(save==0)a.authorize(eligible,go);else go.run();
         }).show();
     }
@@ -237,9 +259,11 @@ final class Editor {
         final EditHistory history=new EditHistory(a,"编辑信息");
         Timeline.Position position;
         Batch(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
-            this.list=list;this.changes=changes;this.dates=dates;this.syncModified=syncModified;
-            targets=new long[list.size()];
-            if(dates)for(int i=0;i<list.size();i++)targets[i]=dateFor(list.get(i),i);
+            this(list,changes,dates?dateTargets(list):null,syncModified);
+        }
+        Batch(List<Media> list,Map<String,String> changes,long[] targets,boolean syncModified){
+            this.list=list;this.changes=changes;this.dates=targets!=null;this.syncModified=syncModified;
+            this.targets=targets;
         }
         void start(){
             position=a.capturePosition(dates?list:Collections.emptyList());
@@ -260,9 +284,7 @@ final class Editor {
             if(includeDate)put(local,"date",targets[i]);
             // 兼容保存中的原件日期已经被写入，不能把整次操作标为可撤销。
             if(confirmed.get(i)==Alternative.SPLIT){
-                JSONObject before=m.meta;
-                m.meta=Metadata.withLocal(before,local);
-                try{a.db.save(m);}catch(RuntimeException failure){m.meta=before;throw failure;}
+                a.db.saveFileEdit(m,Metadata.withLocal(m.meta,local));
             }else history.local(m,local);
         }
         void write(int i,boolean first){
@@ -286,7 +308,7 @@ final class Editor {
                     Uri written;
                     try{written=still?Metadata.staticCopy(a,m,q,mode):Metadata.edit(a,m,q,save==1,mode,fields.keySet());}
                     catch(Metadata.LocalSaveFailed failure){
-                        // 原件已通过回读，继续核对系统日期；兼容保存稍后还会合并并写一次本机记录。
+                        // 原件已通过回读，继续核对系统日期。不能再基于未更新的本机记录合并兼容字段。
                         written=m.uri;localFailures.add(i);
                     }catch(Metadata.UnsupportedPhoto unsafe){
                         if(!split)throw unsafe;
@@ -308,8 +330,8 @@ final class Editor {
                         unconfirmed++;
                         if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · 请在详情中核对系统时间");
                     }
-                    String method=still?"另存静态图":split?"兼容保存":METHODS[save];
-                    if(split)try{local(i,false);localFailures.remove(i);}
+                    String method=still?EditHistory.STILL_COPY:split?"兼容保存":METHODS[save];
+                    if(split&&!localFailures.contains(i))try{local(i,false);}
                     catch(RuntimeException failure){localFailures.add(i);}
                     // 文件已经回读成功。历史存储故障只能单独提示，不能触发重复写入。
                     if(localFailures.contains(i))method+="（本机记录未更新）";

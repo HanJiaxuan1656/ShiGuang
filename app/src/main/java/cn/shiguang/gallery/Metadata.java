@@ -165,8 +165,8 @@ final class Metadata {
         return q;
     }
     // 返回独立的改动集：文件保存失败或选择另存时，不能提前改变原件的本机记录。
-    static JSONObject localChanges(Media m){
-        JSONObject cached=m.meta;
+    static JSONObject localChanges(Media m){return localChanges(m,m.meta);}
+    static JSONObject localChanges(Media m,JSONObject cached){
         JSONObject changes=cached.optJSONObject("overrides");
         if(changes!=null)return json(changes.toString());
         changes=new JSONObject();
@@ -208,9 +208,19 @@ final class Metadata {
     static void copy(InputStream src,OutputStream dst)throws IOException{
         byte[] b=new byte[65536];int n;while((n=src.read(b))!=-1)dst.write(b,0,n);
     }
-    static String hash(InputStream s)throws Exception{
+    static String hash(InputStream s)throws Exception{return hash(s,-1);}
+    static String hash(InputStream s,long expectedBytes)throws Exception{
         MessageDigest md=MessageDigest.getInstance("SHA-256");
-        try(InputStream in=s){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)md.update(b,0,n);}
+        long bytes=0;
+        try(InputStream in=s){
+            byte[] b=new byte[65536];int n;
+            while((n=in.read(b))!=-1){
+                bytes+=n;
+                if(expectedBytes>=0&&bytes>expectedBytes)throw new IOException("文件长度已变化");
+                md.update(b,0,n);
+            }
+        }
+        if(expectedBytes>=0&&bytes!=expectedBytes)throw new IOException("文件未读取完整");
         return Base64.encodeToString(md.digest(),Base64.NO_WRAP);
     }
     static String tail(File f,long off)throws Exception{
@@ -385,10 +395,16 @@ final class Metadata {
         Uri dst=resolver.insert(m.video?MediaStore.Video.Media.getContentUri("external_primary"):MediaStore.Images.Media.getContentUri("external_primary"),v);
         if(dst==null)throw new IOException("无法新建");
         try{
-            try(InputStream in=new FileInputStream(file);OutputStream o=resolver.openOutputStream(dst)){
-                if(o==null)throw new IOException();copy(in,o);
+            // 普通另存边写边计算源文件摘要；恢复副本仍以写入日志里的原件摘要为准。
+            // 写入流正常关闭并不保证系统实际保存了全部字节，校验通过之前保持待发布状态。
+            MessageDigest digest=MessageDigest.getInstance("SHA-256");
+            try(InputStream in=new DigestInputStream(new FileInputStream(file),digest);OutputStream o=resolver.openOutputStream(dst)){
+                if(o==null)throw new IOException("无法写入副本");copy(in,o);
             }
-            if(expected!=null&&!expected.equals(hash(resolver.openInputStream(dst))))throw new IOException("恢复副本校验失败，临时原件已保留");
+            String source=expected==null?Base64.encodeToString(digest.digest(),Base64.NO_WRAP):expected;
+            InputStream saved=resolver.openInputStream(dst);
+            if(saved==null||!source.equals(hash(saved)))throw new IOException(expected==null?
+                    "副本回读校验失败，未发布到系统图库":"恢复副本校验失败，临时原件已保留");
             v.clear();v.put("is_pending",0);
             // 写完流不等于副本已发布。更新 0 行也不会抛异常，不能把它计为成功。
             if(resolver.update(dst,v,null,null)!=1)throw new IOException("副本未能发布到系统图库");
@@ -425,7 +441,7 @@ final class Metadata {
             plain.delete();if(staged!=null)staged.delete();
         }
     }
-    private static void requireSource(Context c,Media m,long size)throws Exception{
+    static void requireSource(Context c,Media m,long size)throws IOException,InterruptedException{
         if(!m.matchesRecord(c,size))throw new IOException("文件仍在变化或原件已更换，请刷新后重试");
     }
     // 此异常只能出现在原件已通过逐字节回读之后，绝不能再进入覆盖或补授权队列。
@@ -464,6 +480,7 @@ final class Metadata {
             }
             String savedHash=hash(new FileInputStream(tmp)),originalHash=hash(new FileInputStream(source));
             if(!originalHash.equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
+            Store.get(c).checkedSnapshot(m);
             WriteRecovery.arm(source,m,originalHash,savedHash);
             // 大小相同也可能是同一地址的新记录。先完成耗时的准备和散列，再紧贴写入操作复核身份。
             requireSource(c,m,source.length());
@@ -484,8 +501,8 @@ final class Metadata {
             JSONObject remaining=localChanges(m);
             for(String key:changed)remaining.remove(key);
             if(dates!=DateWrite.KEEP)remaining.remove("date");
-            q.remove("stamp");m.meta=withLocal(q,remaining);
-            try{Store.get(c).save(m);}catch(RuntimeException failed){throw new LocalSaveFailed(failed);}
+            q.remove("stamp");
+            try{Store.get(c).saveFileEdit(m,withLocal(q,remaining));}catch(RuntimeException failed){throw new LocalSaveFailed(failed);}
             return m.uri;
         }finally{
             if(tmp!=null)tmp.delete();

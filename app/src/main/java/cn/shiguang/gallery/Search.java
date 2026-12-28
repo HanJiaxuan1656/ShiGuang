@@ -134,26 +134,18 @@ final class Search {
         Query(String input,Collection<Media> library,java.time.LocalDate today){
             String text=Normalizer.normalize(input,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).trim();
             filters=new SearchFilters(text);text=filters.remaining;
-            boolean p=false,v=false;
-            // 先隔离渠道正文。允许“照片 文字：教学视频”限定来源，但冒号后面的
-            // “照片 / 图片 / 视频”即使单独成词也属于待查文字，不是筛选命令。
-            String body=text.replaceFirst("^(照片|图片|视频)\\s+","");
-            if(SearchIntent.explicitChannel(body)){
-                if(!body.equals(text)){v=text.startsWith("视频");p=!v;}
-                text=body;
-            }else{
-                Set<String> words=split(text);
-                p=words.contains("照片")||words.contains("图片");v=words.contains("视频");
-                words.removeAll(Arrays.asList("照片","图片","视频"));
-                text=join(words);
-                if(text.endsWith("照片")||text.endsWith("图片")||text.endsWith("视频")){
-                    if(text.endsWith("视频"))v=true;else p=true;
-                    text=text.substring(0,text.length()-2).trim();
-                }
-                if((p||v)&&text.endsWith("的"))text=text.substring(0,text.length()-1).trim();
+            // 媒体类型只从渠道前的条件中提取，类型和日期的先后顺序不影响正文。
+            Set<String> words=split(text);
+            boolean p=words.contains("照片")||words.contains("图片"),v=words.contains("视频");
+            words.removeAll(Arrays.asList("照片","图片","视频"));
+            text=join(words);
+            if(text.endsWith("照片")||text.endsWith("图片")||text.endsWith("视频")){
+                if(text.endsWith("视频"))v=true;else p=true;
+                text=text.substring(0,text.length()-2).trim();
             }
+            if((p||v)&&text.endsWith("的"))text=text.substring(0,text.length()-1).trim();
             photos=p;videos=v;
-            intent=new SearchIntent(text,library,today);
+            intent=new SearchIntent((text+" "+filters.channelText).trim(),library,today);
             phrase=intent.content;compact=norm(phrase);aliases=SearchIntent.aliases(compact);
             numeric=compact.matches("[0-9]+");
             text=intent.place.isEmpty()?phrase:intent.place+" "+intent.scene;

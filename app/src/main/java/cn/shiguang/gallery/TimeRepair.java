@@ -17,7 +17,14 @@ final class TimeRepair {
     private static final DateTimeFormatter CAMERA_TIME=DateTimeFormatter.ofPattern("uuuuMMddHHmmss",Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
     final Main a;
     TimeRepair(Main a){this.a=a;}
-    static boolean missing(Media m){return !m.video&&m.inferredDate&&!m.meta.has("date");}
+    static boolean missing(Media m){return !m.video&&!m.trashed&&m.captureDate()==null;}
+    // 缺时间仍可在智能相册中查到，只有能复核原件的照片才进入修复清单。
+    // 已读过的文件以真实格式为准；首轮扫描尚未完成时，按系统 MIME 初筛，保存前再读原件。
+    static boolean candidate(Media m){
+        if(!missing(m))return false;
+        boolean scanned=m.str("stamp").equals(Metadata.stamp(m,true))||m.str("stamp").equals(Metadata.stamp(m,false));
+        return Media.supportedPhotoType(scanned?m.str("imageMime"):m.mime);
+    }
     static Long nameTime(Media m,long now){
         Matcher match=CAMERA.matcher(Objects.toString(m.name,""));if(!match.matches())return null;
         try{
@@ -32,7 +39,7 @@ final class TimeRepair {
     static Long referenceTime(Media m){
         // 不用拾光用户手填时间作“原片证据”，也不从保存时间生成建议。
         if(m.video||m.trashed||Metadata.localChanges(m).has("date"))return null;
-        return m.meta.has("date")?Long.valueOf(m.meta.optLong("date")):m.inferredDate?null:Long.valueOf(m.time);
+        return m.captureDate();
     }
     private static long gap(Media x,Media y){return x.added>0&&y.added>0?Math.abs(x.added-y.added):Long.MAX_VALUE;}
     static List<Media> references(List<Media> library,Media target){
@@ -50,11 +57,16 @@ final class TimeRepair {
         return new ArrayList<>(choices.subList(0,Math.min(choices.size(),12)));
     }
     void open(){
-        List<Media> candidates=new ArrayList<>();
-        for(Media m:a.library)if(missing(m))candidates.add(m);
+        List<Media> candidates=new ArrayList<>();int unsupported=0;
+        for(Media m:a.library)if(missing(m)){
+            if(candidate(m))candidates.add(m);else unsupported++;
+        }
         candidates.sort(Comparator.<Media>comparingInt(m->SmartAlbums.wechat(m)?0:1).thenComparing(Comparator.comparingLong((Media m)->m.added).reversed()));
-        if(candidates.isEmpty()){a.showText("智能时间修复","当前图库没有明确缺少拍摄时间的照片。已有拍摄时间或本机手动日期的照片不会被列入。");return;}
-        new AlertDialog.Builder(a).setTitle("缺少拍摄时间 · "+candidates.size()+" 张")
+        if(candidates.isEmpty()){
+            a.showText("智能时间修复",unsupported==0?"当前图库没有明确缺少拍摄时间的照片。已有拍摄时间或本机手动日期的照片不会被列入。":
+                    unsupported+" 张照片缺少时间，但无法复核原件格式。智能修复支持 JPEG、PNG 和 WebP。其他格式可在「编辑信息」中选择「仅保存在拾光内」。");return;
+        }
+        new AlertDialog.Builder(a).setTitle("缺少拍摄时间 · "+candidates.size()+" 张"+(unsupported==0?"":"\n另有 "+unsupported+" 张格式无法复核，未列入"))
                 .setAdapter(rows(candidates,false),(d,i)->suggest(candidates.get(i)))
                 .setNeutralButton("批量补齐…",(d,i)->batch(candidates)).setNegativeButton("关闭",null).show();
     }

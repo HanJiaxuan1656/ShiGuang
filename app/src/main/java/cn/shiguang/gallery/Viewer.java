@@ -216,7 +216,10 @@ final class Viewer {
     }
     void resync(Media item){
         long[] time={0};
-        a.work("读取原图拍摄时间…",()->time[0]=PhotoDates.fileCapture(a,item),()->{
+        a.work("读取原图拍摄时间…",()->{
+            Metadata.requireSource(a,item,item.size);
+            time[0]=PhotoDates.fileCapture(a,item);
+        },()->{
             long expected=time[0];
             Ui.Sheet s=a.new Sheet("重新同步日期");
             s.box.addView(a.body("原图拍摄时间为 "+PhotoDates.format(expected)+"。以下操作均保留图片内容和拍摄时间。"));
@@ -232,6 +235,9 @@ final class Viewer {
             PhotoDates[] result=new PhotoDates[1];Long[] modified={null};
             a.work("正在刷新系统媒体库…",()->{
                 if(PhotoDates.fileCapture(a,item)!=expected)throw new IOException("原图拍摄时间已变化，请重新打开照片。");
+                // 授权期间 URI 可能被复用。相同的 EXIF 时间不能证明是同一张照片，
+                // 读取完原图后再次核对记录身份和发布状态，再交给系统扫描或修改文件时间。
+                Metadata.requireSource(a,item,item.size);
                 if(mode==RefreshMode.NOW)modified[0]=System.currentTimeMillis();
                 if(mode==RefreshMode.CAPTURE)modified[0]=expected;
                 result[0]=PhotoDates.sync(a,item.uri,item.meta.optString("imageMime",item.mime),expected,modified[0]);

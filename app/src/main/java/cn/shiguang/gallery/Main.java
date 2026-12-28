@@ -105,7 +105,7 @@ public class Main extends Ui {
     private boolean watching,foreground,refreshDue,metadataDue;
     private volatile int libraryQuery;
     private Uri changedItem;
-    private boolean fullRefresh,reading,retryMetadata;
+    private boolean fullRefresh,reading,readingFromDb,retryMetadata;
     private final ContentObserver changes=new ContentObserver(ui){
         @Override public void onChange(boolean self){onChange(self,(Uri)null,0);}
         @Override public void onChange(boolean self,Uri uri,int flags){
@@ -212,9 +212,12 @@ public class Main extends Ui {
     void load(){load(false);}
     private void load(boolean automatic){
         if(!access()){render();return;}
+        // 恢复、撤销和补时间只修改本机数据库，系统媒体清单可能完全不变。不能让自动刷新
+        // 用旧对象取代正在进行的数据库重读；把媒体通知留到新清单生效后再核对。
+        if(automatic&&reading&&readingFromDb){refreshDue=true;fullRefresh=true;return;}
         // 较新的请求会作废前一个请求。两者有重叠时必须全量核对，否则可能漏掉前一次通知。
         Uri single=automatic&&!fullRefresh&&!reading?changedItem:null;
-        reading=true;changedItem=null;fullRefresh=false;
+        reading=true;readingFromDb=!automatic;changedItem=null;fullRefresh=false;
         int request=++libraryQuery,started=epoch;
         // 手动重读（包括编辑后、授权变更后）始终以数据库为准；自动刷新只装载差量。
         List<Media> previous=automatic&&loaded?new ArrayList<>(library):null;
@@ -274,7 +277,7 @@ public class Main extends Ui {
                     org.json.JSONObject q=Metadata.scan(this,m,full);
                     if(token!=epoch)return;
                     // 大图库首次扫描可能与本机编辑交错。若字段已经更新就放弃过期的读取结果。
-                    if(db.saveScan(m,before,q))updates++;
+                    if(db.saveScan(m,before,q)||m.meta!=before)updates++;
                 }catch(Exception ignored){}
             }
             if(updates>0)ui.post(()->{
@@ -846,13 +849,17 @@ public class Main extends Ui {
         if(cancel!=null)dlg.setButton(DialogInterface.BUTTON_NEGATIVE,"停止",(dialog,i)->cancel.run());
         dlg.show();
         io.execute(()->{
-            String error="";
-            try{job.go();}catch(Throwable e){error=e.getMessage()==null?"操作失败，请检查权限和可用空间":e.getMessage();}
+            // 只有正常返回才允许继续。部分媒体提供程序抛出的异常没有内容，不能把空消息当作成功。
+            String error=null;
+            try{job.go();}catch(Throwable e){
+                error=e.getMessage();
+                if(error==null||error.trim().isEmpty())error="操作失败，请检查权限和可用空间";
+            }
             changingFiles=false;
             final String message=error;
             ui.post(()->{
                 busy=false;if(isDestroyed())return;
-                dlg.dismiss();if(message.isEmpty())next.run();else showText("操作未完成",message);
+                dlg.dismiss();if(message==null)next.run();else showText("操作未完成",message);
             });
         });
     }
@@ -903,7 +910,7 @@ public class Main extends Ui {
             viewer=null;showing=false;selected.clear();images.evictAll();
             if(keys.isEmpty()){recentlyDeleted();return;}
             work("正在核对删除结果…",()->{
-                Set<String> deleted=Media.confirmDeleted(this,keys);
+                Set<String> deleted=trashIndex.confirmPermanent(keys);
                 if(!deleted.isEmpty()){
                     try{
                         db.removePermanently(deleted);
@@ -1000,19 +1007,12 @@ public class Main extends Ui {
     }
     void requestDeletion(List<Media> items){
         if(!inTrash||items.isEmpty()||Build.VERSION.SDK_INT<30)return;
-        // A different gallery may have restored a selection while this screen was open.
+        List<Media> targets=new ArrayList<>(items);
         Set<String> keys=new LinkedHashSet<>();
         ArrayList<Uri> uris=new ArrayList<>();
         work("正在核对回收站…",()->{
-            Map<String,Media> current=new HashMap<>();
-            for(Media m:Media.list(this,true))current.put(m.key,m);
-            for(Media target:items){
-                Media item=current.get(target.key);
-                if(!target.trashed||item==null||!item.uri.equals(target.uri)||item.expires!=target.expires
-                        ||!item.stamp().equals(target.stamp())||!keys.add(item.key))
-                    throw new IOException("回收站内容已变化，请重新打开最近删除并选择。");
-                uris.add(item.uri);
-            }
+            Media.requireCurrent(this,targets,true);
+            for(Media m:targets){keys.add(m.key);uris.add(m.uri);}
         },()->{
             if(!inTrash)return;
             try{
@@ -1034,22 +1034,29 @@ public class Main extends Ui {
         }
         edit.apply();
     }
-    void trash(List<Media> items){
+    void trash(List<Media> items){trash(items,null,()->{});}
+    void trash(List<Media> items,List<Media> group,Runnable proceed){
         if(items.isEmpty())return;
         if(Build.VERSION.SDK_INT<30){toast("回收站需要 Android 11 或更高版本");return;}
-        ArrayList<Uri> uris=new ArrayList<>();Set<String> keys=new HashSet<>();
-        for(Media m:items){
-            if(m.trashed!=inTrash)return;
-            uris.add(m.uri);keys.add(m.key);
-        }
-        try{
-            PendingIntent action=MediaStore.createTrashRequest(getContentResolver(),uris,!inTrash);
-            p.edit().putStringSet("trashRequest",keys).apply();
-            startIntentSenderForResult(action.getIntentSender(),inTrash?47:45,null,0,0,0);
-        }catch(Exception ex){
-            p.edit().remove("trashRequest").apply();
-            toast("系统未能处理请求，请尝试分批选择或用系统图库操作");
-        }
+        boolean restore=inTrash;
+        List<Media> targets=new ArrayList<>(items);
+        // 清理和对比选片还要复核保留项，避免它已经被其他图库移走后再移除最后一份。
+        List<Media> check=group==null?targets:new ArrayList<>(group);
+        if(group!=null&&(restore||!new HashSet<>(check).containsAll(targets)))return;
+        work("正在核对所选文件…",()->Media.requireCurrent(this,check,restore),()->{
+            if(restore!=inTrash)return;
+            ArrayList<Uri> uris=new ArrayList<>();Set<String> keys=new HashSet<>();
+            for(Media m:targets){uris.add(m.uri);keys.add(m.key);}
+            try{
+                PendingIntent action=MediaStore.createTrashRequest(getContentResolver(),uris,!restore);
+                p.edit().putStringSet("trashRequest",keys).apply();
+                startIntentSenderForResult(action.getIntentSender(),restore?47:45,null,0,0,0);
+            }catch(RuntimeException|IntentSender.SendIntentException ex){
+                p.edit().remove("trashRequest").apply();
+                toast("系统未能处理请求，请尝试分批选择或用系统图库操作");return;
+            }
+            proceed.run();
+        });
     }
     void recentlyDeleted(){
         tab=1;inTrash=true;trashItems=null;trashError=null;scrollRow=scrollY=0;hits.clear();render();
@@ -1084,17 +1091,30 @@ public class Main extends Ui {
         else buildGrid(false);
     }
     void share(List<Media> items){
+        List<Media> targets=new ArrayList<>(items);
         Sheet s=new Sheet("分享 "+items.size()+" 项");
         s.box.addView(body("清理后只分享临时副本。图片转为静态 JPEG，最长边 5120 像素。视频仅保留音视频轨道。画面、声音和可见水印仍会保留。"));
         s.option("select","清除信息后分享","移除标签、GPS、设备等大部分元数据",()->{
             ArrayList<Uri> uris=new ArrayList<>();
-            work("准备分享副本…",()->{for(Media m:items)uris.add(ShareFiles.clean(this,m));},()->send(uris));
+            work("准备分享副本…",()->{
+                Media.requireCurrent(this,targets,false);
+                for(Media m:targets)uris.add(ShareFiles.clean(this,m));
+                // 批量转码耗时较长，期间若换了原件，不交付这批来源已无法确认的副本。
+                Media.requireCurrent(this,targets,false);
+            },()->send(uris));
         });
         s.option("share","分享原件","可能包含位置、姓名等敏感信息",()->{
-            ArrayList<Uri> uris=new ArrayList<>();for(Media m:items)uris.add(m.uri);send(uris);
+            ArrayList<Uri> uris=new ArrayList<>();for(Media m:targets)uris.add(m.uri);
+            work("正在核对分享原件…",()->Media.requireCurrent(this,targets,false),()->send(uris));
         });s.open();
     }
     void send(ArrayList<Uri> uris){
+        if(uris.isEmpty())return;
+        try{startActivity(Intent.createChooser(shareIntent(uris),"分享至"));}
+        catch(SecurityException denied){toast("分享权限已变化，请刷新后重新选择");}
+        catch(RuntimeException unavailable){toast("无法分享，请检查文件和接收应用");}
+    }
+    private Intent shareIntent(ArrayList<Uri> uris){
         boolean many=uris.size()>1;
         Intent intent=new Intent(many?Intent.ACTION_SEND_MULTIPLE:Intent.ACTION_SEND);
         String kind=getContentResolver().getType(uris.get(0));
@@ -1102,6 +1122,6 @@ public class Main extends Ui {
         for(int i=1;i<uris.size();i++){clips.addItem(new ClipData.Item(uris.get(i)));if(!Objects.equals(kind,getContentResolver().getType(uris.get(i))))kind="*/*";}
         intent.setType(kind==null?"*/*":kind);intent.setClipData(clips);intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         if(many)intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM,uris);else intent.putExtra(Intent.EXTRA_STREAM,uris.get(0));
-        try{startActivity(Intent.createChooser(intent,"分享至"));}catch(Exception e){toast("没有找到支持分享的应用");}
+        return intent;
     }
 }

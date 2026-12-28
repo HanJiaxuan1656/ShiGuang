@@ -34,7 +34,8 @@ public class BatchDateTest {
         int delayed;
         // 789 仅指本次另存的新行，和原片使用不同文件；发布失败只能清理该行。
         final Uri copyUri=Uri.parse("content://media/external_primary/images/media/789");
-        boolean rejectPublication,pending,cleaned;
+        boolean rejectPublication,pending,cleaned,damageCopy;
+        Runnable onOriginalWrite;
         String copyMime,copyName;
         @Override public Uri insert(Uri uri,ContentValues values){
             assertTrue(photos.containsKey(789L));assertEquals(1,(int)values.getAsInteger("is_pending"));
@@ -66,8 +67,14 @@ public class BatchDateTest {
             if(mode.contains("w")){
                 attempts.put(id,attempts.getOrDefault(id,0)+1);
                 if(denyWrites.contains(id))throw new SecurityException("write denied");
+                if(id!=789L&&onOriginalWrite!=null){Runnable action=onOriginalWrite;onOriginalWrite=null;action.run();}
             }else if(attempts.containsKey(id)&&failReadback.remove(id)){
                 throw new FileNotFoundException("readback unavailable");
+            }else if(id==789L&&damageCopy&&pending){
+                // 模拟提供者正常关闭写入流，但回读时文件有一个字节出错，长度未变。
+                try(RandomAccessFile file=new RandomAccessFile(at(uri),"rw")){
+                    int first=file.readUnsignedByte();file.seek(0);file.writeByte(first^1);damageCopy=false;
+                }catch(IOException failure){throw new AssertionError(failure);}
             }
             return ParcelFileDescriptor.open(at(uri),ParcelFileDescriptor.parseMode(mode));
         }
@@ -123,6 +130,49 @@ public class BatchDateTest {
             items.add(m);
         }
     }
+    private AlertDialog referenceDialog(Editor editor,int position){
+        main.library=new ArrayList<>(items);editor.form();editor.reference();
+        AlertDialog list=ShadowAlertDialog.getLatestAlertDialog();android.widget.ListView v=list.getListView();
+        v.performItemClick(v.getAdapter().getView(position,null,v),position,position);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        AlertDialog copy=ShadowAlertDialog.getLatestAlertDialog();assertNotSame(list,copy);return copy;
+    }
+    @Test public void undatedReferenceCanCopyTagsButNeverTheImportDate()throws Exception{
+        select(2);Media target=items.get(0),ref=items.get(1);long initial=target.date();
+        ExifInterface exif=new ExifInterface(files.get(1));
+        for(String key:Arrays.asList(ExifInterface.TAG_DATETIME_ORIGINAL,ExifInterface.TAG_DATETIME_DIGITIZED,
+                ExifInterface.TAG_DATETIME,ExifInterface.TAG_XMP))exif.setAttribute(key,null);
+        exif.saveAttributes();ref.size=files.get(1).length();ref.meta=Metadata.scan(main,ref,true);
+        ref.inferredDate=true;ref.time=ref.added=START+7*86400000L;ref.meta.put("tags","洛阳");
+        assertNull(ref.captureDate());Editor e=new Editor(main,Collections.singletonList(target));
+        AlertDialog pick=referenceDialog(e,1);android.widget.ListView options=pick.getListView();
+        assertEquals(2,options.getCount());assertEquals("标签",options.getItemAtPosition(1));
+        options.performItemClick(options.getAdapter().getView(1,null,options),1,1);
+        pick.getButton(AlertDialog.BUTTON_POSITIVE).performClick();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull(e.day);assertNull(e.hour);assertEquals("洛阳",e.changes().get("tags"));
+        e.preview();choose(AlertDialog.BUTTON_POSITIVE);assertNotNull(main.afterWrite);approve();
+        assertEquals("洛阳",readDisk(files.get(0)).getString("tags"));assertEquals(initial,PhotoDates.fileCapture(main,target));
+    }
+    @Test public void knownReferenceOffersDateAndTimeButLocalDateRequiresOptIn()throws Exception{
+        select(2);Media target=items.get(0),ref=items.get(1);
+        Editor e=new Editor(main,Collections.singletonList(target));AlertDialog pick=referenceDialog(e,1);
+        assertEquals(4,pick.getListView().getCount());assertTrue(pick.getListView().isItemChecked(0));
+        choose(AlertDialog.BUTTON_POSITIVE);assertEquals(ref.captureDate(),e.day);assertNull(e.hour);e.s.d.dismiss();
+        new EditHistory(main,"本机").local(ref,new JSONObject().put("date",START+86400000L));
+        Editor local=new Editor(main,Collections.singletonList(target));pick=referenceDialog(local,1);
+        assertFalse(pick.getListView().isItemChecked(0));choose(AlertDialog.BUTTON_POSITIVE);
+        assertNull(local.day);assertNull(local.hour);local.s.d.dismiss();
+    }
+    @Test public void batchUsesDatesShownBeforeBackgroundScanCompletes()throws Exception{
+        select(3);Editor editor=new Editor(main,items);editor.form();editor.offset=60;editor.step=5;
+        long[] preview=new long[items.size()];
+        for(int i=0;i<items.size();i++)preview[i]=editor.dateFor(items.get(i),i);
+        editor.preview();
+        // 预览已经显示。旧扫描回调此时补入了不同的时间，不能让确认操作悄悄换掉基准。
+        for(Media m:items)m.meta=new JSONObject(m.meta.toString()).put("date",m.date()+7200000L);
+        choose(AlertDialog.BUTTON_POSITIVE);assertNotNull(main.afterWrite);approve();
+        for(int i=0;i<items.size();i++)assertEquals(preview[i],PhotoDates.fileCapture(main,items.get(i)));
+    }
     private long[] save()throws Exception{return save(false);}
     private long[] save(boolean uniform)throws Exception{
         Editor editor=new Editor(main,items);
@@ -142,6 +192,33 @@ public class BatchDateTest {
     private void approve()throws Exception{
         main.onActivityResult(44,Activity.RESULT_OK,null);
         for(int i=0;i<2;i++){main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();}
+    }
+    private void requestCaptureSync()throws Exception{
+        new Viewer(main).resync(items.get(0));
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        GalleryTest.clickSheetOption("按拍摄时间同步");
+        assertNotNull(main.afterWrite);assertEquals(Collections.singletonList(items.get(0).uri),provider.requested);
+    }
+    @Test public void staleViewerDoesNotOfferTheReplacementPhotosCaptureTime()throws Exception{
+        select(1);provider.replaced.add(7L);new Viewer(main).resync(items.get(0));
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+        AlertDialog error=ShadowAlertDialog.getLatestAlertDialog();assertNotNull(error);
+        assertTrue(Shadows.shadowOf(error).getMessage().toString().contains("原件已更换"));
+        assertNull(main.afterWrite);assertTrue(provider.requested.isEmpty());assertEquals(0,provider.refreshes);
+    }
+    @Test public void resyncRejectsReusedUriEvenWhenTheExifCaptureTimeIsIdentical()throws Exception{
+        select(1);File file=files.get(0);long original=file.lastModified();
+        assertNotEquals(START,original);requestCaptureSync();
+        // 系统授权界面打开期间，原地址被同尺寸、同拍摄时间的文件复用，只有记录的添加时间改变。
+        provider.replaced.add(7L);approve();
+        assertEquals(original,file.lastModified());assertEquals(0,provider.refreshes);
+        assertTrue(Shadows.shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getMessage().toString().contains("原件已更换"));
+    }
+    @Test public void resyncStillUpdatesTheConfirmedPhotoWithoutRewritingIt()throws Exception{
+        select(1);File file=files.get(0);String digest=Metadata.hash(new FileInputStream(file));
+        requestCaptureSync();approve();
+        assertEquals(START,file.lastModified());assertEquals(1,provider.refreshes);
+        assertEquals(digest,Metadata.hash(new FileInputStream(file)));
     }
     private void verify(long[] expected)throws Exception{
         for(int i=0;i<items.size();i++){
@@ -341,7 +418,7 @@ public class BatchDateTest {
     @Config(shadows={ImageSource.class,PhotoDateTest.Scanner.class}) @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test public void staticCopyNeverChangesProtectedOriginalOrExportsLocalFields()throws Exception{
         select(1);protect(0,true);File copy=newCopy();String hash=Metadata.hash(new FileInputStream(files.get(0)));
-        assertTrue(write(2,Collections.singletonMap("note","不导出"),false).errors.isEmpty());
+        Editor.Batch local=write(2,Collections.singletonMap("note","不导出"),false);assertTrue(local.errors.isEmpty());
         Editor e=new Editor(main,items);e.form();e.day=START-86400000L;
         Editor.Batch b=e.new Batch(items,Collections.singletonMap("tags","普通副本"),true,false);b.start();
         main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();choose(AlertDialog.BUTTON_NEUTRAL);
@@ -349,6 +426,7 @@ public class BatchDateTest {
         assertFalse(JpegTime.inspect(copy).protectedImage);assertEquals("普通副本",readDisk(copy).getString("tags"));
         assertEquals(b.targets[0],readDisk(copy).getLong("date"));assertNotEquals("不导出",readDisk(copy).optString("note"));
         assertEquals(hash,Metadata.hash(new FileInputStream(files.get(0))));assertFalse(provider.attempts.containsKey(7L));
+        assertEquals(1,EditHistory.undo(main,local.history.batch,items));assertTrue(copy.length()>0);
     }
     @Test public void dateOnlyKeepsLocalFieldsOffDiskAndInTheDatabase()throws Exception{
         select(1);Media m=items.get(0);File file=files.get(0);
@@ -374,6 +452,14 @@ public class BatchDateTest {
         JSONObject disk=readDisk(files.get(0));assertNotEquals("旧版私有",disk.optString("tags"));
         assertNotEquals("旧版地点",disk.optString("place"));assertEquals(result.targets[0],m.date());
         assertEquals("旧版私有",m.tags());assertEquals("旧版地点",m.place());
+    }
+    @Test public void savingCopyDoesNotBlockUndoOrDeleteTheNewFile()throws Exception{
+        select(1);Media original=items.get(0);File copy=newCopy();String old=Metadata.hash(new FileInputStream(files.get(0)));
+        Editor.Batch local=write(2,Collections.singletonMap("note","旅行"),false);assertTrue(local.errors.isEmpty());
+        Editor.Batch duplicate=write(1,Collections.singletonMap("tags","副本"),false);assertTrue(duplicate.errors.isEmpty());
+        assertEquals(0,EditHistory.groups(main).get(0).available);assertEquals(1,EditHistory.groups(main).get(1).available);
+        assertEquals(1,EditHistory.undo(main,local.history.batch,items));assertNotEquals("旅行",original.str("note"));
+        assertEquals("副本",readDisk(copy).getString("tags"));assertEquals(old,Metadata.hash(new FileInputStream(files.get(0))));
     }
     @Test public void copyKeepsLocalDatePrivateAndFailedPublishDoesNotCountAsSuccess()throws Exception{
         select(1);Media m=items.get(0);File original=files.get(0),copy=File.createTempFile("sg-copy-",".jpg");
@@ -415,6 +501,37 @@ public class BatchDateTest {
         String message=Shadows.shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getMessage().toString();
         assertTrue(message,message.contains("原件已写入")&&message.contains("本机记录未更新")&&!message.contains("未保存 1 项"));
         main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+    @Test public void staleOriginalEditStopsBeforeOpeningWriteStream()throws Exception{
+        select(1);Media stale=items.get(0);JSONObject initial=stale.meta;
+        String original=Metadata.hash(new FileInputStream(files.get(0)));
+        new EditHistory(main,"恢复备份").local(stale,new JSONObject().put("tags","保留"));
+        stale.meta=initial; // 旧页面仍持有导入前的快照。
+        Editor.Batch batch=write(0,Collections.singletonMap("note","旧页面"),false);
+        assertTrue(batch.errors.get(0).contains("本机信息已变化"));assertTrue(provider.attempts.isEmpty());
+        assertEquals(original,Metadata.hash(new FileInputStream(files.get(0))));assertFalse(WriteRecovery.pending(main));
+        assertEquals("保留",main.db.allMeta().get(stale.key).getString("tags"));assertEquals(1,EditHistory.groups(main).size());
+    }
+    @Test public void localChangeDuringFileWriteIsKeptAndDoesNotCauseASecondWrite()throws Exception{
+        select(1);Media m=items.get(0),other=new Media();
+        other.key=m.key;other.name=m.name;other.size=m.size;other.version=m.version;other.meta=m.meta;
+        JSONObject latest=new JSONObject().put("tags","后来的标签");
+        provider.onOriginalWrite=()->new EditHistory(main,"恢复备份").local(other,latest);
+        Editor.Batch batch=write(0,Collections.singletonMap("note","原件上的备注"),false);
+        assertTrue(batch.errors.isEmpty());assertTrue(batch.denied.isEmpty());assertEquals(Collections.singleton(0),batch.localFailures);
+        assertEquals(Integer.valueOf(1),provider.attempts.get(7L));assertEquals("原件上的备注",readDisk(files.get(0)).getString("note"));
+        assertEquals("后来的标签",main.db.allMeta().get(m.key).getString("tags"));assertFalse(WriteRecovery.pending(main));
+    }
+    @Test public void corruptOrUnreadablePendingCopyIsNeverPublished()throws Exception{
+        select(1);newCopy();String original=Metadata.hash(new FileInputStream(files.get(0)));
+        for(boolean damaged:new boolean[]{true,false}){
+            provider.damageCopy=damaged;provider.cleaned=false;
+            if(!damaged)provider.failReadback.add(789L);
+            Editor.Batch batch=write(1,Collections.singletonMap("tags","副本"),false);
+            assertTrue(batch.errors.containsKey(0));assertTrue(provider.cleaned);assertTrue(provider.pending);
+            assertTrue(EditHistory.groups(main).isEmpty());assertFalse(provider.attempts.containsKey(7L));
+            assertEquals(original,Metadata.hash(new FileInputStream(files.get(0))));
+        }
     }
     @Test public void copyRejectsSameSizeReplacementBeforePublication()throws Exception{
         select(1);File copy=newCopy();provider.replaced.add(7L);

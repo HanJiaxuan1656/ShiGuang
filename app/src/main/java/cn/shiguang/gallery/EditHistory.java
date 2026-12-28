@@ -10,6 +10,12 @@ import static cn.shiguang.gallery.Media.*;
 
 /** 一次预览确认对应一个批次；补授权和按项兼容保存仍归入原批次。历史不保存原文件。 */
 final class EditHistory {
+    // v0.7.0 已将操作类型按这两个固定值持久化。副本历史仍归入来源照片，
+    // 但不会改动其本机字段，也不应成为永远不能撤销的后续编辑。
+    static final String COPY="另存新文件",STILL_COPY="另存静态图";
+    private static final String CAN_UNDO="h.applied IS NOT NULL AND h.undone=0 AND NOT EXISTS ("+
+            "SELECT 1 FROM edit_history newer WHERE newer.k=h.k AND newer.id>h.id AND newer.undone=0 "+
+            "AND COALESCE(newer.method,'') NOT IN (?,?))";
     final Main a;
     final String batch=UUID.randomUUID().toString(),title;
     final long created=System.currentTimeMillis();
@@ -52,11 +58,14 @@ final class EditHistory {
     void local(Media m,JSONObject next){local(m,next,null);}
     void local(Media m,JSONObject next,JSONObject freshFile){
         synchronized(a.db){
-            JSONObject old=Metadata.localChanges(m);if(same(old,next))return;
-            JSONObject base=freshFile==null?m.meta:freshFile;
-            JSONObject before=Metadata.withLocal(base,old),after=Metadata.withLocal(base,next);
+            JSONObject old=Metadata.localChanges(m),after;
             SQLiteDatabase d=a.db.getWritableDatabase();d.beginTransaction();
             try{
+                JSONObject saved=a.db.checkedSnapshot(m);
+                if(same(old,next))return;
+                JSONObject base=freshFile==null?saved:freshFile;
+                JSONObject before=Metadata.withLocal(base,old);
+                after=Metadata.withLocal(base,next);
                 // 只有信息和撤销快照都成功时才发布内存对象，防止数据库写满后留下不可撤销的半次修改。
                 d.execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,after.toString()});
                 append(d,m,"仅本机",details(before,after),old.toString(),next.toString());
@@ -81,7 +90,9 @@ final class EditHistory {
     }
     static List<Group> groups(Main a){
         List<Group> groups=new ArrayList<>();
-        try(Cursor c=a.db.getReadableDatabase().rawQuery("SELECT batch,created,title,COUNT(*),SUM(CASE WHEN applied IS NOT NULL AND undone=0 THEN 1 ELSE 0 END) FROM edit_history GROUP BY batch ORDER BY MAX(id) DESC",null)){
+        String sql="SELECT batch,created,title,COUNT(*),SUM(CASE WHEN "+CAN_UNDO+" THEN 1 ELSE 0 END) "+
+                "FROM edit_history h GROUP BY batch ORDER BY MAX(id) DESC";
+        try(Cursor c=a.db.getReadableDatabase().rawQuery(sql,new String[]{COPY,STILL_COPY})){
             while(c.moveToNext())groups.add(new Group(c));
         }
         return groups;
@@ -120,11 +131,10 @@ final class EditHistory {
         Map<String,Media> current=new HashMap<>();for(Media m:library)current.put(m.key,m);
         SQLiteDatabase d=a.db.getWritableDatabase();int count=0;
         // 不能越过尚未撤销的新修改。即使两次输入恰好相同，也只允许从后向前撤销。
-        String sql="SELECT id,k,stamp,name,prior,applied FROM edit_history h WHERE batch=? AND applied IS NOT NULL AND undone=0 "+
-                "AND NOT EXISTS (SELECT 1 FROM edit_history newer WHERE newer.k=h.k AND newer.id>h.id AND newer.undone=0) ORDER BY id";
+        String sql="SELECT id FROM edit_history h WHERE batch=? AND "+CAN_UNDO+" ORDER BY id";
         // 先固定待处理 ID。写 undone 时会改变查询集合，不能一边写一边让游标重新填窗导致跳项。
         List<String> rows=new ArrayList<>();
-        try(Cursor c=d.rawQuery(sql,new String[]{batch})){while(c.moveToNext())rows.add(c.getString(0));}
+        try(Cursor c=d.rawQuery(sql,new String[]{batch,COPY,STILL_COPY})){while(c.moveToNext())rows.add(c.getString(0));}
         for(String id:rows)try{
             Media m;JSONObject applied,prior;
             try(Cursor c=d.rawQuery("SELECT k,stamp,name,prior,applied FROM edit_history WHERE id=? AND undone=0",new String[]{id})){

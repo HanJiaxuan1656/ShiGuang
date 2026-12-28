@@ -124,10 +124,119 @@ public class OrganizerTest {
         assertTrue(a.p.contains("smart:微信"));assertEquals(0,p.writes);assertArrayEquals(content,Files.readAllBytes(bytes.get(moved).toPath()));
         assertEquals(0,backup.restore(plan,Arrays.asList(sameName,moved)).edited);
     }
+    @Test public void restoreCannotAddFieldsOrSettingsExcludedByThePreview()throws Exception{
+        byte[] content=sample();Media source=add("old.jpg",content),target=add("new.jpg",content);
+        new EditHistory(a,"旧手机").local(source,edits("tags","备份标签").put("note","允许恢复的备注"));
+        a.p.edit().putString("tagGroup:旅行","备份分组").apply();LibraryBackup backup=new LibraryBackup(a);
+        LibraryBackup.Data data=decode(backup.export(Collections.singletonList(source)).json);
+        a.p.edit().putString("tagGroup:旅行","本机分组").apply();
+        EditHistory local=new EditHistory(a,"新手机");local.local(target,edits("tags","本机标签"));
+        LibraryBackup.Plan preview=backup.plan(data,Collections.singletonList(target));assertEquals(2,preview.conflicts);
+        // 确认前在另一张清单里撤销了标签、移除了分组。预览没有授权恢复这两个值。
+        assertEquals(1,EditHistory.undo(a,local.batch,Media.list(a)));a.p.edit().remove("tagGroup:旅行").apply();
+        List<Media> fresh=Media.list(a);fresh.removeIf(m->!m.key.equals(target.key));
+        assertEquals(1,backup.restore(preview,fresh).edited);JSONObject saved=Metadata.localChanges(fresh.get(0));
+        assertEquals("允许恢复的备注",saved.getString("note"));assertFalse(saved.has("tags"));
+        assertFalse(a.p.contains("tagGroup:旅行"));assertEquals(0,p.writes);
+    }
+    @Test public void cleanupDoesNotCallMatchingPartialStreamsExactDuplicates()throws Exception{
+        Media first=add("first.mp4",new byte[]{1,2,3}),second=add("second.mp4",new byte[]{1,2,3});
+        // 模拟两条宣称 1000 字节的记录都只返回相同的 3 字节文件头，不触发图片解码。
+        for(Media item:a.library){item.video=true;item.size=1000;item.mime="video/mp4";}
+        Cleanup scan=new Cleanup(a);scan.original=true;scan.scan(new ProgressDialog(a));
+        assertTrue(scan.exact.isEmpty());assertEquals(2,scan.skipped);
+        first.size=second.size=3;Cleanup complete=new Cleanup(a);complete.original=true;complete.scan(new ProgressDialog(a));
+        assertEquals(1,complete.exact.size());assertEquals(Arrays.asList(first,second),complete.exact.get(0));
+    }
     private void settle()throws Exception{
         for(int i=0;i<2;i++){
             a.io.submit(()->{}).get(5,TimeUnit.SECONDS);Shadows.shadowOf(Looper.getMainLooper()).idle();
         }
+    }
+    // 用闩锁模拟首轮扫描前面还有其他照片。先完成另一份清单的编辑，再放行旧清单，
+    // 最后才让界面处理完成回调和重载；不依赖线程调度速度或 sleep 碰运气。
+    private void finishOldScanAfter(Main.Job change)throws Exception{
+        CountDownLatch resume=new CountDownLatch(1);
+        Future<Boolean> gate=a.scan.submit(()->resume.await(15,TimeUnit.SECONDS));
+        try{
+            a.load();settle();assertEquals(1,a.library.size());assertFalse(a.library.get(0).meta.has("stamp"));
+            a.work("核对中",change,a::load);a.io.submit(()->{}).get(5,TimeUnit.SECONDS);
+        }finally{resume.countDown();}
+        assertTrue(gate.get(5,TimeUnit.SECONDS));
+        for(int i=0;i<2;i++){a.scan.submit(()->{}).get(5,TimeUnit.SECONDS);settle();}
+        assertEquals(0,p.writes);
+    }
+    @Test public void delayedFirstScanDoesNotEraseRestoredTags()throws Exception{
+        Media m=add("restored.jpg",sample());new EditHistory(a,"旧手机").local(m,edits("tags","洛阳旅拍"));
+        LibraryBackup b=new LibraryBackup(a);LibraryBackup.Data data=decode(b.export(a.library).json);
+        a.db.getWritableDatabase().delete("info",null,null);a.db.getWritableDatabase().delete("edit_history",null,null);
+        LibraryBackup.Plan plan=b.plan(data,Media.list(a));int[] count={0};
+        finishOldScanAfter(()->count[0]=b.restore(plan,Media.list(a)).edited);
+        assertEquals(1,count[0]);assertEquals("洛阳旅拍",Media.list(a).get(0).tags());
+        assertEquals("洛阳旅拍",a.library.get(0).tags());assertEquals(1,EditHistory.groups(a).get(0).available);
+    }
+    @Test public void automaticRefreshCannotCancelPendingDatabaseReload()throws Exception{
+        Media m=add("same.jpg",sample());m.meta=Metadata.scan(a,m,true);a.db.save(m);
+        Media fresh=Media.list(a).get(0);new EditHistory(a,"恢复").local(fresh,edits("tags","恢复的标签"));
+        // 数据库已变，但系统 ID、大小和修改时间都没变。回到前台不能跳过手动重读。
+        a.load();a.onResume();
+        try{settle();assertEquals("恢复的标签",a.library.get(0).tags());}
+        finally{a.onPause();}
+    }
+    @Test public void delayedRescanDoesNotResurrectUndoneTags()throws Exception{
+        Media m=add("holiday.jpg",sample());EditHistory h=new EditHistory(a,"本机");h.local(m,edits("tags","待撤销"));
+        int[] count={0};finishOldScanAfter(()->count[0]=EditHistory.undo(a,h.batch,Media.list(a)));
+        assertEquals(1,count[0]);assertEquals(0,EditHistory.groups(a).get(0).available);
+        assertNotEquals("待撤销",Media.list(a).get(0).tags());assertFalse(Metadata.localChanges(a.library.get(0)).has("tags"));
+    }
+    @Test public void delayedFirstScanDoesNotUndoDateRepair()throws Exception{
+        Media m=add("wx.jpg",sample());File f=bytes.get(m);ExifInterface exif=new ExifInterface(f);
+        for(String key:Arrays.asList(ExifInterface.TAG_DATETIME_ORIGINAL,ExifInterface.TAG_DATETIME_DIGITIZED,
+                ExifInterface.TAG_DATETIME,ExifInterface.TAG_XMP))exif.setAttribute(key,null);
+        exif.saveAttributes();m.size=f.length();long target=1715504889000L;int[] count={0};
+        finishOldScanAfter(()->count[0]=new TimeRepair(a).apply(Collections.singletonMap(m,target),Media.list(a)));
+        assertEquals(1,count[0]);assertEquals(target,Media.list(a).get(0).date());assertEquals(target,a.library.get(0).date());
+        assertEquals(1,EditHistory.undo(a,EditHistory.groups(a).get(0).id,Media.list(a)));
+        assertTrue(TimeRepair.missing(Media.list(a).get(0)));
+    }
+    @Test public void scanAcceptsNormalizedLegacySnapshotButNotNewerEdits()throws Exception{
+        Media source=add("legacy.jpg",sample());
+        source.meta=edits("local",true).put("stamp","旧版").put("date",source.added).put("tags","旧版标签");a.db.save(source);
+        Media first=Media.list(a).get(0),stale=Media.list(a).get(0);
+        assertFalse(first.meta.has("date"));assertFalse(first.meta.has("stamp"));
+        assertTrue(a.db.saveScan(first,first.meta,Metadata.scan(a,first,true)));
+        assertEquals("旧版标签",Metadata.localChanges(Media.list(a).get(0)).getString("tags"));
+        new EditHistory(a,"新增标签").local(first,edits("tags","新标签"));
+        assertFalse(a.db.saveScan(stale,stale.meta,Metadata.scan(a,stale,true)));
+        assertEquals("新标签",Media.list(a).get(0).tags());assertEquals("新标签",stale.tags());
+    }
+    @Test public void oldEditorCannotEraseNewerLocalChangesOrBlockTheirUndo()throws Exception{
+        add("holiday.jpg",sample());Media stale=Media.list(a).get(0),fresh=Media.list(a).get(0);
+        EditHistory latest=new EditHistory(a,"恢复备份");latest.local(fresh,edits("tags","新手机上的标签"));
+        // 旧页面和恢复流程使用不同的 Media 对象，两张快照仍指向同一个媒体键。
+        Editor editor=new Editor(a,Collections.singletonList(stale));editor.save=2;
+        Editor.Batch batch=editor.new Batch(editor.items,Collections.singletonMap("note","旧页的备注"),false,false);
+        batch.write(0,true);
+        assertEquals("新手机上的标签",Media.list(a).get(0).tags());assertTrue(batch.errors.containsKey(0));
+        assertEquals(1,EditHistory.groups(a).size());assertEquals(1,EditHistory.undo(a,latest.batch,Media.list(a)));
+        assertEquals(0,p.writes);
+    }
+    @Test public void oldEditorCannotReinstateAnUndo()throws Exception{
+        Media m=add("holiday.jpg",sample());EditHistory edit=new EditHistory(a,"修改标签");edit.local(m,edits("tags","应撤销"));
+        Media stale=Media.list(a).get(0);assertEquals(1,EditHistory.undo(a,edit.batch,Media.list(a)));
+        Editor editor=new Editor(a,Collections.singletonList(stale));editor.save=2;
+        Editor.Batch batch=editor.new Batch(editor.items,Collections.singletonMap("note","旧备注"),false,false);
+        batch.write(0,true);assertTrue(batch.errors.containsKey(0));
+        assertEquals(0,Metadata.localChanges(Media.list(a).get(0)).length());assertEquals(1,EditHistory.groups(a).size());
+    }
+    @Test public void scanCompletingOnAnotherListIsNotALocalEditConflict()throws Exception{
+        add("holiday.jpg",sample());Media editor=Media.list(a).get(0),scan=Media.list(a).get(0);
+        JSONObject file=Metadata.scan(a,scan,true).put("title","原片标题");
+        assertTrue(a.db.saveRead(scan,scan.meta,file));
+        new EditHistory(a,"添加标签").local(editor,edits("tags","本机标签"));
+        Media result=Media.list(a).get(0);assertEquals("原片标题",result.str("title"));
+        assertEquals("本机标签",result.tags());assertFalse(Metadata.localChanges(result).has("title"));
+        assertEquals(1,EditHistory.groups(a).size());assertEquals(0,p.writes);
     }
     @Test public void documentPickerRoundTripWaitsForExplicitConfirmation()throws Exception{
         Media m=add("saf.jpg",sample());a.p.edit().putBoolean("fav:"+m.key,true).apply();
@@ -176,8 +285,10 @@ public class OrganizerTest {
         Media m=add("IMG_0.jpg",sample());a.db.save(m);String original=Metadata.readFile(a,m,true).optString("tags");
         EditHistory first=new EditHistory(a,"第一次");first.local(m,edits("tags","第一次"));
         EditHistory second=new EditHistory(a,"第二次");second.local(m,edits("tags","第二次"));
+        assertEquals(0,EditHistory.groups(a).get(1).available);
         assertEquals(0,EditHistory.undo(a,first.batch,a.library));assertEquals("第二次",m.tags());
         assertEquals(1,EditHistory.undo(a,second.batch,a.library));assertEquals("第一次",m.tags());
+        assertEquals(1,EditHistory.groups(a).get(1).available);
         assertEquals(1,EditHistory.undo(a,first.batch,a.library));assertEquals(original,m.tags());assertEquals(0,Metadata.localChanges(m).length());
         assertEquals(0,EditHistory.undo(a,first.batch,a.library));assertEquals(0,p.writes);
     }
@@ -224,6 +335,19 @@ public class OrganizerTest {
         assertEquals(named.longValue(),missing.date());assertFalse(TimeRepair.missing(missing));
         assertEquals(0,new TimeRepair(a).apply(edits,a.library));assertEquals(0,p.writes);
         assertEquals(1,EditHistory.undo(a,EditHistory.groups(a).get(0).id,a.library));assertTrue(TimeRepair.missing(missing));
+    }
+    @Test public void unsupportedPhotosStayInMissingAlbumButNotInRepairSelection()throws Exception{
+        Media gif=add("wx.gif",Base64.getDecoder().decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="));gif.mime="image/gif";
+        assertTrue(TimeRepair.missing(gif));assertFalse(TimeRepair.candidate(gif));
+        TimeRepair repair=new TimeRepair(a);repair.open();
+        AlertDialog msg=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(Shadows.shadowOf(msg).getMessage().toString().contains("仅保存在拾光内"));msg.dismiss();
+        Media photo=add("wx.jpg",sample());assertTrue(TimeRepair.candidate(photo));repair.open();
+        AlertDialog list=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        assertEquals(1,list.getListView().getCount());assertSame(photo,list.getListView().getItemAtPosition(0));list.dismiss();
+        // 媒体库把其他格式报成 JPEG 时，优先相信已完成的文件探测结果。
+        gif.mime="image/jpeg";gif.meta.put("stamp",Metadata.stamp(gif,true));assertFalse(TimeRepair.candidate(gif));
+        assertEquals(0,p.writes);
     }
     @Test public void suggestionsOnlyUseReferenceEvidenceNotLocalDateOrAddedFallback()throws Exception{
         Media target=add("wx.jpg",sample()),ref=add("ref.jpg",sample()),local=add("local.jpg",sample());
