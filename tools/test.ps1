@@ -1,4 +1,4 @@
-param([string]$Kit="$env:LOCALAPPDATA\ShiGuangDev",[string]$Compile,[switch]$Evaluate,[switch]$Gallery)
+param([string]$Kit="$env:LOCALAPPDATA\ShiGuangDev",[string]$Compile,[switch]$Evaluate,[switch]$Gallery,[string]$RetrievalFixture='out\retrieval.eval')
 $ErrorActionPreference='Stop'
 Set-Location (Split-Path $PSScriptRoot)
 if(!$Compile){$Compile=Join-Path $Kit 'compile'}
@@ -21,10 +21,10 @@ if($Gallery){
     $tests+='cn.shiguang.gallery.GalleryEval'
 }
 if($Evaluate){
-    if(!(Test-Path 'out\retrieval.eval')){throw 'Run tools/prepare_retrieval_eval.py first'}
+    if(!(Test-Path -LiteralPath $RetrievalFixture -PathType Leaf)){throw 'Run tools/prepare_retrieval_eval.py first'}
     $tests+='cn.shiguang.gallery.RetrievalEval'
 }
 & "$java\javac.exe" '-J-Duser.language=en' -proc:none -encoding UTF-8 -cp "$Kit\sdk\platforms\android-35\android.jar;$cp" -d $test tools\FeaturesTest.java tools\GalleryTest.java tools\PhotoDateTest.java tools\BatchDateTest.java tools\GalleryAuditTest.java tools\RefreshMeasure.java tools\RetrievalEval.java tools\GalleryEval.java
 if($LASTEXITCODE){throw 'test compile failed'}
-& "$java\java.exe" -Xmx3g '--add-opens=java.base/java.io=ALL-UNNAMED' '-Dfile.encoding=UTF-8' '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' '-Drobolectric.offline=true' "-Drobolectric.dependency.dir=$Kit\testing" "-Dsample=$Kit\sample.jpg" @dateFixtures -cp $cp org.junit.runner.JUnitCore @tests
+& "$java\java.exe" -Xmx3g '--add-opens=java.base/java.io=ALL-UNNAMED' '-Dfile.encoding=UTF-8' '-Dstdout.encoding=UTF-8' '-Dstderr.encoding=UTF-8' '-Drobolectric.offline=true' "-Drobolectric.dependency.dir=$Kit\testing" "-Dsample=$Kit\sample.jpg" "-Dretrieval.fixture=$RetrievalFixture" @dateFixtures -cp $cp org.junit.runner.JUnitCore @tests
 if($LASTEXITCODE){throw 'tests failed'}

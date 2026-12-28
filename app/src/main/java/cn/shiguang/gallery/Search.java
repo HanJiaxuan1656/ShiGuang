@@ -16,6 +16,26 @@ final class Search {
     }
     String hint="";
     private Query parsed;
+    private final Set<Media> screenshots=new HashSet<>();
+    int relatedScreenshots;
+    // 与检索共用后台线程。目录、文件名和标签只判断一次，切换筛选不在 UI 线程重新做文本归一化。
+    void classifyScreenshots(){
+        screenshots.clear();relatedScreenshots=0;
+        if(parsed!=null&&parsed.filters.onlyScreenshots())return;
+        for(Media m:matches.keySet()){
+            if(superseded())return;
+            if(SearchFilters.screenshot(m))screenshots.add(m);
+        }
+        for(Media m:related.keySet()){
+            if(superseded())return;
+            if(SearchFilters.screenshot(m)){screenshots.add(m);relatedScreenshots++;}
+        }
+    }
+    int screenshotCount(){return screenshots.size();}
+    boolean isScreenshot(Media item){return screenshots.contains(item);}
+    boolean filtersFavorites(){
+        return parsed!=null&&(parsed.filters.types.contains("收藏")||parsed.filters.natural.exclusions.contains("收藏"));
+    }
     String explanation(Media m){
         Hit h=matches.getOrDefault(m,related.get(m));if(h==null)return "";
         List<String> reasons=new ArrayList<>();
@@ -380,11 +400,15 @@ final class Search {
         List<byte[]> leaders=new ArrayList<>();
         List<Candidate> pool=new ArrayList<>(retained);
         pool.sort((x,y)->Double.compare(y.score,x.score));
-        for(Candidate h:pool){
-            if(negative(h.item)||uncertain.contains(h.item)||h.score<limits.strong-.008)continue;
-            leaders.add(h.vector);if(leaders.size()==8)break;
+        // 只用当前查询的有效候选，不把被用户否定或时间地点待确认的项目当作参考图。
+        List<byte[]> background=new ArrayList<>();
+        if(limits.clustered)for(Candidate h:pool){
+            if(negative(h.item)||uncertain.contains(h.item))continue;
+            background.add(h.vector);
+            if(leaders.size()<VisualRank.Contrast.LEADERS&&h.score>=limits.strong-.008)leaders.add(h.vector);
         }
-        VisualRank.Refine refine=new VisualRank.Refine(limits,leaders);
+        if(superseded())return;
+        VisualRank.Refine refine=new VisualRank.Refine(limits,leaders,background);
         Feedback feedback=new Feedback(votes,best);
         for(Candidate h:best){
             if(superseded())return;
@@ -401,10 +425,15 @@ final class Search {
             }
             double fraction=coverage.getOrDefault(m,0d);
             boolean partial=fraction>0;
-            if(fine>=limits.strong||partial&&fine>=limits.related&&fine+.035*fraction>=limits.strong){
+            // 日常找实物时，截图里的图标或缩略图常恰好相似。仅提高弱截图进入默认区的门槛，
+            // 不影响以图搜图、明确搜截图/文字、标签直接命中和“更多相关”的召回。
+            boolean incidental=!rank.byImage()&&!q.intent.textFirst&&!q.filters.onlyScreenshots()
+                    &&!partial&&fine>=limits.strong&&fine<limits.strong+.012
+                    &&SearchFilters.screenshot(m);
+            if(!incidental&&(fine>=limits.strong||partial&&fine>=limits.related&&fine+.035*fraction>=limits.strong)){
                 String why=partial?"文字和画面":h.local?"局部画面":"画面";
                 hit(m,3+fine+.45*fraction,why,h.ms);
-            }else if(rated+.50*delta>=limits.related)suggest(m,fine,"可能相关",h.ms);
+            }else if(incidental||rated+refine.relatedWeight()*delta>=limits.related)suggest(m,fine,"可能相关",h.ms);
         }
     }
     private boolean negative(Media m){return votes.getOrDefault(m,0)<0;}

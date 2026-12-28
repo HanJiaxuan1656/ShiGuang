@@ -241,14 +241,17 @@ final class Media {
     }
     // 正常覆盖核对实际长度；失败回滚时文件可能已经被截断，只核对记录身份和发布状态。
     boolean matchesRecord(Context ctx,long bytes)throws InterruptedException{
-        if(trashed||Build.VERSION.SDK_INT<30||!MediaStore.AUTHORITY.equals(uri.getAuthority()))return false;
+        if(trashed||uri==null||!MediaStore.AUTHORITY.equals(uri.getAuthority()))return false;
+        // Android 10 允许另存，但还没有 is_trashed 列；仍须核对身份、发布状态与大小。
+        boolean supportsTrash=Build.VERSION.SDK_INT>=30;
         String[] fields={"_id","date_added","_display_name","mime_type","_size","is_pending","is_trashed"};
+        if(!supportsTrash)fields=Arrays.copyOf(fields,6);
         for(int delay:new int[]{0,150,350,650}){
             if(delay>0)Thread.sleep(delay);
             try(Cursor c=ctx.getContentResolver().query(uri,fields,null,null,null)){
                 if(c==null||!c.moveToFirst()||c.isNull(1)||c.getLong(0)!=ContentUris.parseId(uri)
                         ||!key.equals(uri+"#"+c.getLong(1))||!name.equals(c.getString(2))
-                        ||!mime.equals(c.getString(3))||c.isNull(6)||c.getInt(6)!=0)return false;
+                        ||!mime.equals(c.getString(3))||supportsTrash&&(c.isNull(6)||c.getInt(6)!=0))return false;
                 if(!c.isNull(5)&&c.getInt(5)==0&&(bytes<0||!c.isNull(4)&&c.getLong(4)==bytes))return true;
             }catch(RuntimeException unavailable){return false;}
         }

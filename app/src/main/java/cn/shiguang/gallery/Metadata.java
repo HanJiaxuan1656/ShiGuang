@@ -418,16 +418,26 @@ final class Metadata {
             q.remove("motion");
             Media still=new Media();still.mime="image/jpeg";
             prepare(plain,staged,still,q,mode);
+            // 另存不会写原件，但也不能把已经换掉的素材作为用户选中的照片发布。
+            requireSource(c,m,m.size);
             return duplicate(c,still,staged,"拾光","SG_"+m.name);
         }finally{
             plain.delete();if(staged!=null)staged.delete();
         }
+    }
+    private static void requireSource(Context c,Media m,long size)throws Exception{
+        if(!m.matchesRecord(c,size))throw new IOException("文件仍在变化或原件已更换，请刷新后重试");
+    }
+    // 此异常只能出现在原件已通过逐字节回读之后，绝不能再进入覆盖或补授权队列。
+    static final class LocalSaveFailed extends IOException {
+        LocalSaveFailed(RuntimeException cause){super("原件已写入，但本机记录未更新",cause);}
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates)throws Exception{
         return edit(c,m,q,asCopy,dates,Collections.emptySet());
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates,Set<String> changed)throws Exception{
         if(q.optBoolean("local")||q.has("overrides"))throw new IOException("请重新读取原件后再保存");
+        if(!asCopy&&android.os.Build.VERSION.SDK_INT<30)throw new IOException("Android 10 请使用另存新图");
         if(!m.writable())throw new IOException("暂不支持此格式");
         File dir=c.getCacheDir();
         if(dir.getUsableSpace()<m.size*3+67108864L)throw new IOException("空间不足");
@@ -448,12 +458,15 @@ final class Metadata {
                 put(q,"date",target);
             }
             prepare(source,tmp,m,q,dates);
-            if(asCopy)return duplicate(c,m,tmp,"拾光","SG_"+m.name);
+            if(asCopy){
+                requireSource(c,m,source.length());
+                return duplicate(c,m,tmp,"拾光","SG_"+m.name);
+            }
             String savedHash=hash(new FileInputStream(tmp)),originalHash=hash(new FileInputStream(source));
             if(!originalHash.equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");
             WriteRecovery.arm(source,m,originalHash,savedHash);
             // 大小相同也可能是同一地址的新记录。先完成耗时的准备和散列，再紧贴写入操作复核身份。
-            if(!m.matchesRecord(c,source.length()))throw new IOException("文件仍在变化或原件已更换，请刷新后重试");
+            requireSource(c,m,source.length());
             incomplete=true;
             OutputStream stream;
             try{stream=openForWrite(c,m);}catch(WriteDenied denied){incomplete=false;throw denied;}
@@ -471,7 +484,8 @@ final class Metadata {
             JSONObject remaining=localChanges(m);
             for(String key:changed)remaining.remove(key);
             if(dates!=DateWrite.KEEP)remaining.remove("date");
-            q.remove("stamp");m.meta=withLocal(q,remaining);Store.get(c).save(m);
+            q.remove("stamp");m.meta=withLocal(q,remaining);
+            try{Store.get(c).save(m);}catch(RuntimeException failed){throw new LocalSaveFailed(failed);}
             return m.uri;
         }finally{
             if(tmp!=null)tmp.delete();

@@ -61,7 +61,12 @@ final class VisualRank {
                 // 单张特写分数过高时，用第 4 名限制最高分的影响，不挤掉其他正确照片。
                 double peak=Math.min(best-.063,scores[n-4]-.047);
                 double base=clamp(median+gap,.14,.19);
-                if(n>=80&&!clustered)base=Math.max(base,clamp(median+.051,.16,.19));
+                // 少量候选很容易让偶然的最高分显得突出。保留绝对下限，只有明显
+                // 领先次名的单个候选才能略微放宽相对门槛，弱候选仍放在“更多相关”。
+                if(n<80){
+                    double isolated=Math.max(median+.036,scores[n-2]+.008);
+                    base=Math.max(.152,Math.min(base,isolated));
+                }else if(!clustered)base=Math.max(base,clamp(median+.051,.16,.19));
                 strong=Math.max(peak,base);
                 // 高分尾部密集时给更多候选机会；没有明显匹配群时避免大量弱相关噪声。
                 related=clustered?clamp(median+.0245,.114,.16):
@@ -74,21 +79,86 @@ final class VisualRank {
     static final class Refine {
         private final byte[][] seeds;
         private final double agreement;
-        Refine(Cutoffs limits,List<byte[]> leaders){
+        private final Contrast contrast;
+        Refine(Cutoffs limits,List<byte[]> leaders){this(limits,leaders,Collections.emptyList());}
+        Refine(Cutoffs limits,List<byte[]> leaders,List<byte[]> pool){
             double sum=0;int pairs=0;
-            if(limits.clustered&&leaders.size()==8){
+            if(limits.clustered&&leaders.size()>=8){
                 for(int i=0;i<8;i++)for(int j=0;j<i;j++){
                     sum+=Engine.sim(leaders.get(i),leaders.get(j));pairs++;
                 }
             }
             agreement=sum/Math.max(1,pairs);
-            seeds=agreement>.82?leaders.toArray(new byte[0][]):null;
+            seeds=agreement>.82?leaders.subList(0,8).toArray(new byte[0][]):null;
+            contrast=seeds==null?null:Contrast.create(leaders,pool);
         }
+        // 候选区比默认区保守地使用精排分，避免相似的一批照片挤掉较少见的角度。
+        double relatedWeight(){return contrast==null?.5:.25;}
         double adjustment(byte[] vector){
             if(seeds==null||vector==null)return 0;
+            if(contrast!=null)return contrast.adjustment(vector);
             double sim=0;
             for(byte[] seed:seeds)sim+=Engine.sim(vector,seed);
             return clamp(.14*(sim/seeds.length-agreement+.033),-.012,.010);
+        }
+    }
+    /**
+     * 用本次检索的候选做对照，减弱“跟很多照片都像”的通用特征。
+     * 不学习用户图库、不改旧索引。只保留两个均值向量和一组标量，不构造两两相似度矩阵。
+     */
+    static final class Contrast {
+        static final int LEADERS=48,MIN_POOL=512;
+        private final double[] background,direction;
+        private double median,spread;
+        private Contrast(int dimensions){background=new double[dimensions];direction=new double[dimensions];}
+        static Contrast create(List<byte[]> leaders,List<byte[]> pool){
+            if(leaders.size()<LEADERS||pool.size()<MIN_POOL)return null;
+            int d=leaders.get(0).length;
+            Contrast profile=new Contrast(d);
+            for(byte[] v:pool){
+                if(v.length!=d)return null;
+                double scale=1/(length(v)*pool.size());
+                for(int i=0;i<d;i++)profile.background[i]+=v[i]*scale;
+            }
+            // 先对每张图去掉共同背景、归一化，再把靠前候选的共同方向作为本次查询的参考。
+            double[] centered=new double[d];
+            for(byte[] v:leaders){
+                if(v.length!=d)return null;
+                double norm=profile.center(v,centered);
+                if(norm<1e-6)return null;
+                for(int i=0;i<d;i++)profile.direction[i]+=centered[i]/(norm*leaders.size());
+            }
+            double[] projections=new double[pool.size()];
+            for(int i=0;i<pool.size();i++)projections[i]=profile.projection(pool.get(i));
+            Arrays.sort(projections);
+            profile.median=(projections[(projections.length-1)/2]+projections[projections.length/2])*.5;
+            // 参考组的平均投影等于其均值向量的模长平方。区分度不足就沿用原有精排。
+            for(double value:profile.direction)profile.spread+=value*value;
+            profile.spread-=profile.median;
+            return profile.spread>.10?profile:null;
+        }
+        private static double length(byte[] v){
+            double sum=0;for(byte x:v)sum+=x*x;
+            return Math.sqrt(Math.max(1,sum));
+        }
+        private double center(byte[] v,double[] out){
+            double scale=1/length(v),sum=0;
+            for(int i=0;i<v.length;i++){
+                double x=v[i]*scale-background[i];out[i]=x;sum+=x*x;
+            }
+            return Math.sqrt(sum);
+        }
+        private double projection(byte[] v){
+            double scale=1/length(v),sum=0,dot=0;
+            for(int i=0;i<v.length;i++){
+                double x=v[i]*scale-background[i];sum+=x*x;dot+=x*direction[i];
+            }
+            return sum<1e-12?0:dot/Math.sqrt(sum);
+        }
+        double adjustment(byte[] v){
+            if(v.length!=background.length)return 0;
+            double support=(projection(v)-median)/spread;
+            return clamp(.045*(support-.74),-.016,.016);
         }
     }
     static double clamp(double value,double low,double high){return Math.max(low,Math.min(value,high));}

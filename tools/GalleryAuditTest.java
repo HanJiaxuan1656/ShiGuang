@@ -289,4 +289,64 @@ public class GalleryAuditTest {
         Media m=media(false);a.render();a.toggle(m);View action=(View)label(a.nav,"回收站").getParent();
         a.shown.clear();action.performClick();assertTrue(a.selected.isEmpty());assertNull(provider.trashRequest);
     }
+
+    public static class RenameProvider extends BatchDateTest.Provider {
+        final List<String> submitted=new ArrayList<>();
+        @Override public int update(Uri uri,ContentValues values,String where,String[] args){
+            if(!values.containsKey("_display_name"))return super.update(uri,values,where,args);
+            assertNotNull(where);assertTrue(where.contains("date_added=?")&&where.contains("is_trashed=0"));
+            assertEquals(uri.getLastPathSegment(),args[0]);assertEquals("1000",args[1]);
+            submitted.add(values.getAsString("_display_name"));return 1;
+        }
+    }
+    private EditText editField(View view){
+        if(view instanceof EditText)return (EditText)view;
+        if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++){
+                EditText field=editField(group.getChildAt(i));if(field!=null)return field;
+            }
+        }
+        return null;
+    }
+    @Test public void renameAfterAuthorizationSkipsReplacedItemWithoutRenumbering()throws Exception{
+        RenameProvider p=Robolectric.setupContentProvider(RenameProvider.class,"media");
+        File sample=new File(System.getProperty("sample"));
+        for(long id=7;id<=8;id++){Media m=media(false);m.size=sample.length();p.photos.put(id,sample);}
+        a.rename(a.library);View form=org.robolectric.shadows.ShadowDialog.getLatestDialog().getWindow().getDecorView();
+        editField(form).setText("旅行");label(form,"重命名 2 项").performClick();assertNotNull(a.afterWrite);
+        p.replaced.add(7L);a.onActivityResult(44,Activity.RESULT_OK,null);settle();settle();
+        assertEquals(Collections.singletonList("旅行_002.jpg"),p.submitted);
+    }
+    @Test public void unreadableMetadataRetriedOnResumeEvenIfInventoryUnchanged()throws Exception{
+        GalleryTest.ChangingProvider p=Robolectric.setupContentProvider(GalleryTest.ChangingProvider.class,"media");p.count=1;
+        a.load();settle();Media original=a.library.get(0);assertTrue(original.str("stamp").isEmpty());
+        File tmp=File.createTempFile("retry-metadata-", ".jpg");
+        try{
+            Metadata.prepare(new File(System.getProperty("sample")),tmp,new Media(),new JSONObject().put("tags","海岛"));p.photo=tmp;
+            a.onPause();a.onResume();settle();assertSame(original,a.library.get(0));assertEquals("海岛",original.tags());
+            assertEquals("海岛",a.db.allMeta().get(original.key).getString("tags"));
+        }finally{a.onPause();tmp.delete();}
+    }
+    @Test public void returningFromViewerRechecksPositiveAndNegativeFavoriteFilters()throws Exception{
+        Media m=media(false);a.p.edit().putBoolean("fav:"+m.key,true).apply();a.navigate(2);
+        for(String query:new String[]{"类型：收藏","照片 不要收藏"}){
+            a.input.setText(query);a.runSearch(true);idle();a.searchThread.submit(()->{}).get();idle();
+            assertEquals(Collections.singletonList(m),a.shown);
+            a.viewer=new Viewer(a);a.viewer.show(m);((View)label(a.viewer.dock,"收藏").getParent()).performClick();
+            a.viewer.close();idle();a.searchThread.submit(()->{}).get();idle();
+            assertTrue(a.shown.isEmpty());assertEquals(query,a.input.getText().toString());
+        }
+    }
+    @Test public void localEditSeparatesOldBurstWithoutChangingFileVersion()throws Exception{
+        Media a1=media(false),b=media(false),c=media(false);a.cleanup=new Cleanup(a);a.fold=true;
+        List<String> keys=Arrays.asList(a1.key,b.key,c.key);
+        for(Media m:a.library){a.cleanup.versions.put(m.key,m.stamp());a.cleanup.stacks.put(m.key,keys);}
+        a.navigate(0);assertEquals(1,a.shown.size());
+        Editor e=new Editor(a,Collections.singletonList(b));e.save=2;e.offset=24*60;
+        Editor.Batch batch=e.new Batch(e.items,Collections.emptyMap(),true,false);batch.write(0,true);assertTrue(batch.errors.isEmpty());
+        a.refreshMetadataView();assertEquals(Arrays.asList(b,a1),a.shown);assertEquals(Arrays.asList(a1,c),a.folded.get(a1));
+        // 若原参考图也变化，不能把原来各自与参考图相似的成员当成互相相似。
+        a1.version++;a.render();assertEquals(3,a.shown.size());assertTrue(a.folded.isEmpty());
+    }
 }

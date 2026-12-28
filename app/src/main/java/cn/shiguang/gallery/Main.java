@@ -39,7 +39,7 @@ public class Main extends Ui {
     volatile int epoch,queryId;
     Search similar,lastSearch;
     String category="",query="",exactTag;
-    boolean moreResults;
+    boolean moreResults,hideScreenshots;
     boolean loaded,busy,showing=false,inTrash;
     List<Media> trashItems;
     String trashError;
@@ -84,8 +84,16 @@ public class Main extends Ui {
             if(keys!=null&&m.stamp().equals(cleanup.versions.get(m.key)))groups.computeIfAbsent(keys,k->new ArrayList<>()).add(m);
         }
         Set<Media> hide=new HashSet<>();
-        for(List<Media> members:groups.values())if(members.size()>1){
-            folded.put(members.get(0),members);hide.addAll(members.subList(1,members.size()));
+        for(Map.Entry<List<String>,List<Media>> group:groups.entrySet()){
+            // 仅本机改日期不改变大小和修改时间。始终按最初的参考图重新核对两分钟窗口。
+            List<Media> members=group.getValue();
+            String key=group.getKey().get(0);
+            Media reference=null;
+            for(Media item:members)if(item.key.equals(key)){reference=item;break;}
+            if(reference==null)continue;
+            long date=reference.date();
+            members.removeIf(item->!Cleanup.withinBurst(date,item.date()));
+            if(members.size()>1){folded.put(members.get(0),members);hide.addAll(members.subList(1,members.size()));}
         }
         shown.removeAll(hide);
     }
@@ -95,7 +103,7 @@ public class Main extends Ui {
     private boolean watching,foreground,refreshDue,metadataDue;
     private volatile int libraryQuery;
     private Uri changedItem;
-    private boolean fullRefresh,reading;
+    private boolean fullRefresh,reading,retryMetadata;
     private final ContentObserver changes=new ContentObserver(ui){
         @Override public void onChange(boolean self){onChange(self,(Uri)null,0);}
         @Override public void onChange(boolean self,Uri uri,int flags){
@@ -172,7 +180,7 @@ public class Main extends Ui {
         if(!showing)root.post(()->{if(!showing&&page==queryId)renderAt(saved);});
     }
     protected void onResume(){
-        super.onResume();visible=true;foreground=true;fullRefresh=true;
+        super.onResume();visible=true;foreground=true;fullRefresh=true;retryMetadata=true;
         if(Indexer.automatic)Indexer.stop=true;
         if(!access()){
             refreshDue=false;
@@ -223,8 +231,14 @@ public class Main extends Ui {
                 if(started!=epoch){fullRefresh=true;return;}
                 if(automatic){
                     if(!foreground||deferRefresh()||inTrash){fullRefresh=true;refreshDue=true;return;}
-                    if(list==previous||loaded&&Media.sameLibrary(library,list))return;
+                    if(list==previous||loaded&&Media.sameLibrary(library,list)){
+                        // 相机处理、授权或文件暂不可读时，清单可能不变。每次回前台只额外补扫一轮，
+                        // 不替换 Media 对象、不打断原扫描，也不让密集的媒体通知触发反复重试。
+                        if(retryMetadata){retryMetadata=false;scanMetadata(new ArrayList<>(library),epoch);}
+                        return;
+                    }
                 }
+                retryMetadata=false;
                 int token=++epoch;
                 Timeline.Position position=capturePosition(Collections.emptyList());
                 // 媒体发生变化或授权缩小时，不再展示旧检查中的文件引用。
@@ -237,31 +251,34 @@ public class Main extends Ui {
                 if(similar!=null){similar.refreshSimilar(list);syncSimilarKeys();}
                 if(!showing&&(!automatic||tab!=3||similar!=null))renderAt(position);
                 else if(!showing&&progress!=null)refreshCounts();
-                if(scan.isShutdown())return;
-                scan.execute(()->{
-                    boolean full=has("ACCESS_MEDIA_LOCATION");int updates=0;
-                    for(Media m:list){
-                        if(token!=epoch||isDestroyed())return;
-                        if(m.str("stamp").equals(Metadata.stamp(m,full)))continue;
-                        // 批量操作可能持续数分钟。等待它结束而非把其间尚未扫描的项目全部跳过。
-                        while(changingFiles){
-                            if(token!=epoch||isDestroyed())return;
-                            try{Thread.sleep(100);}catch(InterruptedException stopped){Thread.currentThread().interrupt();return;}
-                        }
-                        try{
-                            org.json.JSONObject before=m.meta;
-                            org.json.JSONObject q=Metadata.scan(this,m,full);
-                            if(token!=epoch)return;
-                            // 大图库首次扫描可能与本机编辑交错。若字段已经更新就放弃过期的读取结果。
-                            if(db.saveScan(m,before,q))updates++;
-                        }catch(Exception ignored){}
-                    }
-                    if(updates>0)ui.post(()->{
-                        if(token!=epoch||isDestroyed()||inTrash)return;
-                        if(showing||!selected.isEmpty()){metadataDue=true;return;}
-                        refreshMetadataView();
-                    });
-                });
+                scanMetadata(new ArrayList<>(list),token);
+            });
+        });
+    }
+    private void scanMetadata(List<Media> list,int token){
+        if(scan.isShutdown())return;
+        scan.execute(()->{
+            boolean full=has("ACCESS_MEDIA_LOCATION");int updates=0;
+            for(Media m:list){
+                if(token!=epoch||isDestroyed())return;
+                if(m.str("stamp").equals(Metadata.stamp(m,full)))continue;
+                // 批量操作可能持续数分钟。等待它结束而非把其间尚未扫描的项目全部跳过。
+                while(changingFiles){
+                    if(token!=epoch||isDestroyed())return;
+                    try{Thread.sleep(100);}catch(InterruptedException stopped){Thread.currentThread().interrupt();return;}
+                }
+                try{
+                    org.json.JSONObject before=m.meta;
+                    org.json.JSONObject q=Metadata.scan(this,m,full);
+                    if(token!=epoch)return;
+                    // 大图库首次扫描可能与本机编辑交错。若字段已经更新就放弃过期的读取结果。
+                    if(db.saveScan(m,before,q))updates++;
+                }catch(Exception ignored){}
+            }
+            if(updates>0)ui.post(()->{
+                if(token!=epoch||isDestroyed()||inTrash)return;
+                if(showing||!selected.isEmpty()){metadataDue=true;return;}
+                refreshMetadataView();
             });
         });
     }
@@ -305,7 +322,7 @@ public class Main extends Ui {
     void navigate(int page){
         boolean leavingTrash=inTrash;
         inTrash=false;trashItems=null;similar=null;albumKind=AlbumKind.FIXED;
-        selected.clear();category="";subset=null;query="";exactTag=null;moreResults=false;hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
+        selected.clear();category="";subset=null;query="";exactTag=null;moreResults=hideScreenshots=false;hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
         hideKeyboard();render();
         if(leavingTrash)refreshMedia.run();
     }
@@ -603,7 +620,7 @@ public class Main extends Ui {
             public void beforeTextChanged(CharSequence s,int a,int b,int c){}
             public void afterTextChanged(Editable e){}
             public void onTextChanged(CharSequence s,int start,int before,int count){
-                query=s.toString().trim();exactTag=null;moreResults=false;selected.clear();bars();scrollRow=scrollY=0;runSearch(false);
+                query=s.toString().trim();exactTag=null;moreResults=hideScreenshots=false;selected.clear();bars();scrollRow=scrollY=0;runSearch(false);
             }
         });
         runSearch(!query.isEmpty());
@@ -640,6 +657,7 @@ public class Main extends Ui {
             try{if(tag!=null)answer.exactTag(tag);else answer.typed(term,id,textEngine);}catch(Throwable e){
                 textEngine.close();textEngine=null;answer.hint="画面查询失败，已保留文字结果";
             }
+            if(tag==null&&queryId==id)answer.classifyScreenshots();
             ui.post(()->{if(queryId!=id||showing||isDestroyed())return;answer.expanded=moreResults;displayResults(answer);});
         });
         ui.removeCallbacks(releaseSearch);
@@ -667,11 +685,21 @@ public class Main extends Ui {
     }
     void displayResults(Search answer){
         lastSearch=answer;
-        results.removeAllViews();grid=null;hits.clear();hits.putAll(answer.matches);shown=answer.sorted();
-        if(answer.expanded){hits.putAll(answer.related);shown.addAll(answer.sortedRelated());}
+        results.removeAllViews();grid=null;hits.clear();shown=answer.sorted();
+        // 只筛选展示列表，原始候选和反馈不变。切换时无需再次打开模型或读取 SQLite。
+        boolean canHide=input!=null&&exactTag==null&&similar==null;
+        boolean hide=canHide&&hideScreenshots;
+        int hidden=canHide?answer.screenshotCount():0;
+        int related=answer.related.size()-(hide?answer.relatedScreenshots:0);
+        if(hide)shown.removeIf(answer::isScreenshot);
+        int matched=shown.size();
+        for(Media m:shown)hits.put(m,answer.matches.get(m));
+        if(answer.expanded)for(Media m:answer.sortedRelated())if(!hide||!answer.isScreenshot(m)){
+            hits.put(m,answer.related.get(m));shown.add(m);
+        }
         reconcileSelection();
-        if(input!=null&&exactTag==null&&similar==null)new SearchShortcuts(this).suggest(results,query);
-        String text=answer.matches.isEmpty()?"未找到明确匹配":"匹配 "+answer.matches.size()+" 项";
+        if(canHide)new SearchShortcuts(this).suggest(results,query);
+        String text=matched==0?"未找到明确匹配":"匹配 "+matched+" 项";
         LinearLayout summary=row();pad(summary,16,5);results.addView(summary);
         if(!answer.votes.isEmpty()){
             TextView reset=pill("重置此搜索的反馈（"+answer.votes.size()+"）",false,()->{
@@ -682,8 +710,15 @@ public class Main extends Ui {
             results.addView(reset,WRAP,WRAP);
         }
         summary.addView(txt(text,13,muted,false),weight());
-        if(!answer.related.isEmpty()){
-            String label=answer.expanded?"收起更多结果":"更多相关 · "+answer.related.size();
+        if(hidden>0||hide){
+            TextView toggle=pill(hide?"显示截图":"排除截图",hide,()->{
+                if(!selected.isEmpty()){toast("请先退出多选");return;}
+                hideScreenshots=!hide;scrollY=scrollRow=0;displayResults(answer);
+            });
+            pad(toggle,9,5);summary.addView(toggle);space(summary,5);
+        }
+        if(related>0){
+            String label=answer.expanded?"收起更多结果":"更多相关 · "+related;
             summary.addView(pill(label,answer.expanded,()->{
                 if(!selected.isEmpty()){toast("请先退出多选");return;}
                 answer.expanded=!answer.expanded;if(answer!=similar)moreResults=answer.expanded;scrollY=scrollRow=0;displayResults(answer);
@@ -693,11 +728,12 @@ public class Main extends Ui {
             TextView hint=txt(answer.hint,12,muted,false);pad(hint,16,5);results.addView(hint);
         }
         if(!shown.isEmpty())buildGrid(false);
-        else if(!answer.related.isEmpty())results.addView(center("可展开“更多相关”查看可能相符的项目"));
+        else if(related>0)results.addView(center("可展开“更多相关”查看可能相符的项目"));
+        else if(hide&&hidden>0)results.addView(center("已排除 "+hidden+" 张截图，点“显示截图”可恢复"));
         else results.addView(pill("检查本地索引",true,()->navigate(3)),WRAP,WRAP);
     }
     void showSimilar(Search answer){
-        similar=answer;category="相似画面";albumKind=AlbumKind.FIXED;syncSimilarKeys();
+        hideScreenshots=false;similar=answer;category="相似画面";albumKind=AlbumKind.FIXED;syncSimilarKeys();
         scrollRow=scrollY=0;render();
     }
     private void syncSimilarKeys(){
@@ -923,9 +959,13 @@ public class Main extends Ui {
                     String suffix=at<1?"":m.name.substring(at);
                     String number=items.size()==1?"":String.format(Locale.ROOT,"_%03d",i+1);
                     ContentValues val=new ContentValues();val.put("_display_name",prefix+number+suffix);
-                    try{if(getContentResolver().update(m.uri,val,null,null)>0)count[0]++;}catch(RuntimeException ignored){}
+                    // 授权对话框可能停留很久。先逐项复核，再把身份条件带进更新，避免检查后记录又被替换。
+                    if(!m.matchesRecord(this,m.size))continue;
+                    String where="_id=? AND date_added=? AND _display_name=? AND _size=? AND is_pending=0 AND is_trashed=0";
+                    String[] args={m.uri.getLastPathSegment(),Uri.parse(m.key).getFragment(),m.name,Long.toString(m.size)};
+                    try{if(getContentResolver().update(m.uri,val,where,args)==1)count[0]++;}catch(RuntimeException ignored){}
                 }
-            },()->{toast("已重命名 "+count[0]+" / "+items.size()+" 项");reset();}));
+            },()->{toast("已重命名 "+count[0]+" / "+items.size()+" 项"+(count[0]==items.size()?"":"，已跳过变化或无法写入的文件"));reset();}));
         });
         s.open();
     }

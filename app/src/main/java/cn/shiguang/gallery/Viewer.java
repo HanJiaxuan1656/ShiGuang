@@ -28,6 +28,7 @@ final class Viewer {
     }
     // Keep the search field, adapter, hit offsets and scroll position while viewing a result.
     int retained;
+    boolean favoritesChanged;
     void removeViewer(){
         a.root.removeViews(retained,a.root.getChildCount()-retained);
     }
@@ -36,7 +37,8 @@ final class Viewer {
         if(retained==0){a.render();return;}
         removeViewer();a.window(false);
         for(int i=0;i<retained;i++)a.root.getChildAt(i).setVisibility(View.VISIBLE);
-        a.refreshSelection();
+        if(favoritesChanged&&a.lastSearch!=null&&a.lastSearch.filtersFavorites())a.runSearch(true);
+        else a.refreshSelection();
     }
     void next(int by){
         int i=a.shown.indexOf(m)+by;if(i>=0&&i<a.shown.size())show(a.shown.get(i));else a.toast(by>0?"已经是最后一项":"已经是第一项");
@@ -158,7 +160,7 @@ final class Viewer {
         r.addView(a.action("share","分享",white,()->a.share(one)),a.weight());
         r.addView(a.action("edit","编辑信息",white,()->new Editor(a,one).open()),a.weight());
         r.addView(a.action(a.fav(m)?"heart":"favorite","收藏",a.fav(m)?0xffff866a:white,()->{
-            a.p.edit().putBoolean("fav:"+m.key,!a.fav(m)).apply();actions();
+            a.p.edit().putBoolean("fav:"+m.key,!a.fav(m)).apply();favoritesChanged=true;actions();
         }),a.weight());
         r.addView(a.action("info","详情",white,this::info),a.weight());
         r.addView(a.action("trash","回收站",white,()->a.trash(one)),a.weight());

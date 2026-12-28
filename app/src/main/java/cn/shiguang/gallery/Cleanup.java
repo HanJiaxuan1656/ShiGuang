@@ -128,6 +128,7 @@ final class Cleanup {
         big.sort((x,y)->Long.compare(y.size,x.size));
         group(unique);
     }
+    static boolean withinBurst(long first,long other){return Math.abs(first-other)<=120000L;}
     void group(List<Media> unique){
         // 每组只与代表图比较，不把 A≈B、B≈C 推断成 A≈C。
         Set<Media> used=new HashSet<>();
@@ -149,7 +150,7 @@ final class Cleanup {
             if(!near.isEmpty()||!copies.isEmpty()||!smaller.isEmpty()){
                 List<String> keys=new ArrayList<>();keys.add(m.key);
                 for(List<Media> set:Arrays.asList(near,copies,smaller))for(Media n:set)
-                    if(n!=m&&Math.abs(n.date()-m.date())<=120000L)keys.add(n.key);
+                    if(n!=m&&withinBurst(n.date(),m.date()))keys.add(n.key);
                 if(keys.size()>1)for(String key:keys)stacks.put(key,keys);
             }
         }

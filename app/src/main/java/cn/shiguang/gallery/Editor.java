@@ -107,7 +107,7 @@ final class Editor {
     }
     void time(){
         Calendar c=Calendar.getInstance();c.setTimeInMillis(hour==null?items.get(0).date():hour);
-        new TimePickerDialog(a,(v,h,min)->{c.set(11,h);c.set(12,min);c.set(13,0);hour=c.getTimeInMillis();update();},c.get(11),c.get(12),true).show();
+        new TimePickerDialog(a,(v,h,min)->{c.set(11,h);c.set(12,min);c.set(13,0);c.set(Calendar.MILLISECOND,0);hour=c.getTimeInMillis();update();},c.get(11),c.get(12),true).show();
     }
     void update(){
         dateButton.setText(day==null?commonTime("yyyy-MM-dd","日期不同"):fmt(day,"yyyy-MM-dd"));
@@ -159,7 +159,11 @@ final class Editor {
     long dateFor(Media m,int index){
         Calendar src=Calendar.getInstance(),dst=Calendar.getInstance();dst.setTimeInMillis(m.date());
         if(day!=null){src.setTimeInMillis(day);dst.set(src.get(1),src.get(2),src.get(5));}
-        if(hour!=null){src.setTimeInMillis(hour);for(int k:new int[]{11,12,13})dst.set(k,src.get(k));}
+        // 指定时间时共用同一毫秒基准。仅改日期或做相对偏移时，保留原图的亚秒信息。
+        if(hour!=null){
+            src.setTimeInMillis(hour);
+            for(int k:new int[]{Calendar.HOUR_OF_DAY,Calendar.MINUTE,Calendar.SECOND,Calendar.MILLISECOND})dst.set(k,src.get(k));
+        }
         return dst.getTimeInMillis()+offset*60000L+step*1000L*index;
     }
     Map<String,String> changes(){
@@ -229,6 +233,7 @@ final class Editor {
         final Map<Integer,Alternative> pending=new LinkedHashMap<>(),confirmed=new LinkedHashMap<>();
         final StringBuilder warnings=new StringBuilder();
         int unconfirmed;
+        final Set<Integer> localFailures=new LinkedHashSet<>();
         Timeline.Position position;
         Batch(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
             this.list=list;this.changes=changes;this.dates=dates;this.syncModified=syncModified;
@@ -260,7 +265,6 @@ final class Editor {
             Media m=list.get(i);
             Alternative choice=confirmed.get(i);
             boolean split=choice==Alternative.SPLIT,still=choice==Alternative.STILL;
-            boolean timeSaved=false;
             try{
                 if(previousTags!=null&&!Objects.equals(previousTags.get(m),m.tags()))
                     throw new java.io.IOException("标签在预览后发生变化，请重新选择");
@@ -277,13 +281,15 @@ final class Editor {
                             fields.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
                     Uri written;
                     try{written=still?Metadata.staticCopy(a,m,q,mode):Metadata.edit(a,m,q,save==1,mode,fields.keySet());}
-                    catch(Metadata.UnsupportedPhoto unsafe){
+                    catch(Metadata.LocalSaveFailed failure){
+                        // 原件已通过回读，继续核对系统日期；兼容保存稍后还会合并并写一次本机记录。
+                        written=m.uri;localFailures.add(i);
+                    }catch(Metadata.UnsupportedPhoto unsafe){
                         if(!split)throw unsafe;
                         // 兼容保存已明确征得同意：若连时间都无法安全替换，就把这项全部保存在本机。
                         confirmed.put(i,Alternative.LOCAL);local(i,true);errors.remove(i);return;
                     }
-                    timeSaved=split;
-                    if(!m.video){
+                    if(!m.video)try{
                         Long expected=q.has("date")?q.getLong("date"):null;
                         Long modified=dates&&syncModified?expected:null;
                         if(!dates&&!still&&save==0&&m.version>0)modified=m.version*1000L;
@@ -293,8 +299,13 @@ final class Editor {
                             unconfirmed++;
                             if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · ").append(warning);
                         }
+                    }catch(Exception systemFailure){
+                        // 已发布的文件不能因系统图库查询失败而计作未保存。
+                        unconfirmed++;
+                        if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · 请在详情中核对系统时间");
                     }
-                    if(split)local(i,false);
+                    if(split)try{local(i,false);localFailures.remove(i);}
+                    catch(RuntimeException failure){localFailures.add(i);}
                 }
                 errors.remove(i);
             }catch(Metadata.WriteDenied e){
@@ -305,8 +316,7 @@ final class Editor {
                 pending.put(i,!still&&save==0&&e.canSplit?Alternative.SPLIT:Alternative.LOCAL);
             }catch(Exception e){
                 String reason=e.getMessage();
-                errors.put(i,timeSaved?"原件时间已写入，其他信息未保存":
-                        reason==null||reason.trim().isEmpty()?"请检查读写权限":reason);
+                errors.put(i,reason==null||reason.trim().isEmpty()?"请检查读写权限":reason);
             }
         }
         void afterBatch(){
@@ -355,7 +365,7 @@ final class Editor {
                     ()->a.work("正在保存 "+list.get(i).name,()->write(i,false),this::retryNext),this::finish);
         }
         void finish(){
-            for(int i=0;i<list.size();i++)if(!errors.containsKey(i)){
+            for(int i=0;i<list.size();i++)if(!errors.containsKey(i)&&!localFailures.contains(i)){
                 String tags=editsFor(list.get(i)).get("tags");
                 if(tags!=null&&!tags.isEmpty()){Tags.remember(a,tags);break;}
             }
@@ -367,13 +377,24 @@ final class Editor {
                 int local=0,split=0,still=0;
                 for(int i:confirmed.keySet())if(!errors.containsKey(i))switch(confirmed.get(i)){
                     case LOCAL:local++;break;
-                    case SPLIT:split++;break;
+                    case SPLIT:if(!localFailures.contains(i))split++;break;
                     case STILL:still++;break;
                 }
-                if(ok>local+split+still)details.append(METHODS[save]).append(" ").append(ok-local-split-still).append(" 项。\n");
+                int ordinary=ok-local-split-still-localFailures.size();
+                if(ordinary>0)details.append(METHODS[save]).append(" ").append(ordinary).append(" 项。\n");
                 if(split>0)details.append(split).append(" 项已写入原件时间，其他改动仅保存在拾光内。\n");
                 if(local>0)details.append(local).append(" 项仅保存在拾光内，原件未修改。\n");
                 if(still>0)details.append(still).append(" 项已另存静态 JPEG，原件未修改。\n");
+            }
+            if(!localFailures.isEmpty()){
+                title="已写入 "+ok+" / "+items.size()+" 项 · 请核对本机记录";
+                details.append(localFailures.size()).append(" 项原件已写入，但本机记录未更新。请刷新并核对原件，不要重复偏移时间。");
+                for(int i:localFailures){
+                    if(details.length()>1000){details.append("\n…");break;}
+                    details.append("\n").append(list.get(i).name);
+                    if(confirmed.get(i)==Alternative.SPLIT)details.append(" · 仅时间已写入，其他信息未保存");
+                }
+                details.append("\n");
             }
             if(unsupported>0)details.append("格式不支持写入，跳过 ").append(unsupported).append(" 项。\n");
             if(!errors.isEmpty()){

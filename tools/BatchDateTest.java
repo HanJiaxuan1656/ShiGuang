@@ -400,4 +400,44 @@ public class BatchDateTest {
         Metadata.edit(main,m,edited,false,Metadata.DateWrite.KEEP,Collections.singleton("tags"));
         assertFalse(readDisk(file).has("date"));assertEquals(localDate,m.date());
     }
+
+    @Test public void databaseFailureAfterVerifiedWriteIsNotARetry()throws Exception{
+        select(1);Media m=items.get(0);long before=PhotoDates.fileCapture(main,m);
+        Editor e=new Editor(main,items);e.offset=60;
+        Editor.Batch batch=e.new Batch(items,Collections.emptyMap(),true,false);
+        // 只让本机记录失败。原件和系统回读仍可用，绝不能把已经偏移过的文件交给重试。
+        main.db.getWritableDatabase().execSQL("CREATE TRIGGER fail_info BEFORE INSERT ON info BEGIN SELECT RAISE(ABORT, 'test'); END");
+        batch.write(0,true);
+        assertEquals(before+3600000L,PhotoDates.fileCapture(main,m));assertEquals(Integer.valueOf(1),provider.attempts.get(7L));
+        assertTrue(batch.errors.isEmpty());assertTrue(batch.denied.isEmpty());assertEquals(Collections.singleton(0),batch.localFailures);
+        assertFalse(WriteRecovery.pending(main));assertTrue(provider.dateQueries>0);
+        batch.position=new Timeline.Position(0,0);batch.finish();
+        String message=Shadows.shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getMessage().toString();
+        assertTrue(message,message.contains("原件已写入")&&message.contains("本机记录未更新")&&!message.contains("未保存 1 项"));
+        main.io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+    @Test public void copyRejectsSameSizeReplacementBeforePublication()throws Exception{
+        select(1);File copy=newCopy();provider.replaced.add(7L);
+        Editor.Batch batch=write(1,Collections.singletonMap("tags","新标签"),false);
+        assertTrue(batch.errors.get(0).contains("更换"));assertNull(provider.copyName);
+        assertTrue(provider.attempts.isEmpty());assertEquals(0,copy.length());
+    }
+    @Test public void splitSaveReportsUnwrittenLocalFieldsWithoutRepeatingDate()throws Exception{
+        select(1);protect(0,true);Editor e=new Editor(main,items);e.day=START-86400000;
+        Editor.Batch batch=e.new Batch(items,Collections.singletonMap("tags","本机字段"),true,false);
+        batch.confirmed.put(0,Editor.Alternative.SPLIT);
+        main.db.getWritableDatabase().execSQL("CREATE TRIGGER no_local BEFORE INSERT ON info WHEN NEW.v LIKE '%overrides%' BEGIN SELECT RAISE(ABORT, 'test'); END");
+        batch.write(0,true);
+        assertEquals(batch.targets[0],PhotoDates.fileCapture(main,items.get(0)));
+        assertEquals(Collections.singleton(0),batch.localFailures);assertTrue(batch.errors.isEmpty());
+        assertNotEquals("本机字段",items.get(0).tags());assertEquals(Integer.valueOf(1),provider.attempts.get(7L));
+    }
+    @Test public void commonTimeUsesOneSubsecondBaseButDayOnlyPreservesFractions()throws Exception{
+        select(2);Media first=items.get(0),second=items.get(1);
+        first.meta.put("date",START+950);second.meta.put("date",START+50);
+        Editor e=new Editor(main,items);e.day=START-86400000;
+        assertEquals(950,e.dateFor(first,0)%1000);assertEquals(50,e.dateFor(second,1)%1000);
+        e.hour=START+300;e.step=1;assertEquals(1000,e.dateFor(second,1)-e.dateFor(first,0));
+        e.step=-1;assertEquals(-1000,e.dateFor(second,1)-e.dateFor(first,0));
+    }
 }

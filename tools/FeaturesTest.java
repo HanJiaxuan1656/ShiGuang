@@ -250,4 +250,48 @@ public class FeaturesTest {
         assertNotNull(GalleryAuditTest.label(ShadowDialog.getLatestDialog().getWindow().getDecorView(),"逐帧选图"));
         ShadowDialog.getLatestDialog().dismiss();
     }
+
+    @Test public void longExclusionVerbWinsUnlessInsideLiteralChannel()throws Exception{
+        Media photo=make(false),shot=make(false);shot.dir="Screenshots";
+        only("照片，排除掉截图",photo);only("照片，排除截图",photo);
+        a.db.add(shot,"ocr",0,null,"排除掉截图");a.db.mark(shot,"ocr");only("文字：排除掉截图",shot);
+    }
+    @Test public void resultFilterHidesBothGroupsWithoutRequeryOrHiddenSelection()throws Exception{
+        Media photo=make(false),shot=make(false),other=make(false);shot.dir=other.dir="Screenshots";
+        a.navigate(2);Search s=new Search(a,a.library);s.hit(photo,2,"画面",0);s.hit(shot,1,"画面文字",0);
+        s.related.put(other,new Search.Hit(.15,"可能相关",0));s.expanded=true;s.classifyScreenshots();a.displayResults(s);
+        assertEquals(3,a.shown.size());a.toggle(shot);GalleryAuditTest.label(a.results,"排除截图").performClick();
+        assertFalse(a.hideScreenshots);assertTrue(a.selected.contains(shot));a.toggle(shot);
+        GalleryAuditTest.label(a.results,"排除截图").performClick();assertEquals(Collections.singletonList(photo),a.shown);
+        assertEquals(Collections.singleton(photo),a.hits.keySet());assertEquals(2,s.matches.size());assertEquals(1,s.related.size());
+        assertNull(GalleryAuditTest.label(a.results,"收起更多结果"));
+        GalleryAuditTest.label(a.results,"显示截图").performClick();assertEquals(3,a.shown.size());assertSame(s,a.lastSearch);
+        GalleryAuditTest.label(a.results,"排除截图").performClick();a.input.setText("其他查询");assertFalse(a.hideScreenshots);
+    }
+    @Test public void weakScreenshotIsNotLostOrPromotedAboveDirectHits()throws Exception{
+        Media photo=make(false),shot=make(false);shot.dir="Screenshots";
+        byte[] q={100,0,0},neutral={0,0,100},weak={17,99,0};VisualRank rank=new VisualRank(q,q,neutral);
+        for(Media m:a.library){a.db.add(m,"visual",0,weak,null);a.db.mark(m,"visual");}
+        for(String term:Arrays.asList("宠物","类型：截图 宠物")){
+            Search s=new Search(a,a.library);Search.Query query=new Search.Query(term);s.keywords(query);
+            try(android.database.Cursor rows=a.db.visualRows()){
+                assertTrue(rows.moveToFirst());s.visual(query,null,rank,rows);
+            }
+            if(term.equals("宠物")){
+                assertEquals(Collections.singletonList(photo),s.sorted());assertEquals(Collections.singletonList(shot),s.sortedRelated());
+            }else assertEquals(Collections.singletonList(shot),s.sorted());
+        }
+    }
+    @Test public void contrastRequiresCohesiveExamplesAndNonUniformBackground(){
+        byte[] yes={100,0},no={0,100};List<byte[]> leaders=Collections.nCopies(48,yes);
+        List<byte[]> pool=new ArrayList<>(leaders);pool.addAll(Collections.nCopies(512-48,no));
+        assertNull(VisualRank.Contrast.create(leaders,Collections.nCopies(512,yes)));
+        assertNull(VisualRank.Contrast.create(leaders.subList(0,47),pool));
+        VisualRank.Contrast contrast=VisualRank.Contrast.create(leaders,pool);assertNotNull(contrast);
+        assertTrue(contrast.adjustment(yes)>0);assertTrue(contrast.adjustment(no)<0);
+        assertTrue(contrast.adjustment(yes)<=.016);assertEquals(0,contrast.adjustment(new byte[]{1}),0);
+        double[] scores=new double[512];Arrays.fill(scores,.1);Arrays.fill(scores,460,512,.20);
+        VisualRank.Refine image=new VisualRank.Refine(new VisualRank.Cutoffs(scores,true),leaders,pool);
+        assertEquals(0,image.adjustment(yes),0);
+    }
 }

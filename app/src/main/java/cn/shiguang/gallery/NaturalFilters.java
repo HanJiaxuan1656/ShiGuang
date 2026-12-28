@@ -57,7 +57,7 @@ final class NaturalFilters {
         return Instant.ofEpochMilli(saved?m.added:m.date()).atZone(ZoneId.systemDefault()).toLocalDateTime();
     }
     String parse(String body,boolean saved){
-        body=consume(body,"[,， ]*(?:不要|排除|不含|排除掉|不包括)[:：]?\\s*(截图|截屏|动态照片|动态|视频|照片|图片|收藏|[^\\s,，]+)",m->exclusions.add(m.group(1)));
+        body=consume(body,"[,， ]*(?:不要|排除掉|排除|不含|不包括)[:：]?\\s*(截图|截屏|动态照片|动态|视频|照片|图片|收藏|[^\\s,，]+)",m->exclusions.add(m.group(1)));
         body=consume(body,"(?:^|\\s)(?:设备|机型)[:：]([^\\s]+)",m->model(m.group(1)));
         body=consume(body,"^(?:使用|用)(.{1,55}?)拍(?:摄)?的",m->model(m.group(1)));
         body=consume(body,"(?:^|\\s)(?:在)?([^\\s,，:：]{1,14}?(?:(?:或者|或)[^\\s,，:：]{1,14}?)+)拍(?:摄)?的",m->{

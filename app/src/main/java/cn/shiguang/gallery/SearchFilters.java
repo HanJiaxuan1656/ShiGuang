@@ -69,6 +69,7 @@ final class SearchFilters {
         return source.contains("screenshot")||source.contains("屏幕快照")||source.contains("屏幕截图")||
                source.contains("截屏")||source.contains("截图")||includes(m.tags(),"截图")||includes(m.tags(),"截屏");
     }
+    boolean onlyScreenshots(){return types.contains("截图")||types.contains("截屏");}
     private boolean basic(Main a,Media m){
         if(invalid)return false;
         for(String type:types)switch(type){
