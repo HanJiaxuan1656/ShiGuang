@@ -234,6 +234,7 @@ final class Editor {
         final StringBuilder warnings=new StringBuilder();
         int unconfirmed;
         final Set<Integer> localFailures=new LinkedHashSet<>();
+        final EditHistory history=new EditHistory(a,"编辑信息");
         Timeline.Position position;
         Batch(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
             this.list=list;this.changes=changes;this.dates=dates;this.syncModified=syncModified;
@@ -257,9 +258,12 @@ final class Editor {
             JSONObject local=Metadata.localChanges(m);
             for(String key:changes.keySet())put(local,key,changes.get(key));
             if(includeDate)put(local,"date",targets[i]);
-            JSONObject before=m.meta;
-            m.meta=Metadata.withLocal(before,local);
-            try{a.db.save(m);}catch(RuntimeException failure){m.meta=before;throw failure;}
+            // 兼容保存中的原件日期已经被写入，不能把整次操作标为可撤销。
+            if(confirmed.get(i)==Alternative.SPLIT){
+                JSONObject before=m.meta;
+                m.meta=Metadata.withLocal(before,local);
+                try{a.db.save(m);}catch(RuntimeException failure){m.meta=before;throw failure;}
+            }else history.local(m,local);
         }
         void write(int i,boolean first){
             Media m=list.get(i);
@@ -304,8 +308,12 @@ final class Editor {
                         unconfirmed++;
                         if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · 请在详情中核对系统时间");
                     }
+                    String method=still?"另存静态图":split?"兼容保存":METHODS[save];
                     if(split)try{local(i,false);localFailures.remove(i);}
                     catch(RuntimeException failure){localFailures.add(i);}
+                    // 文件已经回读成功。历史存储故障只能单独提示，不能触发重复写入。
+                    if(localFailures.contains(i))method+="（本机记录未更新）";
+                    history.file(m,original,q,method);
                 }
                 errors.remove(i);
             }catch(Metadata.WriteDenied e){
@@ -386,6 +394,7 @@ final class Editor {
                 if(local>0)details.append(local).append(" 项仅保存在拾光内，原件未修改。\n");
                 if(still>0)details.append(still).append(" 项已另存静态 JPEG，原件未修改。\n");
             }
+            if(history.logFailed)details.append("部分文件已保存，但未能写入修改历史。\n");
             if(!localFailures.isEmpty()){
                 title="已写入 "+ok+" / "+items.size()+" 项 · 请核对本机记录";
                 details.append(localFailures.size()).append(" 项原件已写入，但本机记录未更新。请刷新并核对原件，不要重复偏移时间。");

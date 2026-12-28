@@ -24,9 +24,9 @@ public class RefreshMeasure {
         boolean failBatch;
         Set<String> present=new HashSet<>();
         public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
-            if(fields.length==12&&uri.getPathSegments().size()==4){
+            if(fields.length==13&&uri.getPathSegments().size()==4){
                 singleReads++;MatrixCursor c=new MatrixCursor(fields);
-                if(!singleUnavailable)c.addRow(new Object[]{4,"new.jpg","folder","image/jpeg",1000,date+1,1000,123,100,100,0,"external_primary"});
+                if(!singleUnavailable)c.addRow(new Object[]{4,"new.jpg","folder","image/jpeg",1000,date+1,1000,123,100,100,0,"external_primary","Pictures/folder/"});
                 return c;
             }
             if(fields.length==2){

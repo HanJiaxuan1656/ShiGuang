@@ -33,7 +33,9 @@ public class Main extends Ui {
     final Set<Media> selected=new LinkedHashSet<>();
     final Map<Media,Search.Hit> hits=new HashMap<>();
     Set<String> subset;
-    enum AlbumKind { FIXED, FAVORITES, VIRTUAL, TAG, VIDEOS, MOTION }
+    enum AlbumKind { FIXED, FAVORITES, VIRTUAL, TAG, VIDEOS, MOTION, FOLDER, SMART }
+    String folderKey;
+    SmartAlbums.Rule smartRule;
     AlbumKind albumKind=AlbumKind.FIXED;
     int tab,filter,span,trashQuery,scrollY,scrollRow;
     volatile int epoch,queryId;
@@ -249,7 +251,7 @@ public class Main extends Ui {
                     ui.post(()->{if(!isDestroyed())ImageQuery.receive(this,requestImage);});
                 }
                 if(similar!=null){similar.refreshSimilar(list);syncSimilarKeys();}
-                if(!showing&&(!automatic||tab!=3||similar!=null))renderAt(position);
+                if(!showing&&(!automatic||tab!=3||subset!=null||similar!=null))renderAt(position);
                 else if(!showing&&progress!=null)refreshCounts();
                 scanMetadata(new ArrayList<>(list),token);
             });
@@ -321,7 +323,7 @@ public class Main extends Ui {
     }
     void navigate(int page){
         boolean leavingTrash=inTrash;
-        inTrash=false;trashItems=null;similar=null;albumKind=AlbumKind.FIXED;
+        inTrash=false;trashItems=null;similar=null;albumKind=AlbumKind.FIXED;smartRule=null;folderKey=null;
         selected.clear();category="";subset=null;query="";exactTag=null;moreResults=hideScreenshots=false;hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
         hideKeyboard();render();
         if(leavingTrash)refreshMedia.run();
@@ -464,10 +466,12 @@ public class Main extends Ui {
     void toggle(Media m){if(!selected.add(m))selected.remove(m);refreshSelection();}
     void refreshSelection(){bars();if(grid!=null)((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();}
     void timeline(){
-        shown=new ArrayList<>();int pictures=0,videos=0;
+        shown=new ArrayList<>();int pictures=0,videos=0;long now=System.currentTimeMillis(),since=smartRule==null?0:smartRule.since(now);
         for(Media m:library){
             // 收藏是动态条件。不能按标题判断，否则会误改名为“收藏”的虚拟相册或标签。
             switch(albumKind){
+                case FOLDER: if(!SmartAlbums.folder(m).equals(folderKey))continue;break;
+                case SMART: if(smartRule==null||!smartRule.matches(this,m,now,since))continue;break;
                 case FAVORITES: if(!fav(m))continue;break;
                 case VIDEOS: if(!m.video)continue;break;
                 case MOTION: if(!m.motion())continue;break;
@@ -753,6 +757,9 @@ public class Main extends Ui {
         }
     }
     void tools(LinearLayout l){
+        l.addView(menu("calendar","智能时间修复","筛出缺失时间的照片，按文件名、参考照片或手动日期补齐",()->new TimeRepair(this).open()));
+        l.addView(menu("edit","修改历史与撤销","查看最近 30 批信息编辑，撤销仅保存在拾光内的改动",()->EditHistory.open(this)));
+        l.addView(menu("albums","备份与恢复","收藏、相册、标签设置和本机修改，不含照片原件",()->new LibraryBackup(this).menu()));
         l.addView(menu("albums","空间清理与选片","重复文件、相似照片、模糊照片和大文件",()->{
             if(cleanup!=null)new AlertDialog.Builder(this).setTitle("空间清理").setItems(new String[]{"重新检查","查看上次检查结果"},(d,i)->{
                 if(i==0)new Cleanup(this).start();else cleanup.summary();
@@ -869,6 +876,10 @@ public class Main extends Ui {
     }
     public void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==LibraryBackup.EXPORT||request==LibraryBackup.IMPORT){
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null)new LibraryBackup(this).result(request,data.getData());
+            return;
+        }
         if(request==ImageQuery.PICK){
             if(result==RESULT_OK&&data!=null)ImageQuery.receive(this,data.getData());
             return;

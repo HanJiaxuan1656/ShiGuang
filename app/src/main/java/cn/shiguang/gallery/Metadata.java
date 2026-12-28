@@ -17,7 +17,7 @@ import org.json.*;
 import static cn.shiguang.gallery.Media.*;
 
 final class Metadata {
-    private static final String[] EDITABLE={"tags","place","gps","title","note","author","model","stars","date","people"};
+    static final String[] EDITABLE={"tags","place","gps","title","note","author","model","stars","date","people"};
     static final String BEGIN="<!--sg-v1-->",END="<!--/sg-v1-->";
     static final byte[] XMP_ID={-66,122,-49,-53,-105,-87,66,-24,-100,113,-103,-108,-111,-29,-81,-84};
     static String xml(JSONObject o,byte[] old)throws Exception{

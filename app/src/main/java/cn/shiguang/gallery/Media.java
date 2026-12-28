@@ -14,7 +14,7 @@ import java.text.SimpleDateFormat;
 
 final class Media {
     Uri uri;
-    String key,name,dir,mime;
+    String key,name,dir,mime,relativePath;
     long time,added,size,duration,version,expires;
     int w,h;
     boolean video,trashed,inferredDate;
@@ -53,7 +53,7 @@ final class Media {
     private static boolean sameRecord(Media a,Media b){
         return a.key.equals(b.key)&&a.time==b.time&&a.version==b.version&&a.size==b.size&&
                a.expires==b.expires&&a.w==b.w&&a.h==b.h&&a.duration==b.duration&&
-               Objects.equals(a.name,b.name)&&Objects.equals(a.dir,b.dir)&&
+               Objects.equals(a.name,b.name)&&Objects.equals(a.dir,b.dir)&&Objects.equals(a.relativePath,b.relativePath)&&
                Objects.equals(a.mime,b.mime)&&a.inferredDate==b.inferredDate;
     }
     // 系统清单仍是删除、撤销权限和离线存储卷的唯一依据；只为新增/变化项目取 SQLite 和解析 JSON。
@@ -135,8 +135,12 @@ final class Media {
                     args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"is_trashed=1 AND media_type IN (1,3)");
                 }
                 args.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED,files?MediaStore.MATCH_INCLUDE:MediaStore.MATCH_ONLY);
-            }else args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_size>0 AND is_pending=0"+
+            }else{
+                // 同名目录可能分属不同路径或存储卷。保留桶名供旧搜索使用，另取 Android 10+ 的相对路径。
+                fields=Arrays.copyOf(fields,13);fields[12]=MediaStore.MediaColumns.RELATIVE_PATH;
+                args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_size>0 AND is_pending=0"+
                     (Build.VERSION.SDK_INT>=30?" AND is_trashed=0":""));
+            }
             try(Cursor c=ctx.getContentResolver().query(collection,fields,args,null)){
                 if(c==null)continue;
                 while(c.moveToNext()){
@@ -150,6 +154,7 @@ final class Media {
                     }
                     if(c.isNull(11)||c.isNull(0))continue;
                     m.video=video;
+                    if(!trashed)m.relativePath=c.getString(12);
                     m.uri=ContentUris.withAppendedId(video?MediaStore.Video.Media.getContentUri(c.getString(11)):MediaStore.Images.Media.getContentUri(c.getString(11)),c.getLong(0));
                     if(trashed&&!seen.add(m.uri))continue;
                     m.key=m.uri.toString()+"#"+c.getLong(6);
@@ -266,12 +271,12 @@ final class Media {
     static final class Store extends SQLiteOpenHelper {
         static Store instance;
         static synchronized Store get(Context c){if(instance==null)instance=new Store(c.getApplicationContext());return instance;}
-        Store(Context c){super(c,"gallery.sqlite",null,3);setWriteAheadLoggingEnabled(true);}
+        Store(Context c){super(c,"gallery.sqlite",null,4);setWriteAheadLoggingEnabled(true);}
         public void onCreate(SQLiteDatabase d){
             d.execSQL("CREATE TABLE info (k TEXT PRIMARY KEY, v TEXT)");
             d.execSQL("CREATE TABLE features (k TEXT,kind TEXT,ms INTEGER,v BLOB,words TEXT, PRIMARY KEY(k,kind,ms))");
             d.execSQL("CREATE TABLE done (k TEXT,kind TEXT,stamp TEXT,PRIMARY KEY(k,kind))");
-            createFeedback(d);createIndexes(d);
+            createFeedback(d);createIndexes(d);EditHistory.create(d);
         }
         private void createFeedback(SQLiteDatabase d){
             // 只保存主动反馈的查询和媒体引用，不复制照片或向量。更新原件后旧反馈不再生效。
@@ -285,6 +290,7 @@ final class Media {
         public void onUpgrade(SQLiteDatabase d,int old,int now){
             if(old<2)createFeedback(d);
             if(old<3)createIndexes(d);
+            if(old<4)EditHistory.create(d);
         }
         synchronized void vote(String query,Media m,int vote){
             // removed 仅用于拦截旧索引任务的迟到结果。恢复后用户可立即对当前媒体反馈，
@@ -441,7 +447,7 @@ final class Media {
                     String[] batch=ids.subList(i,Math.min(i+400,ids.size())).toArray(new String[0]);
                     String where="k IN ("+placeholders(batch.length)+")";
                     d.delete("features",where,batch);d.delete("done",where,batch);d.delete("feedback",where,batch);
-                    if(permanent)d.delete("info",where,batch);
+                    if(permanent){d.delete("info",where,batch);d.delete("edit_history",where,batch);}
                 }
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}

@@ -29,6 +29,8 @@ final class CollectionsPage {
         row.addView(tile("photo","动态",motion,Main.AlbumKind.MOTION),a.weight());
         if(android.os.Build.VERSION.SDK_INT>=30)
             l.addView(a.menu("trash","最近删除","Android 回收站 · 通常保留 30 天",a::recentlyDeleted));
+        l.addView(a.menu("albums","系统文件夹","相机、微信、截图、下载等实际存储位置",()->new SmartAlbums(a).folders()));
+        l.addView(a.menu("filter","智能相册","按时间、来源、类型、大小和标签自动归类",()->new SmartAlbums(a).open()));
         l.addView(a.menu("select","全部标签",tags.size()+" 个标签",()->{
             Ui.Sheet s=a.new Sheet("全部标签");
             if(tags.isEmpty())s.box.addView(a.body("在照片详情中添加标签后，这里就会出现对应相册。"));

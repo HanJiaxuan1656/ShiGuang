@@ -194,7 +194,8 @@ final class Viewer {
     }
     void info(){
         Ui.Sheet s=a.new Sheet("文件详情");
-        s.box.addView(a.body(m.name+"\n"+m.w+" × "+m.h+"   ·   "+size(m.size)+"   ·   "+m.mime+"\n"+m.dir+"\n拾光时间    "+PhotoDates.format(m.date())));
+        String timeSource=Metadata.localChanges(m).has("date")?"（仅本机）":m.inferredDate&&!m.meta.has("date")?"（暂无拍摄时间，显示系统添加时间）":"";
+        s.box.addView(a.body(m.name+"\n"+m.w+" × "+m.h+"   ·   "+size(m.size)+"   ·   "+m.mime+"\n"+SmartAlbums.path(m)+"\n拾光时间    "+PhotoDates.format(m.date())+timeSource));
         if(!m.video){
             Media item=m;
             TextView dates=a.body("正在读取系统时间…\n\n");
