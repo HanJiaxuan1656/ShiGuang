@@ -57,7 +57,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.7.2",Updates.current(screen));
+        assertEquals("0.8.0",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -66,9 +66,9 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.7.1",Updates.current(screen),"0.7.3"}){
+        for(String v:new String[]{"0.7.1",Updates.current(screen),"0.8.1"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.7.3"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.8.1"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{

@@ -355,7 +355,7 @@ public class Main extends Ui {
             TextView desc=body("浏览手机里的照片和视频，给回忆加上标签。画面、文字和对白都在本机分析。");desc.setGravity(Gravity.CENTER);l.addView(desc);
             space(l,32);l.addView(primary("选择可访问的照片和视频",this::grant));space(l,12);
             l.addView(pill("打开应用权限设置",false,this::settings),WRAP,WRAP);space(l,24);
-            TextView note=txt("编辑原件时需要读取原始位置权限\n不会上传照片，也不会自动修改文件",12,muted,false);note.setGravity(Gravity.CENTER);l.addView(note);
+            TextView note=txt("编辑原件时需要读取原始位置权限\n不会自动上传照片或修改文件",12,muted,false);note.setGravity(Gravity.CENTER);l.addView(note);
             space(l,12);l.addView(pill("应用更新",false,this::updateScreen),WRAP,WRAP);
             fill(root,l);return;
         }
@@ -675,7 +675,7 @@ public class Main extends Ui {
         Search current=lastSearch;
         if(current==null||current.feedbackKey.isEmpty())return;
         Sheet sheet=new Sheet("调整这次搜索");
-        sheet.box.addView(body("仅将此搜索词和选择保存在本机。同样的搜索会参考相似画面调整排序，不修改文件或标签。"));
+        sheet.box.addView(body("反馈保存在本机，可随完整备份迁移。同样的搜索会参考相似画面调整排序，不修改文件或标签。"));
         boolean yes=current.votes.getOrDefault(m,0)>0;
         sheet.option("check",yes?"取消相关标记":"相关，优先显示","相似画面也更靠前",()->rate(current,m,yes?0:1));
         sheet.option("close","不相关，不再显示","仅对这个搜索词隐藏，可在搜索结果页重置",()->rate(current,m,-1));
@@ -759,7 +759,12 @@ public class Main extends Ui {
             });
         }
     }
+    void movePhone(){
+        if(busy){toast("请先等待文件操作完成");return;}
+        startActivityForResult(new Intent(this,MoveActivity.class),MoveActivity.REQUEST);
+    }
     void tools(LinearLayout l){
+        l.addView(menu("share","换机与完整备份","扫码直连迁移原件、整理记录和索引，或使用备份文件",this::movePhone));
         l.addView(menu("calendar","智能时间修复","筛出缺失时间的照片，按文件名、参考照片或手动日期补齐",()->new TimeRepair(this).open()));
         l.addView(menu("edit","修改历史与撤销","查看最近 30 批信息编辑，撤销仅保存在拾光内的改动",()->EditHistory.open(this)));
         l.addView(menu("albums","备份与恢复","收藏、相册、标签设置和本机修改，不含照片原件",()->new LibraryBackup(this).menu()));
@@ -843,7 +848,7 @@ public class Main extends Ui {
         work(title,job,next,null);
     }
     void work(String title,Job job,Runnable next,Runnable cancel){
-        if(busy){toast("请等待上次操作完成");return;}
+        if(busy||MoveActivity.running){toast("请等待上次操作完成");return;}
         busy=true;changingFiles=true;
         ProgressDialog dlg=new ProgressDialog(this);dlg.setMessage(title);dlg.setCancelable(false);
         if(cancel!=null)dlg.setButton(DialogInterface.BUTTON_NEGATIVE,"停止",(dialog,i)->cancel.run());
@@ -883,6 +888,9 @@ public class Main extends Ui {
     }
     public void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==MoveActivity.REQUEST){
+            span=p.getInt("span",3);cleanup=null;fold=false;epoch++;render();load();return;
+        }
         if(request==LibraryBackup.EXPORT||request==LibraryBackup.IMPORT){
             if(result==RESULT_OK&&data!=null&&data.getData()!=null)new LibraryBackup(this).result(request,data.getData());
             return;

@@ -12,7 +12,7 @@ public class Indexer extends Service {
     static volatile boolean stop,active,automatic;
     // 自动任务和前台服务共用一套完成标记、去重与停止逻辑。旧任务完全退出前不能重置 stop。
     static synchronized boolean claim(boolean auto){
-        if(active||auto&&(Main.changingFiles||Main.visible))return false;
+        if(active||MoveActivity.running||auto&&(Main.changingFiles||Main.visible))return false;
         automatic=auto;stop=false;counts=null;stage=-1;status="正在整理本机媒体";active=true;return true;
     }
     static synchronized void release(){stage=-1;automatic=false;active=false;}

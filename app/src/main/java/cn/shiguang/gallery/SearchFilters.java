@@ -69,7 +69,7 @@ final class SearchFilters {
     }
     static boolean screenshot(Media m){
         if(m.video)return false;
-        String source=Search.norm(m.dir)+" "+Search.norm(m.name);
+        String source=Search.norm(m.movedPath==null?m.dir:m.movedPath)+" "+Search.norm(m.name);
         return source.contains("screenshot")||source.contains("屏幕快照")||source.contains("屏幕截图")||
                source.contains("截屏")||source.contains("截图")||includes(m.tags(),"截图")||includes(m.tags(),"截屏");
     }

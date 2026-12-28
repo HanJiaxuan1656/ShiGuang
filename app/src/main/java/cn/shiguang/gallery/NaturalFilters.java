@@ -77,7 +77,7 @@ final class NaturalFilters {
         body=consume(body,"(?:^|\\s)(周末|工作日|周[一二三四五六日天]|星期[一二三四五六日天])(?:拍摄|拍|录制)?的?",m->{
             String weekday=m.group(1);int day="一二三四五六日".indexOf(weekday.replace('天','日').charAt(weekday.length()-1))+1;
             tests.add((a,item)->{
-                if(saved?item.added<=0:(!item.meta.has("date")&&item.inferredDate))return false;
+                if(saved?item.added<=0:(!item.meta.has("date")&&item.missingTime()))return false;
                 int actual=date(item,saved).getDayOfWeek().getValue();
                 return weekday.equals("周末")?actual>=6:weekday.equals("工作日")?actual<=5:actual==day;
             });
@@ -91,7 +91,7 @@ final class NaturalFilters {
             else if(h>0&&h<12&&("晚上".equals(period)||"下午".equals(period)||"中午".equals(period)))h+=12;
             int hour=h;
             tests.add((a,item)->{
-                if(saved?item.added<=0:(!item.meta.has("date")&&item.inferredDate))return false;
+                if(saved?item.added<=0:(!item.meta.has("date")&&item.missingTime()))return false;
                 int actual=date(item,saved).getHour();
                 return when==null?actual==hour:when.endsWith("前")?actual<hour:actual>=hour;
             });

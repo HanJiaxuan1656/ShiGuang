@@ -58,7 +58,7 @@ final class SmartAlbums {
                     (missing?" · 缺少拍摄时间":"")+(favorite?" · 仅收藏":"");
         }
     }
-    private static String sourcePath(Media m){return "/"+(m.relativePath==null?Objects.toString(m.dir,""):m.relativePath).toLowerCase(Locale.ROOT)+"/";}
+    private static String sourcePath(Media m){return "/"+(m.movedPath==null?path(m):m.movedPath).toLowerCase(Locale.ROOT)+"/";}
     private static boolean segment(String path,String name){return path.contains("/"+name+"/");}
     static boolean wechat(Media m){
         String path=sourcePath(m);

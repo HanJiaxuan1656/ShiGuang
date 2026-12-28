@@ -19,6 +19,7 @@ final class LibraryBackup {
     LibraryBackup(Main a){this.a=a;}
     void menu(){
         Ui.Sheet s=a.new Sheet("备份与恢复");
+        s.option("share","换机与完整备份","包括照片和视频原件，可在两台手机之间直接传输",a::movePhone);
         s.box.addView(a.body("备份包含收藏、虚拟相册、智能相册、标签分组与颜色、仅保存在拾光内的编辑。\n不包含照片/视频、识别索引或修改历史。备份未加密，可能含标签和拍摄地点。请保存到可信位置。照片匹配需要读取原件位置权限。"));
         if(!a.has("ACCESS_MEDIA_LOCATION"))s.box.addView(a.menu("pin","允许读取照片原件位置","用于核对完整文件；授权后请重新打开备份与恢复",a::original));
         s.option("share","导出整理记录","只处理当前授权范围内的媒体；先另行备份原件",()->pick(true));
@@ -226,7 +227,7 @@ final class LibraryBackup {
         return result;
     }
     private static boolean name(String s,int max){return !s.trim().isEmpty()&&s.length()<=max&&s.indexOf('\0')<0;}
-    private static boolean setting(String key,Object value){
+    static boolean setting(String key,Object value){
         if(key.startsWith("tagGroup:")&&name(key.substring(9),256))return value instanceof String&&((String)value).length()<=256;
         if(key.startsWith("tagColor:")&&name(key.substring(9),256))return value instanceof Integer;
         if(key.startsWith(SmartAlbums.PREFIX)&&name(key.substring(SmartAlbums.PREFIX.length()),60)&&value instanceof String&&((String)value).length()<=512){

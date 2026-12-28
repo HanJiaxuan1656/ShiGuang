@@ -16,17 +16,23 @@ final class Media {
     Uri uri;
     String key,name,dir,mime,relativePath;
     long time,added,size,duration,version,expires;
+    // 保留换机前的时间线基准，不改 MediaStore 身份和文件时间。
+    Long movedTime;
+    String movedPath;
+    boolean movedInferred;
     int w,h;
     boolean video,trashed,inferredDate;
     volatile JSONObject meta=new JSONObject();
     String str(String field){return meta.optString(field,"");}
     String tags(){return str("tags");}
-    long date(){return meta.optLong("date",time);}
+    long baseTime(){return movedTime==null?time:movedTime;}
+    boolean missingTime(){return movedTime==null?inferredDate:movedInferred;}
+    long date(){return meta.optLong("date",baseTime());}
     // 时间线可以用系统添加日期占位，但参考图只能提供明确的文件、本机或系统拍摄时间。
     Long captureDate(){
         JSONObject snapshot=meta;
         if(snapshot.has("date"))return snapshot.optLong("date");
-        return inferredDate||time==0?null:Long.valueOf(time);
+        return missingTime()||baseTime()==0?null:Long.valueOf(baseTime());
     }
     String place(){return str("place");}
     boolean motion(){return meta.optLong("motion")>0;}
@@ -99,7 +105,9 @@ final class Media {
         for(int i=0;i<result.size();i++){
             Media next=result.get(i),old=known.get(next.key);
             // 媒体对象属于各自清单，只复用只读的元数据快照，避免旧相似结果仍引用上一轮的操作对象。
-            if(old!=null&&sameRecord(old,next))next.meta=old.meta;
+            if(old!=null&&sameRecord(old,next)){
+                next.meta=old.meta;next.added=old.added;next.movedTime=old.movedTime;next.movedPath=old.movedPath;next.movedInferred=old.movedInferred;
+            }
             else changed.add(next);
         }
         if(previous!=null&&changed.isEmpty()&&previous.size()==result.size())return previous;
@@ -108,6 +116,11 @@ final class Media {
         return result;
     }
     static List<Media> list(Context ctx,boolean trashed){return list(ctx,trashed,true);}
+    static Media published(Context ctx,Uri uri){
+        List<Media> rows=list(ctx,false,false,uri,null,true);
+        return rows.size()==1&&uri.equals(rows.get(0).uri)?rows.get(0):null;
+    }
+    static List<Media> forMove(Context ctx){return list(ctx,false,true,null,null,true);}
     static Set<String> trashKeys(Context ctx){
         // 刷新正常图库时只核对键，不再为回收站额外加载整库元数据或排序。
         Set<String> keys=new HashSet<>();
@@ -136,6 +149,9 @@ final class Media {
     private static List<Media> list(Context ctx,boolean trashed,boolean metadata){return list(ctx,trashed,metadata,null);}
     private static List<Media> list(Context ctx,boolean trashed,boolean metadata,Uri item){return list(ctx,trashed,metadata,item,null);}
     private static List<Media> list(Context ctx,boolean trashed,boolean metadata,Uri item,String[] ids){
+        return list(ctx,trashed,metadata,item,ids,false);
+    }
+    private static List<Media> list(Context ctx,boolean trashed,boolean metadata,Uri item,String[] ids,boolean strict){
         if(trashed&&Build.VERSION.SDK_INT<30)throw new UnsupportedOperationException();
         List<Media> result=new ArrayList<>();
         Set<Uri> seen=new HashSet<>();
@@ -173,7 +189,7 @@ final class Media {
                 args.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,ids);
             }
             try(Cursor c=ctx.getContentResolver().query(collection,fields,args,null)){
-                if(c==null)continue;
+                if(c==null){if(strict)throw new IllegalStateException("系统未返回完整媒体清单");continue;}
                 while(c.moveToNext()){
                     int type=files?c.getInt(14):source==1?3:1;
                     if(type!=MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE&&type!=MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)continue;
@@ -183,7 +199,9 @@ final class Media {
                         if(c.getInt(12)!=1)continue;
                         m.trashed=true;m.expires=c.getLong(13)*1000L;
                     }
-                    if(c.isNull(11)||c.isNull(0))continue;
+                    if(c.isNull(11)||c.isNull(0)){
+                        if(strict)throw new IllegalStateException("部分文件缺少存储卷或编号");continue;
+                    }
                     m.video=video;
                     if(!trashed)m.relativePath=c.getString(12);
                     m.uri=ContentUris.withAppendedId(video?MediaStore.Video.Media.getContentUri(c.getString(11)):MediaStore.Images.Media.getContentUri(c.getString(11)),c.getLong(0));
@@ -197,6 +215,7 @@ final class Media {
                 }
                 readable++;
             }catch(SecurityException ignore){
+                if(strict)throw new IllegalStateException("无法访问全部照片和视频，请核对权限");
                 // 只授予照片权限时，视频集合可能不可读。
             }catch(RuntimeException e){if(!trashed)throw e;}
         }
@@ -304,12 +323,12 @@ final class Media {
     static final class Store extends SQLiteOpenHelper {
         static Store instance;
         static synchronized Store get(Context c){if(instance==null)instance=new Store(c.getApplicationContext());return instance;}
-        Store(Context c){super(c,"gallery.sqlite",null,4);setWriteAheadLoggingEnabled(true);}
+        Store(Context c){super(c,"gallery.sqlite",null,5);setWriteAheadLoggingEnabled(true);}
         public void onCreate(SQLiteDatabase d){
             d.execSQL("CREATE TABLE info (k TEXT PRIMARY KEY, v TEXT)");
             d.execSQL("CREATE TABLE features (k TEXT,kind TEXT,ms INTEGER,v BLOB,words TEXT, PRIMARY KEY(k,kind,ms))");
             d.execSQL("CREATE TABLE done (k TEXT,kind TEXT,stamp TEXT,PRIMARY KEY(k,kind))");
-            createFeedback(d);createIndexes(d);EditHistory.create(d);
+            createFeedback(d);createIndexes(d);EditHistory.create(d);MoveBook.createTables(d);
         }
         private void createFeedback(SQLiteDatabase d){
             // 只保存主动反馈的查询和媒体引用，不复制照片或向量。更新原件后旧反馈不再生效。
@@ -324,6 +343,7 @@ final class Media {
             if(old<2)createFeedback(d);
             if(old<3)createIndexes(d);
             if(old<4)EditHistory.create(d);
+            if(old<5)MoveBook.createTables(d);
         }
         synchronized void vote(String query,Media m,int vote){
             // removed 仅用于拦截旧索引任务的迟到结果。恢复后用户可立即对当前媒体反馈，
@@ -411,6 +431,7 @@ final class Media {
             for(int start=0;start<changed.size();start+=400){
                 Map<String,Media> target=new HashMap<>();
                 for(Media m:changed.subList(start,Math.min(start+400,changed.size())))target.put(m.key,m);
+                MoveBook.hydrateDates(getReadableDatabase(),target,placeholders(target.size()));
                 String sql="SELECT k,v FROM info WHERE k IN ("+placeholders(target.size())+")";
                 try(Cursor c=getReadableDatabase().rawQuery(sql,target.keySet().toArray(new String[0]))){
                     while(c.moveToNext()){
@@ -429,6 +450,7 @@ final class Media {
         // 仍能找出待核对的旧记录，包括中断后只留下部分帧的项目和只有反馈的项目。
         // 已跟踪集合只存键，不保留 Media、JSON 或向量。新增反馈、部分帧和运行中队列也必须纳入。
         private Set<String> indexed;
+        synchronized void recheckIndexes(){indexed=null;}
         private final Set<String> queued=new HashSet<>();
         synchronized void queue(List<Media> items){for(Media item:items)queued.add(item.key);}
         synchronized void endSession(){queued.clear();}
@@ -528,7 +550,8 @@ final class Media {
                     String[] batch=ids.subList(i,Math.min(i+400,ids.size())).toArray(new String[0]);
                     String where="k IN ("+placeholders(batch.length)+")";
                     d.delete("features",where,batch);d.delete("done",where,batch);d.delete("feedback",where,batch);
-                    if(permanent){d.delete("info",where,batch);d.delete("edit_history",where,batch);}
+                    if(permanent){d.delete("info",where,batch);d.delete("edit_history",where,batch);
+                        d.delete("move_dates",where,batch);d.delete("move_files",where,batch);}
                 }
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}

@@ -101,6 +101,6 @@ final class SearchIntent {
         scene=body.replaceFirst("^穿(?:着)?(?=.{2,})","").trim();
     }
     boolean dated(){return from!=until;}
-    boolean missingDate(Media m){return !m.meta.has("date")&&(m.inferredDate||m.time==0);}
+    boolean missingDate(Media m){return !m.meta.has("date")&&(m.missingTime()||m.baseTime()==0);}
     boolean within(Media m){return !dated()||m.date()>=from&&m.date()<until;}
 }
