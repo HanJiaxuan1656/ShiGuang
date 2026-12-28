@@ -2,11 +2,11 @@
 
 用中文描述一个画面，找回手机里的照片和视频。拾光也能搜索手写标签、图片文字和视频对白，支持批量补上微信收图后缺失的拍摄时间和地点。
 
-**[下载 Android 完整版 v0.5.0](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.5.0/ShiGuang-0.5.0.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.5.0/ShiGuang-0.5.0.apk.sha256)
+**[下载 Android 完整版 v0.6.0](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.6.0/ShiGuang-0.6.0.apk)** · [最新版本](https://github.com/HanJiaxuan1656/ShiGuang/releases/latest) · [校验值](https://github.com/HanJiaxuan1656/ShiGuang/releases/download/v0.6.0/ShiGuang-0.6.0.apk.sha256)
 
 Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装包约 292 MB，含离线 AI 模型，无需账号、API Key 或个人服务器。
 
-**[v0.6.0 本地体验版使用指南](docs/拾光-v0.6.0.md)** · 新增空间清理、对比选片、标签管理、动态照片工具、局部和外部以图搜图、自然语言筛选、文字提取与识码。此版本尚未推送或发布，上方下载链接仍为已发布的 v0.5.0。
+**[v0.6.0 使用指南](docs/拾光-v0.6.0.md)** · 新增空间清理、对比选片、标签管理、动态照片工具、局部和外部以图搜图、自然语言筛选、文字提取与识码。
 
 ## 安装和第一次使用
 
@@ -56,7 +56,7 @@ Android 10 及以上，支持 arm64-v8a、armeabi-v7a 与 x86_64。完整安装�
 - **局部画面与视频补帧**：短边至少 448 像素的照片补充重叠区域向量，时长至少 2 秒的视频在常规采样间补帧。会增加分析时间和本机存储占用，查询时同一文件仍只出现一次。
 - **长图分段识字**：对长宽比至少 1.8、长边至少 1280 且短边至少 256 像素的图片分段识别，减少整张缩小时的小字遗漏。未完成的分段不用于搜索。
 
-详见 [v0.5.0 公开图库、搜索与文件保护验证](docs/v0.5.0-图库与搜索验证.md) 和 [3,000 张小图检索评测](docs/检索评测.md)。
+详见 [v0.6.0 公开图库、搜索与文件保护验证](docs/v0.6.0-图库与搜索验证.md) 和 [3,000 张小图检索评测](docs/检索评测.md)。
 
 ## 应用更新
 
