@@ -157,7 +157,7 @@ final class Media {
         if(trashed&&Build.VERSION.SDK_INT<30)throw new UnsupportedOperationException();
         List<Media> result=new ArrayList<>();
         Set<Uri> seen=new HashSet<>();
-        int readable=0;
+        int readable=0,denied=0;
         // 部分系统在分类集合中隐藏了已删除项，但仍通过文件集合公开它们。
         // 两条查询路径都必须读到 IS_TRASHED=1，不能根据文件名或相册消失推断删除。
         for(int source=0;source<(trashed?3:2);source++){
@@ -165,7 +165,9 @@ final class Media {
             Uri collection=files?MediaStore.Files.getContentUri("external"):
                     source==1?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             if(item!=null){
-                if((source==1)!=item.getPathSegments().get(1).equals("video"))continue;
+                List<String> segs=item.getPathSegments();
+                if(segs.size()<2)continue;
+                if((source==1)!=segs.get(1).equals("video"))continue;
                 collection=item;
             }
             String[] fields={"_id","_display_name","bucket_display_name","mime_type","_size","datetaken","date_added","date_modified","width","height",source==0?"orientation":"duration","volume_name"};
@@ -217,11 +219,12 @@ final class Media {
                 }
                 readable++;
             }catch(SecurityException ignore){
+                denied++;
                 if(strict)throw new IllegalStateException("无法访问全部照片和视频，请核对权限");
                 // 只授予照片权限时，视频集合可能不可读。
             }catch(RuntimeException e){if(!trashed)throw e;}
         }
-        if(trashed&&readable==0)throw new IllegalStateException("无法读取回收站");
+        if(trashed&&(readable==0||(denied>=2&&result.isEmpty())))throw new IllegalStateException("无法读取回收站");
         return metadata?hydrate(ctx,result,null,trashed):result;
     }
     // Android 10 (API 29) 会忽略 Bundle 中的 QUERY_ARG_SQL_SELECTION，需退回传统 selection 参数。
@@ -234,6 +237,7 @@ final class Media {
     // 外部批量移除时按卷和类型分组。集合查询必须完整读完才提交该批；失败或权限不明时宁可保留。
     // 部分 ROM 在分类集合隐藏回收站项，分类集合缺失时再查 MediaStore.Files 复核。
     static Set<String> confirmMissing(Context context,Set<String> requested){
+        if(Build.VERSION.SDK_INT<30)return Collections.emptySet();
         if(requested.size()<2)return confirmDeleted(context,requested);
         Map<Uri,List<String>> groups=new HashMap<>();
         for(String key:requested){
@@ -241,6 +245,7 @@ final class Media {
             if(!MediaStore.AUTHORITY.equals(uri.getAuthority())||uri.getFragment()==null)continue;
             try{ContentUris.parseId(uri);}catch(RuntimeException bad){continue;}
             Uri collection=ContentUris.removeId(uri.buildUpon().fragment(null).build());
+            if(collection.getPathSegments().size()<2)continue;
             groups.computeIfAbsent(collection,k->new ArrayList<>()).add(key);
         }
         Set<String> gone=new HashSet<>();
@@ -600,6 +605,7 @@ final class Media {
                     try(Cursor exists=d.rawQuery("SELECT 1 FROM done WHERE k=? AND kind=?",new String[]{to.key,kind})){
                         if(exists.moveToFirst())continue;
                     }
+                    d.delete("features","k=? AND kind=?",new String[]{to.key,kind});
                     d.execSQL("INSERT INTO features(k,kind,ms,v,words) SELECT ?,kind,ms,v,words FROM features WHERE k=? AND kind=?",
                             new Object[]{to.key,from.key,kind});
                     d.execSQL("INSERT INTO done(k,kind,stamp) VALUES(?,?,?)",new Object[]{to.key,kind,newStamp});

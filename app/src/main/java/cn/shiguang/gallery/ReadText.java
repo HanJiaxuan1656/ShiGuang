@@ -61,13 +61,16 @@ final class ReadText {
         try{
             Result code=new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(source)),options);
             return code.getBarcodeFormat()+"  "+code.getText();
-        }catch(NotFoundException e){return "";}
+        }catch(ReaderException e){return "";}
     }
     static Bitmap limit(Bitmap b,int max){
         double ratio=Math.min(1,max/(double)Math.max(b.getWidth(),b.getHeight()));
         return Bitmap.createScaledBitmap(b,Math.max(1,(int)(b.getWidth()*ratio)),Math.max(1,(int)(b.getHeight()*ratio)),true);
     }
     Page read(Media item,Engine engine,boolean preview)throws Exception{
+        return read(item,engine,preview,null);
+    }
+    Page read(Media item,Engine engine,boolean preview,java.util.concurrent.atomic.AtomicBoolean cancelled)throws Exception{
         Bitmap image=Engine.photo(a,item,12288,10000000);Page page=new Page();
         try{
             int w=page.w=image.getWidth(),h=page.h=image.getHeight();
@@ -75,16 +78,18 @@ final class ReadText {
             if(Math.max(w,h)>=1.65*Math.min(w,h))crops.addAll(IndexViews.crops(w,h,true));
             else crops.add(new Rect(0,0,w,h));
             for(Rect box:crops){
+                if(cancelled!=null&&cancelled.get())break;
                 Bitmap part=Bitmap.createBitmap(image,box.left,box.top,box.width(),box.height());
                 try{
                     Bitmap code=limit(part,1400);
                     try{String found=decode(code);if(!found.isEmpty())page.codes.add(found);}
                     finally{if(code!=part)code.recycle();}
+                    if(cancelled!=null&&cancelled.get())break;
                     List<Line> lines=new ArrayList<>();engine.ocr(part,lines);
                     for(Line line:lines){line.box.offset(box.left,box.top);page.add(line);}
                 }finally{if(part!=image)part.recycle();}
             }
-            if(preview)page.preview=limit(image,2600);
+            if(preview&&(cancelled==null||!cancelled.get()))page.preview=limit(image,2600);
             return page;
         }finally{if(page.preview!=image)image.recycle();}
     }
@@ -98,7 +103,7 @@ final class ReadText {
                     if(a.isDestroyed()||cancelled.get())return;
                     if(items.size()>1)all.append("\n\n【").append(item.name).append("】\n");
                     try{
-                        Page part=read(item,engine,items.size()==1);
+                        Page part=read(item,engine,items.size()==1,cancelled);
                         if(items.size()==1)page[0]=part;
                         String value=part.text();
                         all.append(value.isEmpty()?"（未识别到文字或条码）":value);

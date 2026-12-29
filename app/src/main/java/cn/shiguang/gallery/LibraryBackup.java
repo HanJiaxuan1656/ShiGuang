@@ -90,7 +90,9 @@ final class LibraryBackup {
         for(Map.Entry<String,?> e:prefs.entrySet()){
             String key=e.getKey();Object value=e.getValue();
             if(key.startsWith("album:")&&value instanceof Set){
-                String album=key.substring(6);albumNames.add(album);
+                String album=key.substring(6);
+                if(album.trim().isEmpty()||album.length()>60||album.indexOf('\0')>=0){skippedSettings++;continue;}
+                albumNames.add(album);
                 for(Object id:(Set<?>)value)if(id instanceof String){
                     want.add((String)id);membership.computeIfAbsent((String)id,k->new LinkedHashSet<>()).add(album);
                 }
@@ -194,7 +196,12 @@ final class LibraryBackup {
                     String key=it.next();if(!Arrays.asList(Metadata.EDITABLE).contains(key))throw new IOException("无效本机字段");
                     if(key.equals("date")){
                         long date=number(local.get(key));if(date<-62135596800000L||date>253402300799999L)throw new IOException("备份日期超出范围");
-                    }else text(local,key,32768);
+                    }else{
+                        String val=text(local,key,32768);
+                        if(val.indexOf('\0')>=0)throw new IOException("备份字段含非法字符");
+                        if(key.equals("gps")&&!val.isEmpty()&&Metadata.coords(val)==null)throw new IOException("备份坐标格式无效");
+                        if(key.equals("stars")&&!val.isEmpty()&&!val.matches("[1-5]"))throw new IOException("备份评分超出范围");
+                    }
                 }
                 out.records.add(new Record(name,digest,size,(Boolean)favorite,albums,local));
             }
@@ -317,7 +324,10 @@ final class LibraryBackup {
         EditHistory history=new EditHistory(a,"恢复本机信息");
         Map<String,?> prefs=a.p.getAll();SharedPreferences.Editor prefsEdit=a.p.edit();
         Map<String,Set<String>> albums=new LinkedHashMap<>();
+        Set<String> touchedAlbums=new LinkedHashSet<>();
         for(String album:before.data.albums)albums.put(album,new HashSet<>(a.p.getStringSet("album:"+album,Collections.emptySet())));
+        List<Runnable> undoLog=new ArrayList<>();
+        Map<String,JSONObject> priorInfo=new LinkedHashMap<>();
         for(Map.Entry<Record,Media> e:before.matches.entrySet()){
             Record r=e.getKey();Media m=current.matches.get(r),original=e.getValue();
             // 预览后媒体新增/变化、撤销权限时，只处理仍是当时预览的同一记录。新出现的项要重新预览。
@@ -330,20 +340,44 @@ final class LibraryBackup {
                 JSONObject next=Metadata.localChanges(m);int oldCount=next.length();
                 for(String key:before.additions.getOrDefault(r,Collections.emptySet()))
                     if(!next.has(key))put(next,key,r.edits.opt(key));
-                if(next.length()!=oldCount){history.local(m,next);result.edited++;}
+                if(next.length()!=oldCount){
+                    priorInfo.put(m.key,m.meta);
+                    history.local(m,next);result.edited++;
+                    final Media item=m;final JSONObject oldMeta=priorInfo.get(m.key);
+                    undoLog.add(()->{
+                        try{
+                            synchronized(a.db){
+                                android.database.sqlite.SQLiteDatabase d=a.db.getWritableDatabase();
+                                d.execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{item.key,oldMeta.toString()});
+                                d.execSQL("DELETE FROM edit_history WHERE batch=? AND k=?",new Object[]{history.batch,item.key});
+                                item.meta=oldMeta;
+                            }
+                        }catch(RuntimeException ignored){}
+                    });
+                }
                 if(r.favorite)prefsEdit.putBoolean("fav:"+m.key,true);
-                for(String album:r.albums)albums.get(album).add(m.key);
+                for(String album:r.albums){albums.get(album).add(m.key);touchedAlbums.add(album);}
                 result.matched++;
             }catch(InterruptedException stopped){Thread.currentThread().interrupt();result.skipped+=before.matches.size()-result.matched-result.skipped;break;}
             catch(Exception failure){result.skipped++;}
         }
-        albums.forEach((album,keys)->prefsEdit.putStringSet("album:"+album,keys));
+        // 只写回实际匹配到媒体的相册，以及本机原本不存在的新空相册；避免无意义重写未变动相册。
+        for(String album:before.data.albums){
+            if(touchedAlbums.contains(album)||!prefs.containsKey("album:"+album))
+                prefsEdit.putStringSet("album:"+album,albums.get(album));
+        }
         before.data.settings.forEach((key,value)->{
             if(before.newSettings.contains(key)&&!prefs.containsKey(key)){
                 if(value instanceof Integer)prefsEdit.putInt(key,(int)value);
                 else prefsEdit.putString(key,(String)value);
             }
         });
-        result.settingsSaved=prefsEdit.commit();return result;
+        result.settingsSaved=prefsEdit.commit();
+        if(!result.settingsSaved&&!undoLog.isEmpty()){
+            // SharedPreferences 写入失败时尽力回滚本批 SQLite 改动，避免半提交不一致。
+            for(int i=undoLog.size()-1;i>=0;i--)undoLog.get(i).run();
+            result.edited=0;
+        }
+        return result;
     }
 }

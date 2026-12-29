@@ -99,7 +99,12 @@ final class SearchIntent {
         textFirst=content.matches(".*(截图|截屏|聊天记录|文字|发票|票据|车票|订单|通知书|验证码|二维码|快递单|对白|字幕|说过|[0-9]{3,}).*");
         String area="",body=content;boolean fromLibrary=false;
         Matcher city=CITY.matcher(body);
-        if(channel.isEmpty()&&city.find())area=city.group(1);
+        if(channel.isEmpty()&&city.find()){
+            String candidate=city.group(1);
+            // 常见泛指场景词不当作城市名硬性约束，以免把正确画面压进“更多相关”。
+            if(!candidate.matches("海边|海滩|沙滩|山顶|山上|家里|家中|室内|户外|野外|路上|车里|街上|公园|校园|学校|公司|办公室|窗边|楼顶|树下|水边|草地|草坪|天空|雨中|雪地|夜晚|夜景|灯下|厨房|客厅|卧室|阳台"))
+                area=candidate;
+        }
         // 从本机已有地点中取最长前缀，不根据 GPS 猜城市，也不联网反查。无边界时不拆「北京工业大学」。
         String prefix=body.startsWith("在")?body.substring(1):body;
         if(channel.isEmpty()&&prefix.length()>=2&&(body.startsWith("在")||prefix.matches(".*[ 的穿拍].*")))for(Media item:library){

@@ -79,7 +79,7 @@ final class CollectionsPage {
             ImageView image=new ImageView(a);image.setBackground(a.bg(a.faint,16));image.setClipToOutline(true);
             if(first!=null){a.thumb(first,image);image.setBackground(a.bg(a.faint,16));}
             card.addView(image,MATCH,Math.min(a.dp(165),a.width()/3));a.space(card,7);
-            TextView label=a.txt(name+"  ·  "+count,14,a.ink,true);label.setSingleLine();card.addView(label);a.space(card,17);
+            TextView label=a.txt(name+"  ·  "+count,14,a.ink,true);label.setSingleLine();label.setEllipsize(android.text.TextUtils.TruncateAt.END);card.addView(label);a.space(card,17);
             a.click(card,()->a.album(name,members(name),Main.AlbumKind.VIRTUAL));
             card.setOnLongClickListener(v->{
                 new AlertDialog.Builder(a).setTitle("移除虚拟相册「"+name+"」？").setMessage("照片和视频仍保留在原位置。").setNegativeButton("取消",null).setPositiveButton("移除",(d,i)->{a.p.edit().remove("album:"+name).apply();a.render();}).show();return true;});
@@ -93,21 +93,29 @@ final class CollectionsPage {
         s.confirm("保存",()->{
             String title=name.getText().toString().trim();
             if(title.isEmpty()||title.length()>60||title.startsWith(".")||title.matches(".*[\\\\/:*?\"<>|].*")){a.toast("请使用有效名称");return;}
+            if(a.p.contains("album:"+title)){a.toast("已有同名相册，请换个名称或直接加入");return;}
             s.d.dismiss();save(items,title);
         });s.open();
     }
     void save(List<Media> list,String name){
+        save(list,name,true);
+    }
+    void save(List<Media> list,String name,boolean clearSelection){
         Set<String> keys=new LinkedHashSet<>(a.p.getStringSet("album:"+name,Collections.emptySet()));
         for(Media m:list)keys.add(m.key);
         a.p.edit().putStringSet("album:"+name,keys).apply();a.toast("已保存到「"+name+"」");
-        if(!a.showing){a.selected.clear();a.render();}
+        if(clearSelection&&!a.showing&&a.tab!=2){a.selected.clear();a.render();}
     }
     void add(List<Media> list){
+        add(list,true);
+    }
+    void add(List<Media> list,boolean clearSelection){
         Ui.Sheet s=a.new Sheet("加入相册");
         s.option("plus","新建虚拟相册","不占用额外照片空间",()->nameAlbum(list));
-        for(String key:a.p.getAll().keySet())if(key.startsWith("album:")){
+        List<String> keys=new ArrayList<>(a.p.getAll().keySet());Collections.sort(keys);
+        for(String key:keys)if(key.startsWith("album:")){
             String name=key.substring(6);
-            s.option("albums",name,"虚拟相册",()->save(list,name));
+            s.option("albums",name,"虚拟相册",()->save(list,name,clearSelection));
         }
         s.open();
     }
@@ -116,6 +124,7 @@ final class CollectionsPage {
         double[] xy=raw.isEmpty()?null:Metadata.coords(raw);
         String gps=xy==null?"":String.format(Locale.ROOT,"%.6f,%.6f",xy[0],xy[1]);
         String q=gps.isEmpty()?place:gps;
+        if(q.isEmpty()){a.toast("没有可用的地点或坐标");return;}
         try{a.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("geo:"+(gps.isEmpty()?"0,0":gps)+"?q="+Uri.encode(q))));}
         catch(Exception e){a.toast("未找到支持的地图应用");}
     }

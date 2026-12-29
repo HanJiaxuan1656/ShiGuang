@@ -82,6 +82,7 @@ final class Tags {
         s.box.addView(spinner);
         s.confirm("保存显示设置",()->{
             String group=name.getText().toString().trim();
+            if(tag.length()>256){a.toast("标签过长，无法保存显示设置");return;}
             if(group.length()>60){name.setError("分组名称最多 60 字符");return;}
             a.p.edit().putString("tagGroup:"+tag,group.isEmpty()?"未分组":group)
              .putInt("tagColor:"+tag,shades[spinner.getSelectedItemPosition()]).apply();s.d.dismiss();center();
@@ -115,13 +116,11 @@ final class Tags {
         type.setAdapter(a.spinnerAdapter(options));s.box.addView(type);
         EditText old=a.field("旧标签，多个表示任意一个",preset),value=a.field("新标签，空格或逗号分隔","");
         s.box.addView(old);a.space(s.box,6);s.box.addView(value);
-        LinearLayout shortcuts=a.col();s.box.addView(shortcuts);
         type.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
             public void onNothingSelected(AdapterView<?> v){}
             public void onItemSelected(AdapterView<?> v,android.view.View view,int pos,long id){
                 int mode=pos+(global?1:0);
                 old.setVisibility(mode==0||mode==3?8:0);value.setVisibility(mode==1?8:0);
-                shortcuts.removeAllViews();quick(shortcuts,mode==1?old:value);
             }
         });type.setSelection(start-(global?1:0));
         s.box.addView(a.body("替换或合并时，只修改含任一旧标签的项目。统一设置会替换每张照片的全部标签。"));
@@ -131,7 +130,11 @@ final class Tags {
             int op=type.getSelectedItemPosition()+(global?1:0),save=method.getSelectedItemPosition();
             String from=old.getText().toString(),to=value.getText().toString();
             if((op==1||op==2)&&split(from).isEmpty()){old.setError("请填写旧标签");return;}
-            if(op!=1&&split(to).isEmpty()){value.setError("请填写新标签");return;}
+            if(op!=1){
+                Set<String> target=split(to);
+                if(target.isEmpty()){value.setError("请填写新标签");return;}
+                for(String t:target)if(t.length()>256){value.setError("单个标签最多 256 字符");return;}
+            }
             if((save==0||save==3)&&Build.VERSION.SDK_INT<30){a.toast("Android 10 请使用另存新文件或仅本机");return;}
             Map<Media,String> plan=new LinkedHashMap<>();
             for(Media m:items){
@@ -139,11 +142,43 @@ final class Tags {
                 if(!next.equals(join(split(m.tags()))))plan.put(m,next);
             }
             if(plan.isEmpty()){a.toast("没有符合条件的改动");return;}
-            preview(s,plan,save,op==1?"":to);
+            String renameFrom=null,renameTo=null;
+            if(op==2){
+                Set<String> oldTags=split(from),newTags=split(to);
+                if(oldTags.size()==1&&newTags.size()==1){
+                    String src=oldTags.iterator().next(),dst=newTags.iterator().next();
+                    if(!src.equals(dst)){renameFrom=src;renameTo=dst;}
+                }
+            }
+            preview(s,plan,save,op==1?"":to,renameFrom,renameTo);
         });s.open();
 
     }
+    private void migrateStyle(String src,String dst){
+        if(src==null||dst==null||src.equals(dst))return;
+        android.content.SharedPreferences.Editor pe=a.p.edit();
+        boolean changed=false;
+        if(a.p.contains("tagGroup:"+src)){
+            if(!a.p.contains("tagGroup:"+dst))pe.putString("tagGroup:"+dst,a.p.getString("tagGroup:"+src,"未分组"));
+            pe.remove("tagGroup:"+src);changed=true;
+        }
+        if(a.p.contains("tagColor:"+src)){
+            if(!a.p.contains("tagColor:"+dst))pe.putInt("tagColor:"+dst,a.p.getInt("tagColor:"+src,0));
+            pe.remove("tagColor:"+src);changed=true;
+        }
+        String recent=a.p.getString("tagRecent","");
+        if(!recent.isEmpty()){
+            List<String> list=new ArrayList<>(split(recent));
+            boolean replaced=false;
+            for(int i=0;i<list.size();i++)if(list.get(i).equals(src)){list.set(i,dst);replaced=true;}
+            if(replaced){pe.putString("tagRecent",join(new LinkedHashSet<>(list)));changed=true;}
+        }
+        if(changed)pe.apply();
+    }
     void preview(Ui.Sheet sheet,Map<Media,String> plan,int save,String remember){
+        preview(sheet,plan,save,remember,null,null);
+    }
+    void preview(Ui.Sheet sheet,Map<Media,String> plan,int save,String remember,String renameFrom,String renameTo){
         List<Media> eligible=new ArrayList<>();List<String> rows=new ArrayList<>();
         Map<Media,String> before=new LinkedHashMap<>();
         for(Media m:plan.keySet()){
@@ -156,9 +191,12 @@ final class Tags {
             (save==2?"":"\n将保存预览中的完整标签，包含已有本机标签。")+(save==0?"覆盖后不能撤销。":""))
             .setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_list_item_1,rows),null)
             .setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
-                if(save!=2&&!a.original())return;
+                if(save!=2&&!a.original()){a.toast("授权后请重新点击确认保存");return;}
                 Editor editor=new Editor(a,eligible);editor.s=sheet;editor.save=save;editor.plannedTags=plan;editor.previousTags=before;editor.rememberTags=remember;
-                Runnable run=editor.new Batch(eligible,Collections.emptyMap(),false,false)::start;
+                Runnable run=()->{
+                    if(renameFrom!=null)migrateStyle(renameFrom,renameTo);
+                    editor.new Batch(eligible,Collections.emptyMap(),false,false).start();
+                };
                 if(save==0)a.authorize(eligible,run);else run.run();
             }).show();
     }

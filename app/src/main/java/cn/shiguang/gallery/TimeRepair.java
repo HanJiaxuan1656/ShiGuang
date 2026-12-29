@@ -118,13 +118,13 @@ final class TimeRepair {
     }
     private void manual(List<Media> items){
         LocalDate today=LocalDate.now();
-        new DatePickerDialog(a,(view,y,mo,d)->new TimePickerDialog(a,(v,h,mi)->{
-            LocalDateTime time=LocalDate.of(y,mo+1,d).atTime(h,mi);ZoneId zone=ZoneId.systemDefault();
+        new DatePickerDialog(a,(view,y,mo,d)->a.pickTime(12,0,0,false,(h,mi,sec)->{
+            LocalDateTime time=LocalDate.of(y,mo+1,d).atTime(h,mi,sec);ZoneId zone=ZoneId.systemDefault();
             if(zone.getRules().getValidOffsets(time).size()!=1){a.toast("该时间存在时区歧义，请另选时间");return;}
             long ms=time.atZone(zone).toInstant().toEpochMilli();
             if(ms>System.currentTimeMillis()){a.toast("请选择不晚于现在的拍摄时间");return;}
             Map<Media,Long> changes=new LinkedHashMap<>();for(Media m:items)changes.put(m,ms);preview(changes);
-        },12,0,true).show(),today.getYear(),today.getMonthValue()-1,today.getDayOfMonth()).show();
+        }),today.getYear(),today.getMonthValue()-1,today.getDayOfMonth()).show();
     }
     private void preview(Map<Media,Long> changes){preview(changes,"");}
     private void preview(Map<Media,Long> changes,String note){

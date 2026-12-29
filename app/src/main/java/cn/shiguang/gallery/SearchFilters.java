@@ -25,8 +25,21 @@ final class SearchFilters {
         // 匹配可识别的前缀，停在渠道标记之前，既保留日期和动词，又不拆开“标签：文字”。
         Matcher channel=CHANNEL.matcher(text);
         int split=channel.find()?channel.end():text.length();
-        channelText=text.substring(split).trim().replaceAll("\\s+"," ");
+        String rawChannel=text.substring(split).trim().replaceAll("\\s+"," ");
         String head=text.substring(0,split),when="";
+        // 若“文字：取件码”后面还跟着显式字段（如“标签：快递”），将后缀字段剥回 head，避免被吞入 OCR 正文。
+        if(!rawChannel.isEmpty()){
+            Matcher trailing=FIELD.matcher(rawChannel);
+            StringBuilder cleaned=new StringBuilder();int cursor=0;
+            while(trailing.find()){
+                cleaned.append(rawChannel,cursor,trailing.start()).append(' ');
+                head=(head+" "+trailing.group().trim()).trim();
+                cursor=trailing.end();
+            }
+            cleaned.append(rawChannel.substring(cursor));
+            rawChannel=cleaned.toString().trim().replaceAll("\\s+"," ");
+        }
+        channelText=rawChannel;
         Matcher fields=FIELD.matcher(head);StringBuffer rest=new StringBuffer();
         while(fields.find()){
             String value=fields.group(2);
@@ -111,8 +124,9 @@ final class SearchFilters {
         // 手填姓名按完整名字匹配；旧版已有姓名的用户可用本地人脸向量补充证据。
         Map<String,List<byte[]>> names=new HashMap<>();
         for(Map.Entry<String,?> e:a.p.getAll().entrySet())if(e.getKey().startsWith("person:")){
-            String name=String.valueOf(e.getValue()).trim().toLowerCase(Locale.ROOT);
-            if(people.contains(name))try{
+            String name=Search.norm(String.valueOf(e.getValue()));
+            boolean hit=false;for(String p:people)if(Search.norm(p).equals(name)){hit=true;break;}
+            if(!name.isEmpty()&&hit)try{
                 names.computeIfAbsent(name,k->new ArrayList<>()).add(Base64.decode(e.getKey().substring(7),Base64.NO_WRAP));
             }catch(IllegalArgumentException malformed){/* 旧数据损坏时仍可凭手动人物检索。 */}
         }
@@ -127,7 +141,7 @@ final class SearchFilters {
             }
         }
         pool.values().removeIf(m->{
-            for(String name:people)if(!includes(m.str("people"),name)&&!matched.getOrDefault(m,Collections.emptySet()).contains(name))return true;
+            for(String name:people)if(!includes(m.str("people"),name)&&!matched.getOrDefault(m,Collections.emptySet()).contains(Search.norm(name)))return true;
             return false;
         });
     }

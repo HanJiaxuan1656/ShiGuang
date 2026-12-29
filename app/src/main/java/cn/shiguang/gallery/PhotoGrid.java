@@ -14,7 +14,7 @@ final class PhotoGrid extends ListView {
     private boolean cancelChild;
     private final Paint marker=new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean drawMarker;
-    private View topButton,bottomButton;
+    private View topButton,bottomButton,edgePanel;
     private final Runnable hideMarker=()->{drawMarker=false;invalidate();};
 
     PhotoGrid(Main activity){
@@ -39,11 +39,18 @@ final class PhotoGrid extends ListView {
             }
         });
     }
-    void addEdgeButtons(LinearLayout filters){
-        View divider=new View(a);divider.setBackgroundColor(a.line);filters.addView(divider,a.dp(1),a.dp(22));
+    void addEdgeButtons(FrameLayout host){
+        LinearLayout panel=a.col();panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        android.graphics.drawable.GradientDrawable bg=a.bg((a.surface&0x00ffffff)|0xe0000000,23);
+        bg.setStroke(a.dp(1),a.line);panel.setBackground(bg);panel.setElevation(a.dp(4));
         topButton=a.icon("top","回到顶部",a.accent,()->jumpToEdge(false));
         bottomButton=a.icon("bottom","滑到底部",a.accent,()->jumpToEdge(true));
-        filters.addView(topButton);filters.addView(bottomButton);a.space(filters,5);
+        panel.addView(topButton,a.dp(46),a.dp(46));
+        View divider=new View(a);divider.setBackgroundColor(a.line);panel.addView(divider,a.dp(26),a.dp(1));
+        panel.addView(bottomButton,a.dp(46),a.dp(46));
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.END|Gravity.CENTER_VERTICAL);
+        lp.setMargins(0,0,a.dp(10),0);
+        edgePanel=panel;host.addView(panel,lp);
         updateEdges();
     }
     @Override protected void onLayout(boolean changed,int left,int top,int right,int bottom){
@@ -53,7 +60,9 @@ final class PhotoGrid extends ListView {
     }
     private void updateEdges(){
         if(topButton==null)return;
-        setAvailable(topButton,canScrollList(-1));setAvailable(bottomButton,canScrollList(1));
+        boolean up=canScrollList(-1),down=canScrollList(1);
+        setAvailable(topButton,up);setAvailable(bottomButton,down);
+        if(edgePanel!=null)edgePanel.setVisibility(up||down?VISIBLE:INVISIBLE);
     }
     private void setAvailable(View button,boolean available){
         button.setEnabled(available);button.setAlpha(available?1f:.32f);

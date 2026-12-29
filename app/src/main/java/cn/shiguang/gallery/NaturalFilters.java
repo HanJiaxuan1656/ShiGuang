@@ -76,7 +76,11 @@ final class NaturalFilters {
         });
         body=body.trim().replaceFirst("^的(?=\\S)","");
         body=consume(body,"(?:^|\\s)(?:设备|机型)[:：]([^\\s]+)",m->model(m.group(1)));
-        body=consume(body,"^(?:使用|用)(.{1,55}?)拍(?:摄)?的",m->model(m.group(1)));
+        body=consumeIf(body,"^(?:使用|用)(.{1,55}?)拍(?:摄)?的",m->{
+            String name=m.group(1).trim();
+            if(name.matches("手机|相机|单反|微单|平板|三脚架|自拍杆|无人机|镜头|滤镜|闪光灯|脚架|手"))return false;
+            model(name);return true;
+        });
         body=consume(body,"(?:^|\\s)(?:在)?([^\\s,，:：]{1,14}?(?:(?:或者|或)[^\\s,，:：]{1,14}?)+)拍(?:摄)?的",m->{
             String[] places=m.group(1).split("或者|或");
             tests.add((a,item)->{
@@ -99,20 +103,30 @@ final class NaturalFilters {
                 return weekday.equals("周末")?actual>=6:weekday.equals("工作日")?actual<=5:actual==day;
             });
         });
-        body=consume(body,"(?:^|\\s)(凌晨|早上|上午|中午|下午|晚上)?"+NUM+"[点时](?:(?:"+NUM.substring(1,NUM.length()-1)+")分)?(以前|之前|以后|之后|前|后)?(?:拍摄|拍|录制)?的?",m->{
-            double value=number(m.group(2));String period=m.group(1),when=m.group(3);
+        body=consume(body,"(?:^|\\s)(凌晨|早上|上午|中午|下午|晚上)?"+NUM+"[点时](?:("+NUM.substring(1,NUM.length()-1)+")分|(半))?(以前|之前|以后|之后|前|后)?(?:拍摄|拍|录制)?的?",m->{
+            double value=number(m.group(2));String period=m.group(1),minText=m.group(3),half=m.group(4),when=m.group(5);
             if(value<0||value>23||value!=Math.floor(value)){invalid=true;return;}
+            int minute=0;
+            if(half!=null)minute=30;
+            else if(minText!=null){
+                double mv=number(minText);
+                if(mv<0||mv>59||mv!=Math.floor(mv)){invalid=true;return;}
+                minute=(int)mv;
+            }
             int h=(int)value;
             // 裸写“12点”和“中午十二点”是正午；“凌晨/晚上十二点”是零点。“中午”仅 1–5 点加 12。
             boolean eveningMidnight=h==12&&"晚上".equals(period);
             if(h==12&&("凌晨".equals(period)||"晚上".equals(period)))h=0;
             else if("下午".equals(period)||"晚上".equals(period)){if(h>0&&h<12)h+=12;}
             else if("中午".equals(period)&&h>=1&&h<=5)h+=12;
-            int hour=eveningMidnight&&when!=null&&when.endsWith("前")?24:h;
+            int hour=h;
+            int target=eveningMidnight&&when!=null&&when.endsWith("前")&&minute==0?24*60:hour*60+minute;
             tests.add((a,item)->{
                 if(saved?item.added<=0:(!item.meta.has("date")&&(item.missingTime()||item.baseTime()==0)))return false;
-                int actual=date(item,saved).getHour();
-                return when==null?actual==hour:when.endsWith("前")?actual<hour:actual>=hour;
+                LocalDateTime dt=date(item,saved);
+                int actual=dt.getHour()*60+dt.getMinute();
+                if(when==null)return minText==null&&half==null?dt.getHour()==hour:actual==target;
+                return when.endsWith("前")?actual<target:actual>=target;
             });
         });
         body=consumeIf(body,"(?:^|\\s)(?:(?:文件大小|大小|时长|评分)[:：]?)?"+CMP+"\\s*"+NUM+"\\s*(kb|mb|gb|分钟|小时|秒钟|秒|星|分)(以上|以下|以内)?的?",m->{

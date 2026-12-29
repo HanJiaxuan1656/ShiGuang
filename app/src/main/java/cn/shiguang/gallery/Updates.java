@@ -330,37 +330,40 @@ final class Updates {
         options.setAppPackageName(c.getPackageName());options.setSize(r.size);
         if(Build.VERSION.SDK_INT>=31)options.setRequireUserAction(run.automatic?
             PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED:PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
-        int sessionId=installer.createSession(options);
+        int sessionId=-1;
         SharedPreferences p=prefs(c);
         String oldStatus=p.getString("status",""),oldDeferred=p.getString("deferred",null);
         boolean wrotePrefs=false;
-        try(PackageInstaller.Session session=installer.openSession(sessionId)){
-            MessageDigest md=MessageDigest.getInstance("SHA-256");
-            long copied=0;
-            try(InputStream in=new DigestInputStream(new FileInputStream(apk(c)),md);OutputStream out=session.openWrite("base.apk",0,r.size)){
-                byte[] buf=new byte[65536];int n;
-                while((n=in.read(buf))!=-1){
-                    ensureActive(c,run);
-                    copied+=n;if(copied>r.size)throw new VerifyException("安装包长度已变化");
-                    out.write(buf,0,n);
+        try{
+            sessionId=installer.createSession(options);
+            try(PackageInstaller.Session session=installer.openSession(sessionId)){
+                MessageDigest md=MessageDigest.getInstance("SHA-256");
+                long copied=0;
+                try(InputStream in=new DigestInputStream(new FileInputStream(apk(c)),md);OutputStream out=session.openWrite("base.apk",0,r.size)){
+                    byte[] buf=new byte[65536];int n;
+                    while((n=in.read(buf))!=-1){
+                        ensureActive(c,run);
+                        copied+=n;if(copied>r.size)throw new VerifyException("安装包长度已变化");
+                        out.write(buf,0,n);
+                    }
+                    session.fsync(out);
                 }
-                session.fsync(out);
+                StringBuilder hex=new StringBuilder();for(byte b:md.digest())hex.append(String.format(Locale.ROOT,"%02x",b&255));
+                if(copied!=r.size||!r.digest.equals(hex.toString()))throw new VerifyException("安装包校验未通过，已阻止安装");
+                ensureActive(c,run);
+                synchronized(Indexer.class){
+                    if(Main.changingFiles||Indexer.active||run.automatic&&(Main.visible||UpdateActivity.active))throw new IOException("请稍后在工具中安装");
+                }
+                Intent reply=new Intent(c,InstallResult.class).setAction(c.getPackageName()+".INSTALL."+sessionId);
+                PendingIntent callback=PendingIntent.getBroadcast(c,sessionId,reply,PendingIntent.FLAG_UPDATE_CURRENT|
+                    (Build.VERSION.SDK_INT>=31?PendingIntent.FLAG_MUTABLE:0));
+                SharedPreferences.Editor edit=p.edit().putString("status","等待系统安装").putInt("session",sessionId);
+                if(run.automatic)edit.putString("deferred",r.digest);
+                edit.commit();wrotePrefs=true;
+                session.commit(callback.getIntentSender());
             }
-            StringBuilder hex=new StringBuilder();for(byte b:md.digest())hex.append(String.format(Locale.ROOT,"%02x",b&255));
-            if(copied!=r.size||!r.digest.equals(hex.toString()))throw new VerifyException("安装包校验未通过，已阻止安装");
-            ensureActive(c,run);
-            synchronized(Indexer.class){
-                if(Main.changingFiles||Indexer.active||run.automatic&&(Main.visible||UpdateActivity.active))throw new IOException("请稍后在工具中安装");
-            }
-            Intent reply=new Intent(c,InstallResult.class).setAction(c.getPackageName()+".INSTALL."+sessionId);
-            PendingIntent callback=PendingIntent.getBroadcast(c,sessionId,reply,PendingIntent.FLAG_UPDATE_CURRENT|
-                (Build.VERSION.SDK_INT>=31?PendingIntent.FLAG_MUTABLE:0));
-            SharedPreferences.Editor edit=p.edit().putString("status","等待系统安装").putInt("session",sessionId);
-            if(run.automatic)edit.putString("deferred",r.digest);
-            edit.commit();wrotePrefs=true;
-            session.commit(callback.getIntentSender());
         }catch(Exception e){
-            try{installer.abandonSession(sessionId);}catch(Exception ignored){}
+            if(sessionId>=0)try{installer.abandonSession(sessionId);}catch(Exception ignored){}
             if(wrotePrefs){
                 SharedPreferences.Editor rollback=p.edit().remove("session").putString("status",oldStatus);
                 if(oldDeferred==null)rollback.remove("deferred");else rollback.putString("deferred",oldDeferred);

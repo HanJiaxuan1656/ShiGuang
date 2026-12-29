@@ -2,8 +2,18 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="updates.xml"/>
+        <exclude domain="sharedpref" path="sg.xml"/>
+        <exclude domain="database" path="gallery.sqlite"/>
+        <exclude domain="database" path="gallery.sqlite-journal"/>
+        <exclude domain="database" path="gallery.sqlite-wal"/>
+        <exclude domain="database" path="gallery.sqlite-shm"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="updates.xml"/>
+        <exclude domain="sharedpref" path="sg.xml"/>
+        <exclude domain="database" path="gallery.sqlite"/>
+        <exclude domain="database" path="gallery.sqlite-journal"/>
+        <exclude domain="database" path="gallery.sqlite-wal"/>
+        <exclude domain="database" path="gallery.sqlite-shm"/>
     </device-transfer>
 </data-extraction-rules>

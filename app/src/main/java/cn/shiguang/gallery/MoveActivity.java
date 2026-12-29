@@ -42,7 +42,7 @@ public final class MoveActivity extends Ui {
         ScrollView scroll=new ScrollView(this);page=col();pad(page,22,8);scroll.addView(page);fill(root,scroll);
     }
     private void home(){
-        closeScan();screen("换机与完整备份");
+        closeScan();if(!running)MoveTransfer.sweepTemp(this);screen("换机与完整备份");
         page.addView(txt("将拾光带到新手机",24,ink,true));
         page.addView(body("两台手机安装同版拾光，连接同一 Wi-Fi 或手机热点。扫码后核对数字，确认后才发送。传输时请保持本页打开，建议接上电源。"));
         LinearLayout actions=col();actions.setBackground(bg(tint,20));pad(actions,16,6);page.addView(actions);

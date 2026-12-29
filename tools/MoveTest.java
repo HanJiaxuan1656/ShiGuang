@@ -395,4 +395,46 @@ public class MoveTest {
         // 新机已删除的搜索反馈也不应被旧机重试复活。
         assertTrue(a.db.votes("门票",Collections.singletonMap(dst1.key,dst1)).isEmpty());
     }
+    @Test public void updateInstallFailureClearsDeferredWhileAbortKeepsIt(){
+        SharedPreferences p=Updates.prefs(a);
+        p.edit().putInt("session",91).putString("deferred","abc").commit();
+        Intent fail=new Intent(a.getPackageName()+".INSTALL.91")
+            .putExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,android.content.pm.PackageInstaller.STATUS_FAILURE);
+        new InstallResult().onReceive(a,fail);
+        assertFalse(p.contains("deferred"));
+        p.edit().putInt("session",92).putString("deferred","def").commit();
+        Intent abort=new Intent(a.getPackageName()+".INSTALL.92")
+            .putExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED);
+        new InstallResult().onReceive(a,abort);
+        assertEquals("def",p.getString("deferred",null));
+    }
+    @Test public void moveBookRejectsOutOfOrderFileRow()throws Exception{
+        File meta=File.createTempFile("bad-order",".tmp",a.getCacheDir());
+        try{
+            try(java.io.DataOutputStream out=new java.io.DataOutputStream(new FileOutputStream(meta))){
+                String hash=MoveTransfer.digest(photo);
+                Object[][] rows={
+                    {"header",MoveBook.MODEL,false,1,MoveJournal.token("origin-1")},
+                    {"file",hash,"a.jpg","image/jpeg","DCIM/Camera/",(long)photo.length,false,hash,1000L,1000L,false,false,new org.json.JSONArray(),new JSONObject(),"DCIM/Camera/"},
+                    {"vote",0,"猫",1},
+                    {"album","倒序非法相册"},
+                    {"end",0}
+                };
+                for(Object[] r:rows){
+                    org.json.JSONArray arr=new org.json.JSONArray();
+                    for(Object x:r)arr.put(x);
+                    byte[] bytes=arr.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    out.writeInt(bytes.length);out.write(bytes);
+                }
+            }
+            assertThrows(Exception.class,()->MoveBook.read(meta));
+        }finally{meta.delete();}
+    }
+    @Test public void editHistoryUndoAllowsLocalSaveFailedVariant()throws Exception{
+        Media m=add(1,"h.jpg",photo);
+        EditHistory h=new EditHistory(a,"本机改");
+        h.local(m,new JSONObject().put("tags","旧标签"));
+        h.file(m,new JSONObject(),new JSONObject(),"另存新文件（本机记录未更新）");
+        assertEquals(1,EditHistory.groups(a).get(0).available);
+    }
 }

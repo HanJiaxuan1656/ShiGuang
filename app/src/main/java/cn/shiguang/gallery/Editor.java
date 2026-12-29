@@ -66,8 +66,7 @@ final class Editor {
         if(items.size()>1)s.box.addView(a.menu("info","逐项查看原信息","",this::originals));
         s.box.addView(a.txt("标签",16,a.ink,true));a.space(s.box,6);
         add("tags","请添加标签，用空格分隔");
-        if(items.size()==1)new Tags(a).quick(s.box,fields.get("tags"));
-        else s.option("select","追加、删除或合并标签","进入独立标签操作，未保存的其他输入会丢弃",()->new Tags(a).edit(items));
+        if(items.size()>1)s.option("select","追加、删除或合并标签","进入独立标签操作，未保存的其他输入会丢弃",()->new Tags(a).edit(items));
         a.section(s.box,"拍摄时间与地点");
         s.box.addView(a.menu("photo","从其他照片复制","选择日期、时间、地点或标签",this::reference));
         LinearLayout r=a.row();s.box.addView(r);
@@ -116,7 +115,9 @@ final class Editor {
     }
     void time(){
         Calendar c=Calendar.getInstance();c.setTimeInMillis(hour==null?items.get(0).date():hour);
-        new TimePickerDialog(a,(v,h,min)->{c.set(11,h);c.set(12,min);c.set(13,0);c.set(Calendar.MILLISECOND,0);hour=c.getTimeInMillis();update();},c.get(11),c.get(12),true).show();
+        a.pickTime(c.get(11),c.get(12),c.get(13),true,(h,min,sec)->{
+            c.set(11,h);c.set(12,min);c.set(13,sec);c.set(Calendar.MILLISECOND,0);hour=c.getTimeInMillis();update();
+        });
     }
     void update(){
         dateButton.setText(day==null?commonTime("yyyy-MM-dd","日期不同"):fmt(day,"yyyy-MM-dd"));
@@ -435,6 +436,18 @@ final class Editor {
         }
         boolean migrateAssociations(Media oldItem,Media newItem,Set<String> writtenFields,boolean wroteDate){
             // 只向新副本追加收藏、虚拟相册、未覆盖的仅本机字段与已完成索引，保留原件记录供取消回收或恢复时使用。
+            boolean ok=true;
+            try{a.db.copyAnalysis(oldItem,newItem);}catch(RuntimeException failed){ok=false;}
+            JSONObject carry=Metadata.localChanges(oldItem);
+            for(String key:writtenFields)carry.remove(key);
+            if(wroteDate)carry.remove("date");
+            if(carry.length()>0){
+                try{
+                    JSONObject base=Metadata.readFile(a,newItem,true);
+                    a.db.saveFileEdit(newItem,Metadata.withLocal(base,carry));
+                }catch(Exception failed){ok=false;}
+            }
+            if(!ok)return false;
             android.content.SharedPreferences.Editor prefsEdit=a.p.edit();
             boolean changed=false;
             if(a.fav(oldItem)){prefsEdit.putBoolean("fav:"+newItem.key,true);changed=true;}
@@ -445,17 +458,7 @@ final class Editor {
                     prefsEdit.putStringSet(key,next);changed=true;
                 }
             }
-            if(changed)prefsEdit.apply();
-            try{a.db.copyAnalysis(oldItem,newItem);}catch(RuntimeException ignored){}
-            JSONObject carry=Metadata.localChanges(oldItem);
-            for(String key:writtenFields)carry.remove(key);
-            if(wroteDate)carry.remove("date");
-            if(carry.length()==0)return true;
-            try{
-                JSONObject base=Metadata.readFile(a,newItem,true);
-                a.db.saveFileEdit(newItem,Metadata.withLocal(base,carry));
-                return true;
-            }catch(Exception failed){return false;}
+            return !changed||prefsEdit.commit();
         }
         void finish(){
             if(rememberTags!=null&&!rememberTags.isEmpty())Tags.remember(a,rememberTags);

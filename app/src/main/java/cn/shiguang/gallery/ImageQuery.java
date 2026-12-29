@@ -42,7 +42,13 @@ final class ImageQuery {
     }
     void open(){
         Bitmap[] result={null};
-        a.work("读取参考图…",()->result[0]=Engine.photo(a,source,2400,4200000),()->show(result[0]));
+        a.workStart("读取参考图…",()->result[0]=Engine.photo(a,source,2400,4200000),()->{
+            if(a.isFinishing()||a.isDestroyed()){
+                if(result[0]!=null&&!result[0].isRecycled())result[0].recycle();
+            }else show(result[0]);
+        },null,()->{
+            if(result[0]!=null&&!result[0].isRecycled())result[0].recycle();
+        });
     }
     void show(Bitmap sample){
         Ui.Sheet sheet=a.new Sheet(external?"以图搜图":"框选搜图");
@@ -54,20 +60,22 @@ final class ImageQuery {
         a.space(row,8);
         row.addView(a.pill("提取文字",false,()->{sheet.d.dismiss();new ReadText(a).open(Collections.singletonList(source),"");}),a.weight());
         boolean[] handed={false};
-        if(external)sheet.option("calendar","查找原图与拍摄日期","比较整张画面，列出相似照片和参考日期",()->{handed[0]=true;find(sample,new Rect(0,0,sample.getWidth(),sample.getHeight()),true);});
+        if(external)sheet.option("calendar","查找原图与拍摄日期","比较整张画面，列出相似照片和参考日期",()->{
+            if(find(sample,new Rect(0,0,sample.getWidth(),sample.getHeight()),true))handed[0]=true;
+        });
         sheet.confirm("在本机查找相似画面",()->{
             Rect area=view.area();
             if(area.width()<12||area.height()<12){a.toast("选区太小，请重新框选");return;}
-            handed[0]=true;sheet.d.dismiss();find(sample,area,false);
+            if(find(sample,area,false)){handed[0]=true;sheet.d.dismiss();}
         });
         sheet.d.setOnDismissListener(d->{if(!handed[0]&&!sample.isRecycled())sample.recycle();});
         sheet.open();
     }
-    void find(Bitmap bitmap,Rect area,boolean originals){
+    boolean find(Bitmap bitmap,Rect area,boolean originals){
         List<Media> pool=new ArrayList<>(a.library);
         if(originals)pool.removeIf(m->m.video);
         Search answer=new Search(a,pool);
-        a.work("在本机匹配画面…",()->{
+        return a.workStart("在本机匹配画面…",()->{
             Bitmap part=Bitmap.createBitmap(bitmap,area.left,area.top,area.width(),area.height());
             try(Engine engine=new Engine(a)){
                 answer.byPixels(external?null:source,VisualRank.image(engine.visual(part),engine.fullFrame(part)));
@@ -82,7 +90,6 @@ final class ImageQuery {
             }
             if(a.showing){a.viewer.stop();a.showing=false;a.viewer=null;}
             a.selected.clear();a.tab=2;
-            if(originals)a.navigate(2);
             if(originals){
                 List<Media> ordered=answer.sorted();ordered.addAll(answer.sortedRelated());
                 Ui.Sheet s=a.new Sheet("可能的原图");
@@ -93,13 +100,13 @@ final class ImageQuery {
                     String date=item.captureDate()==null?"拍摄日期未知":Media.fmt(item.date(),"yyyy-MM-dd HH:mm");
                     row.addView(a.txt(date+"  "+item.place()+"\n"+item.w+" × "+item.h+" · "+item.name,14,a.ink,true),a.weight());
                     a.click(row,()->{
-                        s.d.dismiss();answer.expanded=true;a.showSimilar(answer);
+                        s.d.dismiss();a.navigate(2);answer.expanded=true;a.showSimilar(answer);
                         a.viewer=new Viewer(a);a.viewer.show(item);
                     });
                 }
-                s.confirm("查看全部匹配",()->{s.d.dismiss();a.showSimilar(answer);});s.open();
+                s.confirm("查看全部匹配",()->{s.d.dismiss();a.navigate(2);a.showSimilar(answer);});s.open();
             }else a.showSimilar(answer);
-        });
+        },null,()->{});
     }
     static final class Crop extends View {
         final Bitmap source;
@@ -121,6 +128,7 @@ final class ImageQuery {
             picture.set(x,y,w-x,h-y);
         }
         protected void onDraw(Canvas c){
+            if(source==null||source.isRecycled())return;
             paint.setStyle(Paint.Style.FILL);paint.setColor(Color.WHITE);c.drawBitmap(source,null,picture,paint);
             RectF box=new RectF(picture.left+picture.width()*selection.left,picture.top+picture.height()*selection.top,
                     picture.left+picture.width()*selection.right,picture.top+picture.height()*selection.bottom);

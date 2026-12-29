@@ -66,24 +66,31 @@ final class Cleanup {
         return true;
     }
     void start(){
-        if(a.busy||items.isEmpty()){a.toast("请先等待图库加载");return;}
+        if(items.isEmpty()){a.toast("请先等待图库加载");return;}
+        if(a.busy||!a.beginFileOp(false)){a.toast("请等待上次操作或分析完成");return;}
+        a.busy=true;
         original=a.has("ACCESS_MEDIA_LOCATION");
         ProgressDialog d=new ProgressDialog(a);
         d.setTitle("检查重复和相似画面");d.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         d.setMax(items.size());d.setMessage("正在本机检查，可随时取消");d.setCanceledOnTouchOutside(false);
         d.setOnCancelListener(x->cancelled=true);d.setButton(DialogInterface.BUTTON_NEGATIVE,"取消",(x,i)->cancelled=true);
-        d.show();
+        try{d.show();}catch(RuntimeException badToken){a.busy=false;a.endFileOp();return;}
+        if(a.io.isShutdown()){a.busy=false;a.endFileOp();try{d.dismiss();}catch(IllegalArgumentException ignored){}return;}
         a.io.execute(()->{
             try{
                 scan(d);
+                a.endFileOp();
                 a.ui.post(()->{
+                    a.busy=false;
                     try{if(d.isShowing())d.dismiss();}catch(IllegalArgumentException ignored){}
                     if(a.isFinishing()||a.isDestroyed()||cancelled)return;
                     if(!valid(a.library)){a.toast("图库已有变化，请重新检查");return;}
                     a.cleanup=this;summary();
                 });
             }catch(Throwable failure){
+                a.endFileOp();
                 a.ui.post(()->{
+                    a.busy=false;
                     try{if(d.isShowing())d.dismiss();}catch(IllegalArgumentException ignored){}
                     if(!a.isFinishing()&&!a.isDestroyed())a.toast("未能完成检查，请缩小范围后重试");
                 });
@@ -100,7 +107,7 @@ final class Cleanup {
         for(Media m:items){
             if(stop())return;
             if(++count%5==1||count==items.size()){
-                int progress=count;a.ui.post(()->{if(d.isShowing())d.setProgress(progress);});
+                int progress=count;a.ui.post(()->{if(!a.isDestroyed()&&d.isShowing())d.setProgress(progress);});
             }
             versions.put(m.key,m.stamp());
             if(m.size>=50L*1024*1024)big.add(m);
@@ -123,11 +130,12 @@ final class Cleanup {
                 }finally{bitmap.recycle();}
             }catch(Exception e){skipped++;}
         }
+        Set<Media> blurrySet=new HashSet<>(blurry);
         for(List<Media> group:byHash.values())if(group.size()>1){
             Print f=prints.get(group.get(0));
             if(f!=null)for(Media m:group){
                 prints.put(m,f);
-                if(!m.video&&f.sharp<5.5&&Math.min(m.w,m.h)>=256&&!blurry.contains(m))blurry.add(m);
+                if(!m.video&&f.sharp<5.5&&Math.min(m.w,m.h)>=256&&blurrySet.add(m))blurry.add(m);
             }
             exact.add(group);
         }

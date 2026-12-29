@@ -100,7 +100,8 @@ try{
   ConvertTo-SecureString $env:SG_SIGN -AsPlainText -Force |ConvertFrom-SecureString|Set-Content $pwFile
   keytool.exe -genkeypair -storetype PKCS12 -keystore $key -storepass:env SG_SIGN -alias shiguang -keyalg RSA -keysize 3072 -validity 10000 -dname 'CN=ShiGuang Local Android'
   Assert-BuildStep 'keytool'
- }else{
+ }elseif([string]::IsNullOrEmpty($env:SG_SIGN)){
+  if(!(Test-Path -LiteralPath $pwFile)){throw 'missing signing.dpapi; set env SG_SIGN to sign with existing keystore'}
   $pw=Get-Content $pwFile | ConvertTo-SecureString
   $env:SG_SIGN=[System.Net.NetworkCredential]::new('', $pw).Password
  }

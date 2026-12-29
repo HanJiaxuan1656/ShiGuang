@@ -357,7 +357,7 @@ public class FeaturesTest {
         Search.Query conflict=new Search.Query("大于四星以下的照片");
         assertTrue(conflict.filters.natural.invalid);
     }
-    @Test public void searchChannelAndScoreEdgeCases(){
+    @Test public void searchChannelAndScoreEdgeCases()throws Exception{
         Search.Query mixed=new Search.Query("旅游 文字：门票");
         assertEquals("ocr",mixed.intent.channel);
         assertTrue(mixed.terms.contains("旅游")&&mixed.terms.contains("门票"));
@@ -383,5 +383,28 @@ public class FeaturesTest {
         assertEquals("34.619000,112.454000",String.format(Locale.ROOT,"%.6f,%.6f",Metadata.coords("34.619，112.454")[0],Metadata.coords("34.619，112.454")[1]));
         Media rotated=new Media();rotated.w=4000;rotated.h=3000;rotated.orientation=90;
         assertEquals(3000,rotated.displayWidth());assertEquals(4000,rotated.displayHeight());
+        // 回归测试：分钟精确比较、8点半、泛指“手机”不误匹配设备型号、文字渠道后显式字段不被吞掉。
+        Media m810=make(false),m830=make(false),m845=make(false);
+        LocalDate d=LocalDate.of(2025,6,1);ZoneId z=ZoneId.systemDefault();
+        m810.time=d.atTime(8,10).atZone(z).toInstant().toEpochMilli();
+        m830.time=d.atTime(8,30).atZone(z).toInstant().toEpochMilli();
+        m845.time=d.atTime(8,45).atZone(z).toInstant().toEpochMilli();
+        Search.Query after830=new Search.Query("8点30分以后拍的照片");
+        Search.Query before830=new Search.Query("8点半以前拍的照片");
+        assertFalse(after830.filters.invalid);assertFalse(before830.filters.invalid);
+        Map<String,Media> p1=new LinkedHashMap<>();p1.put(m810.key,m810);p1.put(m830.key,m830);p1.put(m845.key,m845);
+        after830.filters.narrow(a,p1);
+        assertEquals(2,p1.size());assertFalse(p1.containsKey(m810.key));
+        Map<String,Media> p2=new LinkedHashMap<>();p2.put(m810.key,m810);p2.put(m830.key,m830);p2.put(m845.key,m845);
+        before830.filters.narrow(a,p2);
+        assertEquals(1,p2.size());assertTrue(p2.containsKey(m810.key));
+        Search.Query phoneQ=new Search.Query("用手机拍的猫");
+        assertTrue(phoneQ.filters.natural.tests.isEmpty());
+        Search.Query trail=new Search.Query("文字：取件码 标签：快递");
+        assertEquals("ocr",trail.intent.channel);
+        assertEquals("取件码",trail.intent.content);
+        assertTrue(trail.filters.tags.contains("快递"));
+        Search.Query beach=new Search.Query("在海边玩");
+        assertTrue(beach.intent.place.isEmpty());
     }
 }

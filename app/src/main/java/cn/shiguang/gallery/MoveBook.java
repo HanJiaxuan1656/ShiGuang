@@ -199,18 +199,20 @@ final class MoveBook {
         MoveBook b=new MoveBook();Set<String> seen=new HashSet<>();
         class Validator implements Reader {
             int expected=-1,last=-1;String channel;
+            int extraRows=0;boolean recordsStarted=false;
             final Set<String> seenChannels=new HashSet<>();
             Set<Long> seenMs=new HashSet<>();
-            private void requireText(JSONArray r,int i)throws Exception{check(!r.isNull(i)&&r.get(i) instanceof String);}
+            private void requireText(JSONArray r,int i,int max)throws Exception{check(!r.isNull(i)&&r.get(i) instanceof String&&r.getString(i).length()<=max);}
             public void accept(JSONArray r)throws Exception{
                 String kind=r.getString(0);
                 if(expected<0){check(kind.equals("header"));b.model=r.getString(1);b.includeAI=r.getBoolean(2);
                     if(r.length()>4){b.source=r.getString(4);check(b.source.matches("[A-Za-z0-9+/]{43}="));}
                     expected=r.getInt(3);check(expected>=0&&expected<=MAX_FILES);return;}
                 switch(kind){
-                    case "pref":{String key=r.getString(1);Object v=r.get(2);check(b.settings.size()<MAX_LIST&&setting(key,v)&&b.settings.put(key,v)==null);break;}
-                    case "album":{String name=r.getString(1);check(b.albums.size()<MAX_LIST&&!name.trim().isEmpty()&&name.length()<=60&&b.albums.add(name));break;}
+                    case "pref":{check(!recordsStarted);String key=r.getString(1);Object v=r.get(2);check(b.settings.size()<MAX_LIST&&setting(key,v)&&b.settings.put(key,v)==null);break;}
+                    case "album":{check(!recordsStarted);String name=r.getString(1);check(b.albums.size()<MAX_LIST&&!name.trim().isEmpty()&&name.length()<=60&&b.albums.add(name));break;}
                     case "file":{
+                        check(!recordsStarted);
                         Item item=new Item();item.id=r.getString(1);item.name=r.getString(2);item.mime=r.getString(3);item.path=r.getString(4);
                         item.size=r.getLong(5);item.video=r.getBoolean(6);item.hash=r.getString(7);
                         check(b.items.size()<expected&&seen.add(item.id)&&item.id.matches("[A-Za-z0-9+/]{43}=")&&item.hash.matches("[A-Za-z0-9+/]{43}="));
@@ -227,13 +229,17 @@ final class MoveBook {
                     }
                     case "end":check(expected==b.items.size());b.excluded=r.getInt(1);check(b.excluded>=0);break;
                     default:{
+                        recordsStarted=true;
+                        check(++extraRows<=2_000_000);
                         int id=r.getInt(1);check(id>=0&&id<b.items.size());
-                        if(kind.equals("vote")){check(Math.abs(r.getInt(3))==1&&!r.getString(2).isEmpty());b.feedback++;}
+                        if(kind.equals("vote")){requireText(r,2,2048);check(Math.abs(r.getInt(3))==1&&!r.getString(2).isEmpty());b.feedback++;}
                         else if(kind.equals("log")){
-                            requireText(r,2);requireText(r,4);requireText(r,6);requireText(r,7);requireText(r,8);
+                            requireText(r,2,128);requireText(r,4,512);requireText(r,6,512);requireText(r,7,128);requireText(r,8,65536);
                             check(r.getInt(11)==0||r.getInt(11)==1);r.getBoolean(5);r.getLong(3);
+                            if(!r.isNull(9)){requireText(r,9,65536);if(!r.getString(9).isEmpty())changes(new JSONObject(r.getString(9)));}
                             if(!r.isNull(10)){
-                                changes(new JSONObject(r.getString(9)));JSONObject applied=changes(new JSONObject(r.getString(10)));
+                                requireText(r,10,65536);
+                                JSONObject applied=changes(new JSONObject(r.getString(10)));
                                 Item item=b.items.get(id);
                                 if(r.getBoolean(5)&&r.getInt(11)==0&&item.overrides!=null&&EditHistory.same(item.overrides,applied))item.appliedBatch=r.getString(2);
                             }
@@ -244,6 +250,7 @@ final class MoveBook {
                             seenMs=new HashSet<>();
                         }else if(kind.equals("feature")){
                             check(id==last&&r.getString(2).equals(channel)&&seenMs.add(r.getLong(3)));
+                            if(!r.isNull(5))requireText(r,5,262144);
                             if(MODEL.equals(b.model)){
                                 boolean text=channel.equals("ocr")||channel.equals("voice")||channel.equals(Indexer.STRIPS);
                                 if(text)check(r.isNull(4)&&!r.isNull(5));

@@ -53,6 +53,7 @@ final class Engine implements AutoCloseable {
     static Bitmap photo(Context c,Media m,int max,double pixels)throws IOException{
         return ImageDecoder.decodeBitmap(ImageDecoder.createSource(c.getContentResolver(),m.uri),(dec,info,src)->{
             int w=info.getSize().getWidth(),h=info.getSize().getHeight();
+            if(w<=0||h<=0)return;
             double factor=Math.min(1,(double)max/Math.max(w,h));
             dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
             dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
@@ -62,7 +63,7 @@ final class Engine implements AutoCloseable {
         });
     }
     static byte[] encode(float[] v){
-        double norm=0;for(float x:v)norm+=x*x;
+        double norm=0;for(float x:v){double d=x;norm+=d*d;}
         norm=Math.sqrt(Math.max(norm,1e-14));
         byte[] bytes=new byte[v.length];
         for(int i=0;i<v.length;i++)bytes[i]=(byte)Math.round(v[i]*127/norm);
@@ -80,8 +81,10 @@ final class Engine implements AutoCloseable {
             String l;while((l=br.readLine())!=null)items.add(l);
         }return items;
     }
+    private static final java.util.regex.Pattern WORD_TOKENS=java.util.regex.Pattern.compile("[a-z0-9]+|[^\\s]");
     byte[] text(String phrase)throws Exception{
-        byte[] cached=textCache.get(phrase);
+        String keyNorm=java.text.Normalizer.normalize(phrase,java.text.Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).trim();
+        byte[] cached=textCache.get(keyNorm);
         if(cached!=null)return cached;
         if(vocab==null){
             Map<String,Integer> ids=new HashMap<>();int index=0;
@@ -91,7 +94,7 @@ final class Engine implements AutoCloseable {
         OrtSession s=session("text");
         long[][] ids=new long[1][52],mask=new long[1][52],types=new long[1][52];
         int i=0;ids[0][i++]=101;
-        java.util.regex.Matcher m=java.util.regex.Pattern.compile("[a-z0-9]+|[^\\s]").matcher(phrase.toLowerCase(Locale.ROOT));
+        java.util.regex.Matcher m=WORD_TOKENS.matcher(keyNorm);
         while(i<51&&m.find()){
             String word=m.group();
             for(int start=0;start<word.length()&&i<51;){
@@ -112,7 +115,7 @@ final class Engine implements AutoCloseable {
             }
             try(OrtSession.Result out=s.run(in)){
                 byte[] vector=encode(((float[][])out.get(0).getValue())[0]);
-                if(phrase.length()<=200)textCache.put(phrase,vector);
+                if(keyNorm.length()<=200)textCache.put(keyNorm,vector);
                 return vector;
             }
         }finally{for(OnnxTensor t:in.values())t.close();}
@@ -175,8 +178,8 @@ final class Engine implements AutoCloseable {
             int last=-1;StringBuilder word=new StringBuilder();
             for(float[] row:scores){
                 int best=0;for(int j=1;j<row.length;j++)if(row[j]>row[best])best=j;
-                if(best==0)last=0;
-                else if(best<=keys.size()&&row[best]>.35f){
+                if(best==0||row[best]<=.35f)last=0;
+                else if(best<=keys.size()){
                     if(best!=last)word.append(keys.get(best-1));
                     last=best;
                 }

@@ -15,7 +15,8 @@ final class EditHistory {
     static final String COPY="另存新文件",STILL_COPY="另存静态图",REBUILD="另存并回收原件";
     private static final String CAN_UNDO="h.applied IS NOT NULL AND h.undone=0 AND NOT EXISTS ("+
             "SELECT 1 FROM edit_history newer WHERE newer.k=h.k AND newer.id>h.id AND newer.undone=0 "+
-            "AND COALESCE(newer.method,'') NOT IN (?,?,?))";
+            "AND COALESCE(newer.method,'') NOT IN (?,?,?) "+
+            "AND COALESCE(newer.method,'') NOT LIKE '另存%（本机记录未更新）')";
     final Main a;
     final String batch=UUID.randomUUID().toString(),title;
     final long created=System.currentTimeMillis();
@@ -76,7 +77,7 @@ final class EditHistory {
     }
     void file(Media m,JSONObject before,JSONObject after,String method){
         try{
-            append(a.db.getWritableDatabase(),m,method,details(before,after),null,null);started=true;
+            synchronized(a.db){append(a.db.getWritableDatabase(),m,method,details(before,after),null,null);started=true;}
         }catch(RuntimeException failed){logFailed=true;}
     }
     static final class Group {
@@ -108,15 +109,47 @@ final class EditHistory {
                     .setNegativeButton("取消",null).setPositiveButton("清空",(w,j)->a.work("正在清空…",()->a.db.getWritableDatabase().delete("edit_history",null,null),()->a.toast("历史已清空"))).show()).show();
         });
     }
+    private static final class Entry {
+        final String key,text;
+        final Media media;
+        Entry(String key,String text,Media media){this.key=key;this.text=text;this.media=media;}
+    }
     private static void show(Main a,Group group){
-        List<String> details=new ArrayList<>();
+        List<Entry> details=new ArrayList<>();
         a.work("正在读取本批修改…",()->{
-            try(Cursor c=a.db.getReadableDatabase().rawQuery("SELECT name,method,detail,undone FROM edit_history WHERE batch=? ORDER BY id",new String[]{group.id})){
-                while(c.moveToNext())details.add(c.getString(0)+" · "+c.getString(1)+(c.getInt(3)==1?"（已撤销）":"")+c.getString(2));
+            Map<String,Media> current=new HashMap<>();for(Media m:a.library)current.put(m.key,m);
+            try(Cursor c=a.db.getReadableDatabase().rawQuery("SELECT k,name,method,detail,undone FROM edit_history WHERE batch=? ORDER BY id",new String[]{group.id})){
+                while(c.moveToNext()){
+                    String k=c.getString(0);
+                    details.add(new Entry(k,c.getString(1)+" · "+c.getString(2)+(c.getInt(4)==1?"（已撤销）":"")+c.getString(3),current.get(k)));
+                }
             }
         },()->{
+            android.widget.BaseAdapter adapter=new android.widget.BaseAdapter(){
+                public int getCount(){return details.size();}
+                public Object getItem(int i){return details.get(i);}
+                public long getItemId(int i){return i;}
+                public android.view.View getView(int i,android.view.View recycled,android.view.ViewGroup parent){
+                    Entry item=details.get(i);
+                    android.widget.LinearLayout row;android.widget.ImageView pic;android.widget.TextView label;
+                    if(recycled instanceof android.widget.LinearLayout){
+                        row=(android.widget.LinearLayout)recycled;
+                        pic=(android.widget.ImageView)row.getChildAt(0);
+                        label=(android.widget.TextView)row.getChildAt(2);
+                    }else{
+                        row=a.row();a.pad(row,16,10);row.setGravity(android.view.Gravity.TOP);
+                        pic=new android.widget.ImageView(a);pic.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+                        row.addView(pic,a.dp(52),a.dp(52));a.space(row,12);
+                        label=a.txt("",14,a.ink,false);row.addView(label,a.weight());
+                    }
+                    label.setText(item.text);
+                    if(item.media!=null)a.thumb(item.media,pic);
+                    else{pic.setTag(null);pic.setImageResource(R.drawable.logo);pic.setScaleType(android.widget.ImageView.ScaleType.CENTER_INSIDE);pic.setBackgroundColor(a.faint);}
+                    return row;
+                }
+            };
             AlertDialog.Builder b=new AlertDialog.Builder(a).setTitle("修改明细 · "+details.size()+" 项")
-                .setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_list_item_1,details),null).setNegativeButton("返回",(d,i)->open(a));
+                .setAdapter(adapter,null).setNegativeButton("返回",(d,i)->open(a));
             if(group.available>0)b.setPositiveButton("撤销本机修改",(d,i)->new AlertDialog.Builder(a).setTitle("撤销本批本机修改？")
                 .setMessage("最多 "+group.available+" 项。文件已变化、失去权限或之后又编辑过的项目将跳过。不会改写原件、删除副本或撤销收藏和相册归类。")
                 .setNegativeButton("取消",null).setPositiveButton("确认撤销",(w,j)->{
@@ -131,7 +164,7 @@ final class EditHistory {
         Map<String,Media> current=new HashMap<>();for(Media m:library)current.put(m.key,m);
         SQLiteDatabase d=a.db.getWritableDatabase();int count=0;
         // 不能越过尚未撤销的新修改。即使两次输入恰好相同，也只允许从后向前撤销。
-        String sql="SELECT id FROM edit_history h WHERE batch=? AND "+CAN_UNDO+" ORDER BY id";
+        String sql="SELECT id FROM edit_history h WHERE batch=? AND "+CAN_UNDO+" ORDER BY id DESC";
         // 先固定待处理 ID。写 undone 时会改变查询集合，不能一边写一边让游标重新填窗导致跳项。
         List<String> rows=new ArrayList<>();
         try(Cursor c=d.rawQuery(sql,new String[]{batch,COPY,STILL_COPY,REBUILD})){while(c.moveToNext())rows.add(c.getString(0));}

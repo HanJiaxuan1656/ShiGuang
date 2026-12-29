@@ -119,17 +119,18 @@ final class MoveLink implements Closeable {
                 listener=server;checkOpen();
                 long deadline=System.currentTimeMillis()+TTL;
                 int attempts=0;
+                String text=invite(local.address,server.getLocalPort(),cert);Ticket ticket=new Ticket(text);
+                qr.ready(text);
                 while(true){
                     long left=deadline-System.currentTimeMillis();
                     if(left<=0)throw new SocketTimeoutException("配对超时，请重新生成换机码");
                     server.setSoTimeout((int)Math.min(left,TTL));
-                    String text=invite(local.address,server.getLocalPort(),cert);Ticket ticket=new Ticket(text);
-                    if(attempts==0)qr.ready(text);
                     SSLSocket s=(SSLSocket)server.accept();
                     checkOpen();
+                    DataInputStream in;DataOutputStream out;
                     try{
                         s.setKeepAlive(true);s.setSoTimeout(15000);s.startHandshake();
-                        DataInputStream in=input(s.getInputStream());DataOutputStream out=output(s.getOutputStream());
+                        in=input(s.getInputStream());out=output(s.getOutputStream());
                         byte[] sent;
                         try{sent=Base64.decode(in.readUTF(),2);}catch(IllegalArgumentException bad){sent=new byte[0];}
                         if(!MessageDigest.isEqual(Base64.decode(ticket.secret,2),sent)){
@@ -138,11 +139,12 @@ final class MoveLink implements Closeable {
                             continue;
                         }
                         connection=s;server.close();
-                        try{return sendAuthenticated(s,in,out,job,ai,confirm);}finally{try{s.close();}catch(IOException ignored){}}
                     }catch(IOException unauthenticated){
                         try{s.close();}catch(IOException ignored){}
                         if(++attempts>=16)throw unauthenticated;
+                        continue;
                     }
+                    try{return sendAuthenticated(s,in,out,job,ai,confirm);}finally{try{s.close();}catch(IOException ignored){}}
                 }
             }
         }finally{try{keys().deleteEntry(ALIAS);}catch(Exception ignored){}close();}

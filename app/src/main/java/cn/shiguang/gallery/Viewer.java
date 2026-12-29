@@ -16,7 +16,36 @@ final class Viewer {
     Media m;
     VideoView video;
     MediaController controls;
-    File temp;
+    volatile File temp;
+    private final Object tempLock=new Object();
+    private int tempUsers;
+    private boolean tempDeletePending;
+    File useTemp(){
+        synchronized(tempLock){
+            if(temp==null||!temp.isFile())return null;
+            tempUsers++;return temp;
+        }
+    }
+    void setTemp(File file){
+        File stale=null;
+        synchronized(tempLock){
+            if(temp!=null&&temp!=file){
+                if(tempUsers>0)tempDeletePending=true;
+                else stale=temp;
+            }
+            temp=file;tempDeletePending=false;
+        }
+        if(stale!=null)stale.delete();
+    }
+    void releaseTemp(File file){
+        File stale=null;
+        synchronized(tempLock){
+            if(tempUsers>0)tempUsers--;
+            if(tempUsers==0&&tempDeletePending&&temp!=null){stale=temp;temp=null;tempDeletePending=false;}
+            else if(tempUsers==0&&file!=null&&file!=temp)stale=file;
+        }
+        if(stale!=null)stale.delete();
+    }
     FrameLayout stage;
     LinearLayout dock,top;
     boolean visible=true;
@@ -25,17 +54,25 @@ final class Viewer {
     void stop(){
         serial++;
         stopVideo();
-        if(temp!=null){temp.delete();temp=null;}
+        File stale=null;
+        synchronized(tempLock){
+            if(temp!=null){
+                if(tempUsers>0)tempDeletePending=true;
+                else{stale=temp;temp=null;tempDeletePending=false;}
+            }
+        }
+        if(stale!=null)stale.delete();
     }
     // Keep the search field, adapter, hit offsets and scroll position while viewing a result.
     int retained;
-    boolean favoritesChanged;
+    boolean favoritesChanged,openedDark;
+    void searchPendingClear(){a.searchPending=false;favoritesChanged=false;}
     void removeViewer(){
         a.root.removeViews(retained,a.root.getChildCount()-retained);
     }
     void close(){
         stop();a.showing=false;a.viewer=null;
-        if(retained==0){a.render();return;}
+        if(retained==0||a.dark!=openedDark){a.render();return;}
         removeViewer();a.window(false);
         for(int i=0;i<retained;i++)a.root.getChildAt(i).setVisibility(View.VISIBLE);
         if(favoritesChanged&&a.lastSearch!=null&&a.lastSearch.filtersFavorites()||a.searchPending)a.runSearch(true);
@@ -47,7 +84,7 @@ final class Viewer {
     void show(Media item){
         stop();int token=serial;
         if(!a.showing&&a.tab==2&&a.subset==null&&a.grid!=null){
-            retained=a.root.getChildCount();
+            retained=a.root.getChildCount();openedDark=a.dark;
             a.input.clearFocus();
             for(int i=0;i<retained;i++)a.root.getChildAt(i).setVisibility(View.GONE);
         }
@@ -56,19 +93,19 @@ final class Viewer {
         top.addView(a.icon("back","返回",Color.WHITE,this::close));
         LinearLayout l=a.col();l.setGravity(Gravity.CENTER_HORIZONTAL);
         l.addView(a.txt(fmt(m.date(),"yyyy年M月d日"),16,Color.WHITE,true),WRAP,WRAP);
-        TextView caption=a.txt(fmt(m.date(),"HH:mm")+(m.place().isEmpty()?"":"   ·   "+m.place()),12,0xffbbcac6,false);caption.setSingleLine();l.addView(caption,WRAP,WRAP);
+        TextView caption=a.txt(fmt(m.date(),"HH:mm")+(m.place().isEmpty()?"":"   ·   "+m.place()),12,0xffbbcac6,false);caption.setSingleLine();caption.setEllipsize(android.text.TextUtils.TruncateAt.END);l.addView(caption,WRAP,WRAP);
         top.addView(l,a.weight());if(!a.inTrash)top.addView(a.icon("more","更多",Color.WHITE,this::more));a.root.addView(top);
         stage=new FrameLayout(a);a.fill(a.root,stage);
         ImageView img=new ImageView(a);img.setScaleType(ImageView.ScaleType.FIT_CENTER);stage.addView(img,MATCH,MATCH);
         img.setImageBitmap(a.images.get(m.key+m.stamp()));
         if(!m.video){
             gestures(stage,img);
-            a.thumbs.execute(()->{
+            if(!a.viewers.isShutdown())a.viewers.execute(()->{
                 if(token!=serial)return;
                 try{
                     Bitmap b=Engine.photo(a,item,3500,16000000);
                     a.ui.post(()->{if(token==serial)img.setImageBitmap(b);else b.recycle();});
-                }catch(Throwable e){
+                }catch(Exception|OutOfMemoryError e){
                     if(token==serial)a.toast(item.trashed?"系统未提供预览，仍可尝试恢复":"原图暂不可用");
                 }
             });
@@ -121,8 +158,13 @@ final class Viewer {
     void motion(Media source,int token){
         if(video!=null)return;
         a.work("读取动态片段…",()->{
-            if(temp==null||!temp.isFile())temp=MotionTools.extract(a,source);
-        },()->{if(token==serial)play(Uri.fromFile(temp),0);});
+            File current=useTemp();
+            if(current!=null){releaseTemp(current);return;}
+            setTemp(MotionTools.extract(a,source));
+        },()->{
+            File current=temp;
+            if(token==serial&&current!=null&&current.isFile())play(Uri.fromFile(current),0);
+        });
     }
     void gestures(FrameLayout host,ImageView img){
         ScaleGestureDetector[] sgRef=new ScaleGestureDetector[1];

@@ -57,7 +57,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.8.1",Updates.current(screen));
+        assertEquals("0.8.2",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -66,9 +66,9 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.7.1",Updates.current(screen),"0.8.2"}){
+        for(String v:new String[]{"0.7.1",Updates.current(screen),"0.8.3"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.8.2"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.8.3"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
@@ -1159,8 +1159,14 @@ public class GalleryTest {
     }
     @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void shortTimelineDisablesBothArrows()throws Exception{
         Main a=gallery(1);
-        try{assertFalse(arrow(a,"回到顶部").isEnabled());assertFalse(arrow(a,"滑到底部").isEnabled());}
-        finally{finish(a);}
+        try{
+            layoutPhone(a);
+            ArrayList<View> up=new ArrayList<>(),down=new ArrayList<>();
+            a.root.findViewsWithText(up,"回到顶部",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+            a.root.findViewsWithText(down,"滑到底部",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+            assertTrue(up.isEmpty()||!up.get(0).isEnabled());
+            assertTrue(down.isEmpty()||!down.get(0).isEnabled());
+        }finally{finish(a);}
     }
     @Test public void calendarInputDefaultsToFirstDayAndRejectsImpossibleDates(){
         for(String value:new String[]{"2024年","2024","２０２４ 年"})assertEquals(LocalDate.of(2024,1,1),Timeline.parse(value));

@@ -33,7 +33,10 @@ public class InstallResult extends BroadcastReceiver {
             p.edit().remove("session").remove("verified").remove("deferred").remove("release").remove("reminded")
                 .remove("source").putString("status","更新完成").apply();
         }else{
-            p.edit().remove("session").apply();
+            SharedPreferences.Editor edit=p.edit().remove("session");
+            // 非用户主动取消的临时失败清除 deferred，避免后续后台检查永久跳过该版本。
+            if(status!=PackageInstaller.STATUS_FAILURE_ABORTED)edit.remove("deferred");
+            edit.apply();
             String msg=intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
             String detail=msg!=null&&!msg.trim().isEmpty()?"："+msg.trim().substring(0,Math.min(msg.trim().length(),100)):"";
             Updates.state(c,status==PackageInstaller.STATUS_FAILURE_ABORTED?"已取消安装，稍后可重试":"系统未完成安装，请检查权限与剩余空间"+detail);

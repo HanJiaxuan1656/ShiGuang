@@ -87,15 +87,21 @@ final class SmartAlbums {
         option(s,"大于 100 MB 的视频",new Rule(2,0,0,0,1,false,false));
         option(s,"缺少拍摄时间的照片",new Rule(1,0,0,0,0,true,false));
         a.section(s.box,"我的智能相册");
-        for(Map.Entry<String,?> e:new TreeMap<>(a.p.getAll()).entrySet())if(e.getKey().startsWith(PREFIX)&&e.getValue() instanceof String)try{
-            String name=e.getKey().substring(PREFIX.length());Rule rule=Rule.decode(new JSONObject((String)e.getValue()));
-            s.option("filter",name,rule.summary(),()->new AlertDialog.Builder(a).setTitle(name)
-                    .setItems(new String[]{"打开相册","编辑条件","移除此规则"},(d,i)->{
-                        if(i==0)show(name,rule);else if(i==1)form(name,rule);
-                        else new AlertDialog.Builder(a).setTitle("移除智能相册？").setMessage("仅删除规则，照片和视频不受影响。")
-                                .setNegativeButton("取消",null).setPositiveButton("移除",(w,j)->{a.p.edit().remove(PREFIX+name).apply();open();}).show();
-                    }).show());
-        }catch(JSONException invalid){/* 忽略不可用的规则，不以宽松条件替代。 */}
+        for(Map.Entry<String,?> e:new TreeMap<>(a.p.getAll()).entrySet())if(e.getKey().startsWith(PREFIX)&&e.getValue() instanceof String){
+            String name=e.getKey().substring(PREFIX.length());
+            try{
+                Rule rule=Rule.decode(new JSONObject((String)e.getValue()));
+                s.option("filter",name,rule.summary(),()->new AlertDialog.Builder(a).setTitle(name)
+                        .setItems(new String[]{"打开相册","编辑条件","移除此规则"},(d,i)->{
+                            if(i==0)show(name,rule);else if(i==1)form(name,rule);
+                            else new AlertDialog.Builder(a).setTitle("移除智能相册？").setMessage("仅删除规则，照片和视频不受影响。")
+                                    .setNegativeButton("取消",null).setPositiveButton("移除",(w,j)->{a.p.edit().remove(PREFIX+name).apply();open();}).show();
+                        }).show());
+            }catch(JSONException invalid){
+                s.option("trash",name,"规则已损坏，点击移除",()->new AlertDialog.Builder(a).setTitle("移除损坏的规则？")
+                        .setNegativeButton("取消",null).setPositiveButton("移除",(w,j)->{a.p.edit().remove(PREFIX+name).apply();open();}).show());
+            }
+        }
         s.open();
     }
     private void option(Ui.Sheet s,String name,Rule rule){s.option("filter",name,rule.summary(),()->show(name,rule));}
@@ -116,7 +122,12 @@ final class SmartAlbums {
         s.confirm("保存规则",()->{
             String next=title.getText().toString().trim();
             if(next.isEmpty()||next.length()>60){a.toast("名称须为 1–60 字符");return;}
-            if(!next.equals(name)&&a.p.contains(PREFIX+next)){a.toast("已有同名智能相册");return;}
+            if(!next.equals(name)&&a.p.contains(PREFIX+next)){
+                Object existing=a.p.getAll().get(PREFIX+next);
+                boolean corrupt=false;
+                if(existing instanceof String)try{Rule.decode(new JSONObject((String)existing));}catch(JSONException e){corrupt=true;}
+                if(!corrupt){a.toast("已有同名智能相册");return;}
+            }
             Rule rule=new Rule(type.getSelectedItemPosition(),source.getSelectedItemPosition(),days.getSelectedItemPosition(),
                     tags.getSelectedItemPosition(),size.getSelectedItemPosition(),missing.isChecked(),favorite.isChecked());
             android.content.SharedPreferences.Editor edit=a.p.edit();if(name!=null)edit.remove(PREFIX+name);

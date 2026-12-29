@@ -513,7 +513,7 @@ public class Main extends Ui {
                 filter=f;scrollRow=scrollY=0;render();
             }));space(l,7);
         }
-        // 箭头固定在筛选行右边，不跟着筛选项横滑，也不遮挡最右列照片或长按多选。
+        // 筛选行保持清爽，置顶/置底箭头悬浮在照片网格右侧中间。
         LinearLayout filters=row();filters.addView(hs,weight());root.addView(filters);
         if(!loaded){fill(root,center("正在读取本机媒体…"));return;}
         if(shown.isEmpty()){
@@ -521,14 +521,19 @@ public class Main extends Ui {
             empty.addView(center(filter==3?"暂未发现可识别的动态照片":"这里还没有内容"),MATCH,dp(75));
             if(library.isEmpty())empty.addView(pill("允许访问更多照片",true,this::grant),WRAP,WRAP);fill(root,empty);return;
         }
-        buildGrid(true);
-        grid.addEdgeButtons(filters);
+        FrameLayout holder=new FrameLayout(this);fill(root,holder);
+        buildGrid(true,holder);
+        grid.addEdgeButtons(holder);
     }
     TextView center(String s){TextView t=body(s);t.setGravity(Gravity.CENTER);return t;}
     boolean fav(Media m){return p.getBoolean("fav:"+m.key,false);}
-    void buildGrid(boolean groups){
+    void buildGrid(boolean groups){buildGrid(groups,null);}
+    void buildGrid(boolean groups,FrameLayout host){
         grid=new PhotoGrid(this);grid.setDivider(null);grid.setSelector(new ColorDrawable(0));
-        grid.setPadding(dp(3),0,dp(3),dp(12));grid.setAdapter(new Tiles(groups));fill(groups||inTrash?root:results,grid);grid.setSelectionFromTop(scrollRow,scrollY);
+        grid.setPadding(dp(3),0,dp(3),dp(12));grid.setAdapter(new Tiles(groups));
+        if(host!=null)host.addView(grid,MATCH,MATCH);
+        else fill(groups||inTrash?root:results,grid);
+        grid.setSelectionFromTop(scrollRow,scrollY);
     }
     class Tiles extends BaseAdapter {
         List<int[]> rows=new ArrayList<>();
@@ -635,7 +640,10 @@ public class Main extends Ui {
     void search(){
         LinearLayout l=row();l.setBackground(bg(faint,20));space(l,14);l.addView(glyph("search",21,muted));
         input=field(null,query);input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);input.setSelection(query.length());
-        input.setOnEditorActionListener((v,a,e)->{new SearchShortcuts(this).submit(query);hideKeyboard();runSearch(true);return true;});
+        input.setOnEditorActionListener((v,a,e)->{
+            if(e!=null&&e.getAction()!=KeyEvent.ACTION_DOWN)return true;
+            new SearchShortcuts(this).submit(query);hideKeyboard();runSearch(true);return true;
+        });
         l.addView(input,weight());l.addView(icon("close","清空",muted,()->{input.setText("");input.requestFocus();}));
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(MATCH,WRAP);lp.setMargins(dp(17),dp(6),dp(17),dp(8));root.addView(l,lp);
         results=col();fill(root,results);
@@ -712,7 +720,7 @@ public class Main extends Ui {
             if(item==null)db.resetVotes(current.feedbackKey);else db.vote(current.feedbackKey,item,vote);
         },()->{
             if(lastSearch!=current)return;
-            if(showing)viewer.close();
+            if(showing){viewer.searchPendingClear();viewer.close();}
             scrollRow=scrollY=0;runSearch(true);
         });
     }
@@ -885,28 +893,37 @@ public class Main extends Ui {
         work(title,job,next,null);
     }
     void work(String title,Job job,Runnable next,Runnable cancel){
-        if(isFinishing()||isDestroyed())return;
-        if(busy||!beginFileOp(false)){toast("请等待上次操作或分析完成");return;}
+        workStart(title,job,next,cancel,null);
+    }
+    boolean workStart(String title,Job job,Runnable next,Runnable cancel,Runnable onAbort){
+        if(isFinishing()||isDestroyed()||io.isShutdown()){if(onAbort!=null)onAbort.run();return false;}
+        if(busy||!beginFileOp(false)){toast("请等待上次操作或分析完成");if(onAbort!=null)onAbort.run();return false;}
         busy=true;
         ProgressDialog dlg=new ProgressDialog(this);dlg.setMessage(title);dlg.setCancelable(false);
         if(cancel!=null)dlg.setButton(DialogInterface.BUTTON_NEGATIVE,"停止",(dialog,i)->cancel.run());
-        try{dlg.show();}catch(RuntimeException badToken){busy=false;endFileOp();return;}
-        io.execute(()->{
-            // 只有正常返回才允许继续。部分媒体提供程序抛出的异常没有内容，不能把空消息当作成功。
-            String error=null;
-            try{job.go();}catch(Throwable e){
-                error=e.getMessage();
-                if(error==null||error.trim().isEmpty())error="操作失败，请检查权限和可用空间";
-            }
-            endFileOp();
-            final String message=error;
-            ui.post(()->{
-                busy=false;
-                try{if(dlg.isShowing())dlg.dismiss();}catch(IllegalArgumentException ignored){}
-                if(isFinishing()||isDestroyed())return;
-                if(message==null)next.run();else showText("操作未完成",message);
+        try{dlg.show();}catch(RuntimeException badToken){busy=false;endFileOp();if(onAbort!=null)onAbort.run();return false;}
+        try{
+            io.execute(()->{
+                // 只有正常返回才允许继续。部分媒体提供程序抛出的异常没有内容，不能把空消息当作成功。
+                String error=null;
+                try{job.go();}catch(Throwable e){
+                    error=e.getMessage();
+                    if(error==null||error.trim().isEmpty())error="操作失败，请检查权限和可用空间";
+                }
+                endFileOp();
+                final String message=error;
+                ui.post(()->{
+                    busy=false;
+                    try{if(dlg.isShowing())dlg.dismiss();}catch(IllegalArgumentException ignored){}
+                    if(isFinishing()||isDestroyed()){if(onAbort!=null)onAbort.run();return;}
+                    if(message==null)next.run();else{if(onAbort!=null)onAbort.run();showText("操作未完成",message);}
+                });
             });
-        });
+            return true;
+        }catch(java.util.concurrent.RejectedExecutionException closed){
+            busy=false;endFileOp();try{if(dlg.isShowing())dlg.dismiss();}catch(IllegalArgumentException ignored){}
+            if(onAbort!=null)onAbort.run();return false;
+        }
     }
     boolean original(){
         if(has("ACCESS_MEDIA_LOCATION"))return true;
@@ -942,6 +959,7 @@ public class Main extends Ui {
         if(request==ReadText.SAVE){
             String export=pendingText;pendingText=null;
             if(export==null)export=ReadText.takePending(this);
+            else new java.io.File(getCacheDir(),"pending-ocr.txt").delete();
             if(result==RESULT_OK&&export!=null&&data!=null)ReadText.export(this,data.getData(),export);
             else if(result==RESULT_OK&&export==null)toast("导出内容已失效，请重新提取文字");
             return;
@@ -960,7 +978,9 @@ public class Main extends Ui {
             viewer=null;showing=false;selected.clear();images.evictAll();
             if(keys.isEmpty()){recentlyDeleted();return;}
             work("正在核对删除结果…",()->{
-                Set<String> deleted=trashIndex.confirmPermanent(keys);
+                Set<String> deleted;
+                try{deleted=trashIndex.confirmPermanent(keys);}
+                catch(RuntimeException unavailable){toast("暂时无法核对永久删除结果，请稍后刷新回收站");return;}
                 if(!deleted.isEmpty()){
                     try{
                         db.removePermanently(deleted);
@@ -980,8 +1000,9 @@ public class Main extends Ui {
             if(showing)viewer.stop();
             viewer=null;showing=false;selected.clear();
             if(request==45){
+                library.removeIf(m->keys.contains(m.key));
                 navigate(0);
-                io.execute(()->{
+                if(!io.isShutdown())io.execute(()->{
                     try{
                         Set<String> confirmed=Media.trashKeys(this);
                         confirmed.retainAll(keys);
@@ -1014,26 +1035,29 @@ public class Main extends Ui {
         s.open();
     }
     void rename(List<Media> items){
+        if(Build.VERSION.SDK_INT<30){toast("Android 10 暂不支持原地重命名");return;}
         Sheet s=new Sheet(items.size()>1?"批量重命名":"重命名");
         s.box.addView(body(items.size()>1?"按选择顺序在名称后追加 _001、_002 等编号。系统可能自动处理重名。":"输入新名称，无需填写文件扩展名。"));
         EditText name=field("文件名，例如 洛阳旅行","");s.box.addView(name);
         s.confirm("重命名 "+items.size()+" 项",()->{
             String prefix=name.getText().toString().trim();
-            if(prefix.isEmpty()||prefix.startsWith(".")||prefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>180||prefix.matches(".*[\\\\/:*?\"<>|].*")){toast("请填写有效文件名");return;}
+            if(prefix.isEmpty()||prefix.startsWith(".")||prefix.endsWith(".")||prefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>180||prefix.matches("(?s).*[\\\\/:*?\"<>|\\x00-\\x1f\\x7f].*")){toast("请填写有效文件名");return;}
             s.d.dismiss();int[] count={0};
             authorize(items,()->work("正在重命名…",()->{
                 for(int i=0;i<items.size();i++){
                     Media m=items.get(i);int at=m.name.lastIndexOf('.');
                     String suffix=at<1?"":m.name.substring(at);
                     String number=items.size()==1?"":String.format(Locale.ROOT,"_%03d",i+1);
-                    ContentValues val=new ContentValues();val.put("_display_name",prefix+number+suffix);
+                    String target=prefix+number+suffix;
+                    if(target.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>255)continue;
+                    ContentValues val=new ContentValues();val.put("_display_name",target);
                     // 授权对话框可能停留很久。先逐项复核，再把身份条件带进更新，避免检查后记录又被替换。
                     if(!m.matchesRecord(this,m.size))continue;
                     String where="_id=? AND date_added=? AND _display_name=? AND _size=? AND is_pending=0 AND is_trashed=0";
                     String[] args={m.uri.getLastPathSegment(),Uri.parse(m.key).getFragment(),m.name,Long.toString(m.size)};
                     try{if(getContentResolver().update(m.uri,val,where,args)==1)count[0]++;}catch(RuntimeException ignored){}
                 }
-            },()->{toast("已重命名 "+count[0]+" / "+items.size()+" 项"+(count[0]==items.size()?"":"，已跳过变化或无法写入的文件"));reset();}));
+            },()->{toast("已重命名 "+count[0]+" / "+items.size()+" 项"+(count[0]==items.size()?"":"，已跳过变化、过长或无法写入的文件"));reset();}));
         });
         s.open();
     }
@@ -1067,7 +1091,7 @@ public class Main extends Ui {
             if(!inTrash)return;
             try{
                 PendingIntent action=MediaStore.createDeleteRequest(getContentResolver(),uris);
-                p.edit().putStringSet(DELETE_KEYS,keys).apply();
+                p.edit().putStringSet(DELETE_KEYS,keys).commit();
                 startIntentSenderForResult(action.getIntentSender(),DELETE_FOREVER,null,0,0,0);
             }catch(RuntimeException|IntentSender.SendIntentException e){
                 p.edit().remove(DELETE_KEYS).apply();
@@ -1099,7 +1123,7 @@ public class Main extends Ui {
             for(Media m:targets){uris.add(m.uri);keys.add(m.key);}
             try{
                 PendingIntent action=MediaStore.createTrashRequest(getContentResolver(),uris,!restore);
-                p.edit().putStringSet("trashRequest",keys).apply();
+                p.edit().putStringSet("trashRequest",keys).commit();
                 startIntentSenderForResult(action.getIntentSender(),restore?47:45,null,0,0,0);
             }catch(RuntimeException|IntentSender.SendIntentException ex){
                 p.edit().remove("trashRequest").apply();

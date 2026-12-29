@@ -30,11 +30,12 @@ final class MotionTools {
             return format==0||(format==1?"video/avc":"video/hevc").equals(codec);
         }
         static Track read(Main a,Media m)throws Exception{
+            if(!a.has("ACCESS_MEDIA_LOCATION"))throw new IOException("需要读取原件位置权限");
             long offset=m.meta.optLong("motion");
             if(offset<=0||offset>=m.size)throw new IOException();
             MediaExtractor ex=new MediaExtractor();
             try(AssetFileDescriptor fd=a.getContentResolver().openAssetFileDescriptor(
-                    a.has("ACCESS_MEDIA_LOCATION")?android.provider.MediaStore.setRequireOriginal(m.uri):m.uri,"r")){
+                    android.provider.MediaStore.setRequireOriginal(m.uri),"r")){
                 if(fd==null)throw new IOException();
                 ex.setDataSource(fd.getFileDescriptor(),fd.getStartOffset()+offset,m.size-offset);
                 for(int i=0;i<ex.getTrackCount();i++){
@@ -89,39 +90,48 @@ final class MotionTools {
         s.option("share","分享为 GIF","最长 6 秒，最多 48 帧，无声循环",()->share(true));s.open();
     }
     static File extract(Main a,Media m)throws Exception{
+        if(!a.has("ACCESS_MEDIA_LOCATION"))throw new IOException("请先允许「读取照片原件位置」以提取动态片段");
         long offset=m.meta.optLong("motion");
         if(offset<=0||offset>=m.size)throw new IOException("未找到可用的动态片段");
         File f=File.createTempFile("motion-",".mp4",a.getCacheDir());
         boolean ok=false;
         try{
-            try(InputStream in=m.open(a,a.has("ACCESS_MEDIA_LOCATION"));FileOutputStream out=new FileOutputStream(f)){
+            try(InputStream in=m.open(a,true);FileOutputStream out=new FileOutputStream(f)){
                 Metadata.skip(in,offset);Metadata.copy(in,out);
             }
             Metadata.verifyMovie(f);ok=true;return f;
         }finally{if(!ok)f.delete();}
     }
-    void ensure()throws Exception{
-        if(viewer.temp==null||!viewer.temp.isFile())viewer.temp=extract(a,photo);
+    File ensure()throws Exception{
+        File active=viewer.useTemp();
+        if(active!=null)return active;
+        File created=extract(a,photo);
+        viewer.setTemp(created);
+        active=viewer.useTemp();
+        if(active==null)throw new IOException("动态片段已关闭");
+        return active;
     }
     void prepare(boolean browse){
         int[] count={0};
         a.work("读取动态片段…",()->{
-            ensure();
-            if(browse){
-                try(MediaMetadataRetriever r=reader()){
-                    String n=r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT);
-                    if(n!=null)count[0]=Integer.parseInt(n);
-                    if(count[0]<1)throw new IOException("系统未提供逐帧信息，可尝试提取视频");
+            File file=ensure();
+            try{
+                if(browse){
+                    try(MediaMetadataRetriever r=reader(file)){
+                        String n=r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT);
+                        if(n!=null)count[0]=Integer.parseInt(n);
+                        if(count[0]<1)throw new IOException("系统未提供逐帧信息，可尝试提取视频");
+                    }
+                }else{
+                    Media video=new Media();video.video=true;video.mime="video/mp4";
+                    Metadata.duplicate(a,video,file,"拾光","动态_"+System.currentTimeMillis()+".mp4");
                 }
-            }else{
-                Media video=new Media();video.video=true;video.mime="video/mp4";
-                Metadata.duplicate(a,video,viewer.temp,"拾光","动态_"+System.currentTimeMillis()+".mp4");
-            }
+            }finally{viewer.releaseTemp(file);}
         },()->{if(viewer.serial==token&&browse)frames(count[0]);else if(!browse)a.toast("已保存视频到 DCIM/拾光");});
     }
-    MediaMetadataRetriever reader()throws Exception{
+    MediaMetadataRetriever reader(File file)throws Exception{
         MediaMetadataRetriever r=new MediaMetadataRetriever();
-        try{r.setDataSource(viewer.temp.getAbsolutePath());return r;}catch(Exception e){r.release();throw e;}
+        try{r.setDataSource(file.getAbsolutePath());return r;}catch(Exception e){r.release();throw e;}
     }
     static Bitmap frame(MediaMetadataRetriever r,int i)throws IOException{
         Bitmap b=r.getFrameAtIndex(i);
@@ -148,13 +158,16 @@ final class MotionTools {
                 try{
                     loader.execute(()->{
                         if(id!=revision.get())return;
-                        try(MediaMetadataRetriever r=reader()){
+                        File file=viewer.useTemp();
+                        if(file==null){a.ui.post(()->{if(id==revision.get())position.setText("动态片段已关闭");});return;}
+                        try(MediaMetadataRetriever r=reader(file)){
                             Bitmap bitmap=frame(r,i);
                             a.ui.post(()->{
                                 if(!s.d.isShowing()||id!=revision.get()){bitmap.recycle();return;}
                                 picture.setImageBitmap(bitmap);shown.set(i);position.setText("第 "+(i+1)+" / "+count+" 帧");
                             });
                         }catch(Throwable failure){a.ui.post(()->{if(id==revision.get())position.setText("此帧无法读取，请选择其他帧");});}
+                        finally{viewer.releaseTemp(file);}
                     });
                 }catch(java.util.concurrent.RejectedExecutionException ignored){}
             };
@@ -176,7 +189,11 @@ final class MotionTools {
         a.work("正在保存静态图…",()->{
             Bitmap bitmap;
             if(index<0)bitmap=Engine.photo(a,photo,6144,16000000);
-            else{ensure();try(MediaMetadataRetriever r=reader()){bitmap=frame(r,index);}}
+            else{
+                File file=ensure();
+                try(MediaMetadataRetriever r=reader(file)){bitmap=frame(r,index);}
+                finally{viewer.releaseTemp(file);}
+            }
             File f=null;
             try{
                 f=File.createTempFile("still-",".jpg",a.getCacheDir());
@@ -211,16 +228,17 @@ final class MotionTools {
         encoder.finishEncoding();
     }
     void share(boolean gif){
+        ShareFiles.sweep(a);
         File out=new File(ShareFiles.folder(a),UUID.randomUUID()+(gif?".gif":".mp4"));
         a.work("正在生成分享副本…",()->{
-            ensure();boolean ok=false;
+            File file=ensure();boolean ok=false;
             try{
                 try(BufferedOutputStream stream=new BufferedOutputStream(new FileOutputStream(out))){
-                    if(gif)try(MediaMetadataRetriever r=reader()){gif(r,stream);}
-                    else try(FileInputStream in=new FileInputStream(viewer.temp)){Metadata.copy(in,stream);}
+                    if(gif)try(MediaMetadataRetriever r=reader(file)){gif(r,stream);}
+                    else try(FileInputStream in=new FileInputStream(file)){Metadata.copy(in,stream);}
                 }
                 ok=true;
-            }finally{if(!ok)out.delete();}
+            }finally{viewer.releaseTemp(file);if(!ok)out.delete();}
         },()->a.send(new ArrayList<>(Collections.singletonList(Uri.parse("content://cn.shiguang.gallery.out/"+out.getName())))));
     }
 }

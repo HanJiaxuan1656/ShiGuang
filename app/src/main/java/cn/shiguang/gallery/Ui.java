@@ -20,6 +20,7 @@ abstract class Ui extends Activity {
     final Handler ui=new Handler(Looper.getMainLooper());
     final ExecutorService io=Executors.newSingleThreadExecutor(),searchThread=Executors.newSingleThreadExecutor();
     final ExecutorService thumbs=new ThreadPoolExecutor(3,3,15L,TimeUnit.SECONDS,new ArrayBlockingQueue<>(192),new ThreadPoolExecutor.DiscardOldestPolicy());
+    final ExecutorService viewers=Executors.newFixedThreadPool(2);
     final LruCache<String,Bitmap> images=new LruCache<String,Bitmap>((int)Math.min(Runtime.getRuntime().maxMemory()/8,72<<20)){
         protected int sizeOf(String k,Bitmap b){return b.getAllocationByteCount();}
     };
@@ -30,17 +31,33 @@ abstract class Ui extends Activity {
         accent=dark?0xff81dfcb:0xff086e60;tint=dark?0xff1a4038:0xffdff3ea;warm=dark?0xffffaa87:0xffb44b30;
     }
     void window(boolean black){
-        int light=black||dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        getWindow().getDecorView().setSystemUiVisibility(light|View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowInsetsController ctl=getWindow().getInsetsController();
+            if(ctl!=null){
+                int mask=WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS|WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                ctl.setSystemBarsAppearance(black||dark?0:mask,mask);
+            }
+        }else{
+            int light=black||dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            getWindow().getDecorView().setSystemUiVisibility(light|View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
         root.setBackgroundColor(black?Color.BLACK:base);
     }
     protected void onCreate(Bundle b){
         super.onCreate(b);colors();
         root=col();root.setOnApplyWindowInsetsListener((v,in)->{
-            v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());return in;});
+            if(android.os.Build.VERSION.SDK_INT>=30){
+                android.graphics.Insets box=in.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());
+                v.setPadding(box.left,box.top,box.right,box.bottom);
+            }else{
+                v.setPadding(in.getSystemWindowInsetLeft(),in.getSystemWindowInsetTop(),in.getSystemWindowInsetRight(),in.getSystemWindowInsetBottom());
+            }
+            return in;
+        });
         setContentView(root);window(false);
     }
-    protected void onDestroy(){ui.removeCallbacksAndMessages(null);thumbs.shutdownNow();io.shutdown();finishSearch();super.onDestroy();}
+    protected void onDestroy(){ui.removeCallbacksAndMessages(null);thumbs.shutdownNow();viewers.shutdownNow();io.shutdown();finishSearch();super.onDestroy();}
     void finishSearch(){searchThread.shutdownNow();}
     int dp(float d){return Math.round(getResources().getDisplayMetrics().density*d);}
     int width(){return root.getWidth()>0?root.getWidth():getResources().getDisplayMetrics().widthPixels;}
@@ -137,6 +154,40 @@ abstract class Ui extends Activity {
     }
     void toast(String msg){ui.post(()->{if(!isFinishing()&&!isDestroyed())Toast.makeText(this,msg,Toast.LENGTH_SHORT).show();});}
     void showText(String title,String s){if(!isFinishing()&&!isDestroyed())new AlertDialog.Builder(this).setTitle(title).setMessage(s).setPositiveButton("知道了",null).show();}
+    interface TimeChoice {void pick(int hour,int minute,int second);}
+    /** 直接输入数字时间，不展示圆形钟表表盘。 */
+    void pickTime(int hour,int minute,int second,boolean withSecond,TimeChoice choice){
+        if(isFinishing()||isDestroyed())return;
+        LinearLayout box=col();pad(box,20,16);
+        LinearLayout inputs=row();inputs.setGravity(Gravity.CENTER);box.addView(inputs);
+        EditText h=timeBox(String.format(java.util.Locale.ROOT,"%02d",hour),"时");
+        EditText m=timeBox(String.format(java.util.Locale.ROOT,"%02d",minute),"分");
+        EditText s=withSecond?timeBox(String.format(java.util.Locale.ROOT,"%02d",second),"秒"):null;
+        inputs.addView(h,weight());inputs.addView(txt("  :  ",20,ink,true));inputs.addView(m,weight());
+        if(s!=null){inputs.addView(txt("  :  ",20,ink,true));inputs.addView(s,weight());}
+        TextView hint=body(withSecond?"24 小时制（00–23 时，00–59 分、00–59 秒）":"24 小时制（00–23 时，00–59 分）");
+        hint.setGravity(Gravity.CENTER);box.addView(hint);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("输入时间").setView(box)
+                .setNegativeButton("取消",null).setPositiveButton("确定",null).create();
+        dialog.setOnShowListener(x->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            try{
+                int hh=Integer.parseInt(h.getText().toString().trim());
+                int mm=Integer.parseInt(m.getText().toString().trim());
+                int ss=s==null?0:Integer.parseInt(s.getText().toString().trim());
+                if(hh<0||hh>23||mm<0||mm>59||ss<0||ss>59)throw new NumberFormatException();
+                dialog.dismiss();choice.pick(hh,mm,ss);
+            }catch(NumberFormatException invalid){toast("请输入有效时间（00–23 时，00–59 分秒）");}
+        }));
+        if(dialog.getWindow()!=null)dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        dialog.show();h.requestFocus();h.selectAll();
+    }
+    private EditText timeBox(String value,String hint){
+        EditText e=field(hint,value);
+        e.setGravity(Gravity.CENTER);e.setTextSize(20);
+        e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        e.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2)});
+        return e;
+    }
     ArrayAdapter<String> spinnerAdapter(String[] items){
         return new ArrayAdapter<String>(this,android.R.layout.simple_spinner_item,items){
             @Override public View getView(int i,View recycled,ViewGroup parent){

@@ -60,6 +60,13 @@ final class Speech implements AutoCloseable {
             int channels=f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)?f.getInteger(MediaFormat.KEY_CHANNEL_COUNT):0;
             int rate=f.containsKey(MediaFormat.KEY_SAMPLE_RATE)?f.getInteger(MediaFormat.KEY_SAMPLE_RATE):0;
             codec=MediaCodec.createDecoderByType(f.getString(MediaFormat.KEY_MIME));codec.configure(f,null,null,0);codec.start();
+            try{
+                MediaFormat initial=codec.getOutputFormat();
+                if(initial.containsKey(MediaFormat.KEY_CHANNEL_COUNT))channels=initial.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                if(initial.containsKey(MediaFormat.KEY_SAMPLE_RATE))rate=initial.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                if(initial.getInteger(MediaFormat.KEY_PCM_ENCODING,AudioFormat.ENCODING_PCM_16BIT)!=AudioFormat.ENCODING_PCM_16BIT)
+                    throw new IOException("采样格式不兼容");
+            }catch(IllegalStateException ignored){}
             try(Recognizer rec=new Recognizer(model,16000f)){
                 rec.setWords(true);
                 MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
@@ -84,14 +91,15 @@ final class Speech implements AutoCloseable {
                             int nextRate=of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                             if(nextRate!=rate){rate=nextRate;phase=0;}
                         }
-                        if(of.getInteger(MediaFormat.KEY_PCM_ENCODING,2)!=AudioFormat.ENCODING_PCM_16BIT)throw new IOException("采样格式不兼容");
+                        if(of.getInteger(MediaFormat.KEY_PCM_ENCODING,AudioFormat.ENCODING_PCM_16BIT)!=AudioFormat.ENCODING_PCM_16BIT)throw new IOException("采样格式不兼容");
+                        stalls=0;continue;
                     }
                     if(slot<0){if(++stalls>1500)throw new IOException("解码超时");continue;}
                     stalls=0;
                     if(info.size>0){
                         if(channels<=0||rate<=0)throw new IOException("音频参数无效");
                         ByteBuffer raw=codec.getOutputBuffer(slot);
-                        if(raw!=null){
+                        if(raw!=null&&info.offset>=0&&info.offset<=raw.capacity()-info.size){
                             ByteBuffer b=raw.order(ByteOrder.nativeOrder());
                             b.position(info.offset);b.limit(info.offset+info.size);
                             long frames=info.size/(2L*channels);
@@ -115,7 +123,7 @@ final class Speech implements AutoCloseable {
     }
     private void add(Media.Store db,Media m,long ms,String json){
         org.json.JSONObject parsed=Media.json(json);
-        String words=parsed.optString("text").replace(" ","");
+        String words=parsed.optString("text").trim().replaceAll("(?<=[\\u4e00-\\u9fff])\\s+(?=[\\u4e00-\\u9fff])","");
         if(words.isEmpty())return;
         org.json.JSONArray items=parsed.optJSONArray("result");
         long at=ms;

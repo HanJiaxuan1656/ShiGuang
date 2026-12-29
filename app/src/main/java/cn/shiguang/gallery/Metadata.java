@@ -144,7 +144,11 @@ final class Metadata {
             }
         }else{
             try(InputStream s=m.open(ctx,original)){
-                if(m.size>65536)skip(s,m.size-65536);
+                long actual=m.size;
+                try(android.os.ParcelFileDescriptor pfd=ctx.getContentResolver().openFileDescriptor(original?MediaStore.setRequireOriginal(m.uri):m.uri,"r")){
+                    if(pfd!=null&&pfd.getStatSize()>0)actual=pfd.getStatSize();
+                }catch(Exception ignored){}
+                if(actual>65536)skip(s,actual-65536);
                 ByteArrayOutputStream buf=new ByteArrayOutputStream();
                 byte[] block=new byte[8192];int read;
                 while((read=s.read(block))!=-1){
@@ -198,18 +202,29 @@ final class Metadata {
         return display;
     }
     static void skip(InputStream s,long n)throws IOException{
-        while(n>0){long a=s.skip(n);if(a<=0){if(s.read()<0)throw new EOFException();a=1;}n-=a;}
+        byte[] discard=null;
+        while(n>0){
+            long a=s.skip(n);
+            if(a<=0){
+                if(discard==null)discard=new byte[8192];
+                int got=s.read(discard,0,(int)Math.min(n,discard.length));
+                if(got<0)throw new EOFException();
+                a=got;
+            }
+            n-=a;
+        }
     }
     static long movieOffset(InputStream s,long size)throws IOException{
-        // Standard motion JPEG contains a trailing ISO BMFF movie. Scan in bounded blocks.
-        byte[] buf=new byte[65536+12];long start=Math.max(0,size-32L*1024*1024);
-        skip(s,start); int prev=0,n;
+        // Standard motion JPEG contains a trailing ISO BMFF movie. Scan all blocks without skipping large tails.
+        byte[] buf=new byte[65536+12];long start=0;
+        int prev=0,n;
         while((n=s.read(buf,prev,65536))>0){
-            for(int i=4;i+7<n+prev;i++)if(buf[i]=='f'&&buf[i+1]=='t'&&buf[i+2]=='y'&&buf[i+3]=='p'
+            int total=n+prev;
+            for(int i=4;i+7<total;i++)if(buf[i]=='f'&&buf[i+1]=='t'&&buf[i+2]=='y'&&buf[i+3]=='p'
                     &&buf[i-4]==0&&buf[i-3]==0&&buf[i-2]==0&&(buf[i-1]&255)>=12)
                 return start+i-4;
-            int keep=Math.min(12,n+prev);System.arraycopy(buf,n+prev-keep,buf,0,keep);
-            start+=n+prev-keep;prev=keep;
+            int keep=Math.min(12,total);System.arraycopy(buf,total-keep,buf,0,keep);
+            start+=total-keep;prev=keep;
         }return 0;
     }
     static void copy(InputStream src,OutputStream dst)throws IOException{
@@ -367,12 +382,15 @@ final class Metadata {
             if(q.has("gps")&&q.optString("gps").isEmpty())
                 for(String tag:new String[]{ExifInterface.TAG_GPS_LATITUDE,ExifInterface.TAG_GPS_LATITUDE_REF,
                         ExifInterface.TAG_GPS_LONGITUDE,ExifInterface.TAG_GPS_LONGITUDE_REF,
-                        ExifInterface.TAG_GPS_ALTITUDE,ExifInterface.TAG_GPS_ALTITUDE_REF})
+                        ExifInterface.TAG_GPS_ALTITUDE,ExifInterface.TAG_GPS_ALTITUDE_REF,
+                        ExifInterface.TAG_GPS_DATESTAMP,ExifInterface.TAG_GPS_TIMESTAMP,
+                        ExifInterface.TAG_GPS_PROCESSING_METHOD,ExifInterface.TAG_GPS_IMG_DIRECTION,
+                        ExifInterface.TAG_GPS_IMG_DIRECTION_REF})
                     e.setAttribute(tag,null);
             for(String k:new String[]{"model","author"})if(q.has(k)){
-                String val=q.getString(k);
-                e.setAttribute(k.equals("model")?ExifInterface.TAG_MODEL:ExifInterface.TAG_ARTIST,
-                    val.isEmpty()||!val.matches("[ -~]*")?null:val);
+                String val=q.getString(k),exifTag=k.equals("model")?ExifInterface.TAG_MODEL:ExifInterface.TAG_ARTIST;
+                if(val.isEmpty())e.setAttribute(exifTag,null);
+                else if(val.matches("[ -~]*"))e.setAttribute(exifTag,val);
             }
             byte[] xmpForWrite=dates!=DateWrite.KEEP&&q.has("date")?syncXmpDates(old,q.getLong("date")):old;
             e.setAttribute(ExifInterface.TAG_XMP,xml(q,xmpForWrite));e.saveAttributes();
@@ -399,6 +417,10 @@ final class Metadata {
             BitmapFactory.decodeFile(staged.getPath(),opts);if(opts.outWidth<=0)throw new IOException("图像校验失败");
         }
         if(!check.has("tags")||!check.optString("tags").equals(q.optString("tags")))throw new IOException("标签未通过校验");
+        if(m.video){
+            for(String k:new String[]{"date","gps","note"})if(q.has(k)&&!Objects.equals(check.optString(k,""),q.optString(k,"")))
+                throw new IOException("视频信息写入未通过校验");
+        }
         return false;
     }
     // 只有在打开写入流前被拒绝才允许补授权。已经打开的流可能截断了文件，必须先回滚。
@@ -547,9 +569,22 @@ final class Metadata {
             incomplete=true;
             OutputStream stream;
             try{stream=openForWrite(c,m);}catch(WriteDenied denied){incomplete=false;throw denied;}
-            try{send(c,m,tmp,stream,savedHash);incomplete=false;}catch(Exception ex){
+            boolean wroteTmp=false;
+            try{
+                try(OutputStream out=stream;InputStream s=new FileInputStream(tmp)){copy(s,out);}
+                wroteTmp=true;
+                if(!savedHash.equals(hash(m.open(c,true))))throw new IOException("文件回读失败");
+                incomplete=false;
+            }catch(Exception ex){
                 try{
                     if(!m.matchesRecord(c,-1))throw new IOException("记录已变化");
+                    // 若回读成功且内容既非原件也非本次写入版本，说明期间被外部应用改写，绝不覆盖回滚。
+                    if(wroteTmp){
+                        String currentHash=null;
+                        try{currentHash=hash(m.open(c,true));}catch(IOException unreadable){currentHash=null;}
+                        if(currentHash!=null&&!currentHash.equals(originalHash)&&!currentHash.equals(savedHash))
+                            throw new IOException("文件已被其他应用修改");
+                    }
                     send(c,m,source,openForWrite(c,m),originalHash);incomplete=false;
                 }catch(Exception failed){
                     throw new IOException("未能确认原件完整，请到工具页恢复为副本，不要卸载应用",failed);

@@ -26,13 +26,14 @@ final class JpegTime {
                 long pos=r.getFilePointer();
                 if(length<0||pos+length>r.length())throw new IOException("JPEG 段长度无效");
                 if(marker==0xe2&&length>=4&&r.readInt()==0x4d504600)result.protectedImage=true;
+                if(marker==0xeb)result.protectedImage=true; // APP11 (JUMBF / C2PA / ISO 21496-1 增益图等含偏移段)
                 if(marker==0xe1){
                     byte[] segment=new byte[length];r.readFully(segment);
                     String text=new String(segment,java.nio.charset.StandardCharsets.ISO_8859_1);
                     if(text.startsWith("Exif\0\0")){
                         if(result.start>=0)result.multipleExif=true;
                         result.start=pos+6;result.end=pos+length;
-                    }else if(text.contains("hdrgm:")||text.contains("GainMap")||text.contains("hdr-gain-map/")){
+                    }else if(text.contains("hdrgm:")||text.contains("GainMap")||text.contains("hdr-gain-map/")||text.contains("iso:gainmap")||text.contains("HasExtendedXMP")){
                         result.protectedImage=true;
                     }
                 }

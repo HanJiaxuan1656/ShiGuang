@@ -111,8 +111,8 @@ final class MoveTransfer {
         try(DataInputStream in=read(uri)){return receive(in,null,confirm);}
     }
     MoveBook send(DataOutputStream out,DataInputStream requests,boolean ai)throws Exception{
-        ready();File meta=File.createTempFile("sg-send-",".tmp",c.getCacheDir());
-        space(c.getCacheDir(),0);
+        ready();File meta=File.createTempFile("sg-send-",".tmp",c.getNoBackupFilesDir());
+        space(c.getNoBackupFilesDir(),0);
         try{
             List<Media> originals=Media.forMove(c);
             MoveBook book=MoveBook.write(c,meta,originals,ai,status);sendBook(out,meta);
@@ -136,7 +136,7 @@ final class MoveTransfer {
         }finally{meta.delete();}
     }
     void verifyArchive(DataInputStream in)throws Exception{
-        File meta=File.createTempFile("sg-verify-",".tmp",c.getCacheDir());
+        File meta=File.createTempFile("sg-verify-",".tmp",c.getNoBackupFilesDir());
         try{
             MoveBook b=receiveBook(in,meta);long bytes=0;
             for(Item f:b.items){
@@ -247,6 +247,12 @@ final class MoveTransfer {
             if(!publishRequested)try{resolver.delete(uri,"is_pending=1 AND date_added=?",new String[]{Uri.parse(pendingKey).getFragment()});}catch(RuntimeException ignored){}
         }
     }
+    static void sweepTemp(Context c){
+        File[] list=c.getNoBackupFilesDir().listFiles((dir,name)->name.startsWith("sg-")&&name.endsWith(".tmp"));
+        if(list!=null)for(File f:list)f.delete();
+        File[] legacy=c.getCacheDir().listFiles((dir,name)->(name.startsWith("sg-send-")||name.startsWith("sg-verify-")||name.startsWith("sg-receive-"))&&name.endsWith(".tmp"));
+        if(legacy!=null)for(File f:legacy)f.delete();
+    }
     static File part(Context c,Item f){return new File(c.getNoBackupFilesDir(),"move-"+f.id.replace('/','_')+f.hash.replace('/','_')+".part");}
     private void receiveFile(Item f,DataInputStream in,DataOutputStream requests,String title,long done,long total)throws Exception{
         File part=part(c,f);boolean existing=f.dst!=null;
@@ -275,7 +281,7 @@ final class MoveTransfer {
         journal.fileReady(f);part.delete();
     }
     Result receive(DataInputStream in,DataOutputStream requests,Confirm confirm)throws Exception{
-        ready();File meta=File.createTempFile("sg-receive-",".tmp",c.getCacheDir());
+        ready();File meta=File.createTempFile("sg-receive-",".tmp",c.getNoBackupFilesDir());
         try{
             MoveBook b=receiveBook(in,meta);long need=match(b);
             String preview=MoveBook.state(c);

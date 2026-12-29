@@ -78,7 +78,7 @@ public class Indexer extends Service {
     }
     static volatile String[] counts;
     static volatile int stage=-1;
-    private boolean timedOut,ownsRun;
+    private volatile boolean timedOut,ownsRun;
     private NotificationManager nm;
     private long last;
     private Notification note(){
@@ -157,8 +157,10 @@ public class Indexer extends Service {
     public void onTimeout(int startId,int fgsType){timedOut=true;pause(this);stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
     public void onDestroy(){if(ownsRun)stop=true;super.onDestroy();}
     private void publish(Progress progress){
+        if(stop||timedOut)return;
         counts=progress.rows.clone();
         if(SystemClock.elapsedRealtime()-last>1500){
+            if(stop||timedOut)return;
             nm.notify(23,note());last=SystemClock.elapsedRealtime();
         }
     }
@@ -176,6 +178,7 @@ public class Indexer extends Service {
         for(int k=0;k<KINDS.length;k++)if(enabled[k])db.queue(progress.pending.get(k));
         counts=progress.rows.clone();
         SharedPreferences p=ctx.getSharedPreferences("sg",0);
+        SharedPreferences fails=ctx.getSharedPreferences("index_fails",0);
         int errors=0;
         for(int k=0;k<KINDS.length&&!stop;k++){
             if(!enabled[k]||progress.pending.get(k).isEmpty())continue;
@@ -188,6 +191,15 @@ public class Indexer extends Service {
                     boolean extra=k==0&&progress.extraOnly.contains(m.key);
                     String kind=extra?"visualFull":KINDS[k];
                     boolean both=k==0&&!extra&&m.needsFullFrame();
+                    String failKey=kind+":"+m.key;
+                    String failRecord=fails.getString(failKey,null);
+                    int failCount=0;
+                    if(failRecord!=null){
+                        int sep=failRecord.lastIndexOf('|');
+                        if(sep>0&&m.stamp().equals(failRecord.substring(0,sep)))try{failCount=Integer.parseInt(failRecord.substring(sep+1));}catch(NumberFormatException ignored){}
+                    }
+                    // 同一文件同一版本连续失败满 3 次后暂缓跳过，避免坏图永久饿死后续老照片和其他通道。
+                    if(failCount>=3){errors++;continue;}
                     if(extra)status="正在补充完整画面";
                     if(power.getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE){status="温度较高，已暂停";return;}
                     if((automatic||p.getBoolean("charge",false))&&!ctx.getSystemService(BatteryManager.class).isCharging()){status="连接充电器后请继续分析";return;}
@@ -203,6 +215,8 @@ public class Indexer extends Service {
                                 long step=IndexViews.step(m.duration,detail);
                                 int got=0;int[] prev=null;
                                 for(long ms=IndexViews.start(m.duration,detail);ms<Math.max(m.duration,1L)&&!stop&&!db.removed(m);ms+=step){
+                                    if(power.getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE){status="温度较高，已暂停";return;}
+                                    if((automatic||p.getBoolean("charge",false))&&!ctx.getSystemService(BatteryManager.class).isCharging()){status="连接充电器后请继续分析";return;}
                                     // 补帧需要最近的实际帧；只找关键帧会重复命中上一段画面。
                                     int mode=detail?MediaMetadataRetriever.OPTION_CLOSEST:MediaMetadataRetriever.OPTION_CLOSEST_SYNC;
                                     Bitmap b=r.getScaledFrameAtTime(ms*1000,mode,864,864);
@@ -224,16 +238,19 @@ public class Indexer extends Service {
                         }
                         if(!stop&&!db.removed(m)){
                             db.mark(m,kind);if(both)db.mark(m,"visualFull");
+                            if(failRecord!=null)fails.edit().remove(failKey).apply();
                             if(extra)progress.finishExtra(m,true);else progress.finish(k,true);
                             reporter.show(progress);consecutive=0;
                         }
                     }catch(Exception|OutOfMemoryError e){
                         if(stop||db.removed(m))continue;
                         db.begin(m,kind);if(both)db.begin(m,"visualFull");
+                        fails.edit().putString(failKey,m.stamp()+"|"+(failCount+1)).apply();
                         errors++;
                         if(extra)progress.finishExtra(m,false);else progress.finish(k,false);
                         reporter.show(progress);
-                        if(++consecutive>=8){status=LABELS[k]+" 暂停 · "+e.getClass().getSimpleName()+"，请重试";return;}
+                        // 当前通道连续失败 8 次时暂停该通道并继续后续通道，不再阻断整个队列。
+                        if(++consecutive>=8){status=LABELS[k]+" 暂停 · "+e.getClass().getSimpleName()+"，已继续其他项目";break;}
                     }
                 }
             }

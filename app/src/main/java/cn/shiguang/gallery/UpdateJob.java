@@ -9,6 +9,7 @@ public class UpdateJob extends JobService {
     private volatile JobParameters current;
     static void schedule(Context c,boolean replace){
         JobScheduler scheduler=c.getSystemService(JobScheduler.class);
+        if(scheduler==null)return;
         if(Updates.mode(c)==Updates.OFF){
             scheduler.cancel(ID);
             Updates.cancelAutomatic();

@@ -34,7 +34,7 @@ final class Compare {
         top.addView(a.icon("albums","将保留项加入相册",a.accent,()->{
             List<Media> keep=new ArrayList<>();for(int i=0;i<state.length;i++)if(state[i]==1)keep.add(list.get(i));
             if(keep.isEmpty()){a.toast("请先将照片标为保留");return;}
-            new CollectionsPage(a).add(keep);
+            new CollectionsPage(a).add(keep,false);
         }));
         top.addView(a.pill("还原",false,()->{zoom=1;tx=ty=0;sync();}));
         LinearLayout pair=a.row();a.fill(l,pair);
@@ -62,6 +62,15 @@ final class Compare {
             scan.request(remove,list,d::dismiss);
         });l.addView(done);
         d.setOnDismissListener(dialog->{for(int i=0;i<2;i++)revisions.incrementAndGet(i);});
+        l.setOnApplyWindowInsetsListener((v,in)->{
+            if(android.os.Build.VERSION.SDK_INT>=30){
+                android.graphics.Insets box=in.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+                v.setPadding(box.left+a.dp(10),box.top+a.dp(12),box.right+a.dp(10),box.bottom+a.dp(12));
+            }else{
+                v.setPadding(in.getSystemWindowInsetLeft()+a.dp(10),in.getSystemWindowInsetTop()+a.dp(12),in.getSystemWindowInsetRight()+a.dp(10),in.getSystemWindowInsetBottom()+a.dp(12));
+            }
+            return in;
+        });
         d.setContentView(l);d.show();d.getWindow().setLayout(MATCH,MATCH);
         load(0);load(1);
     }
@@ -90,7 +99,8 @@ final class Compare {
         boolean needsPrint=!scan.prints.containsKey(m);
         boolean suggested=index[side]==0&&scan==a.cleanup;
         int token=revisions.incrementAndGet(side);
-        a.thumbs.execute(()->{
+        if(a.viewers.isShutdown())return;
+        a.viewers.execute(()->{
             if(token!=revisions.get(side))return;
             Bitmap b=null;
             boolean handed=false;
@@ -132,7 +142,7 @@ final class Compare {
             public boolean onDown(MotionEvent e){return true;}
             public boolean onDoubleTap(MotionEvent e){zoom=zoom>1?1:3;sync();return true;}
             public boolean onScroll(MotionEvent e,MotionEvent n,float x,float y){
-                if(!pinch.isInProgress()&&frame.getWidth()>0&&frame.getHeight()>0){tx-=x/frame.getWidth();ty-=y/frame.getHeight();sync();}return true;
+                if(!pinch.isInProgress()&&zoom>1.01f&&frame.getWidth()>0&&frame.getHeight()>0){tx-=x/frame.getWidth();ty-=y/frame.getHeight();sync();}return true;
             }
         });
         frame.setOnTouchListener((v,e)->{pinch.onTouchEvent(e);drag.onTouchEvent(e);return true;});

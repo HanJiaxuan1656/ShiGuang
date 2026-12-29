@@ -266,7 +266,7 @@ final class Search {
         Map<String,List<byte[]>> persons=new LinkedHashMap<>();
         for(Map.Entry<String,?> entry:a.p.getAll().entrySet())if(entry.getKey().startsWith("person:")){
             String name=norm(String.valueOf(entry.getValue()));
-            if(!name.isEmpty()&&!q.found(name).isEmpty())try{
+            if(!name.isEmpty()&&q.terms.contains(name))try{
                 persons.computeIfAbsent(name,k->new ArrayList<>()).add(android.util.Base64.decode(entry.getKey().substring(7),2));
             }catch(IllegalArgumentException malformed){/* 忽略损坏的人脸键，避免中断其余文本检索。 */}
         }
@@ -280,7 +280,9 @@ final class Search {
                 if(e==null||!m.stamp().equals(c.getString(4)))continue;
                 byte[] vector=c.getBlob(2);
                 for(Map.Entry<String,List<byte[]>> person:persons.entrySet())for(byte[] ref:person.getValue())if(Engine.sim(vector,ref)>.47){
-                    BitSet names=q.found(person.getKey());e.fields.or(names);
+                    BitSet names=new BitSet();int idx=q.terms.indexOf(person.getKey());if(idx>=0)names.set(idx);
+                    if(names.isEmpty())break;
+                    e.fields.or(names);
                     e.add(names,"人物",c.getLong(1));
                     if(e.fields.cardinality()==q.terms.size())hit(m,4.2,"人物",c.getLong(1));
                     break;
@@ -362,7 +364,7 @@ final class Search {
 
     static final class Candidate {
         final Media item;
-        double score;
+        double score=Double.NEGATIVE_INFINITY;
         long ms;
         boolean local;
         byte[] vector;
