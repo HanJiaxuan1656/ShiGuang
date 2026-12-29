@@ -59,7 +59,7 @@ final class PhotoDates {
         return value!=null&&Math.floorDiv(value,1000L)==Math.floorDiv(expected,1000L);
     }
     String warning(Long expected,Long targetModified){
-        if(expected!=null&&!sameSecond(taken,expected))return "文件拍摄时间为 "+format(expected)+"，系统拍摄时间"+(taken==null?"尚未读取到":"仍为 "+format(taken))+"。可在详情中重新同步日期。";
+        if(expected!=null&&!sameSecond(taken,expected))return "文件拍摄时间为 "+format(expected)+"，系统拍摄时间"+(taken==null?"尚未读取到":"仍为 "+format(taken))+"。可在详情中重新同步日期；若部分系统图库仍缓存旧记录，可改用「另存并回收原件」。";
         if(targetModified!=null&&!sameSecond(modified,targetModified))
             return (expected==null?"":"系统拍摄时间已同步，")+"文件修改时间"+(modified==null?"未读取到":"为 "+format(modified))+"。按修改时间排序时位置可能不同。";
         return "";
@@ -70,10 +70,10 @@ final class PhotoDates {
     }
     private static void scan(Context ctx,Uri uri,String path,String mime)throws InterruptedException{
         CountDownLatch scanned=new CountDownLatch(1);
-        Uri[] result={null};
+        java.util.concurrent.atomic.AtomicReference<Uri> result=new java.util.concurrent.atomic.AtomicReference<>();
         if(path!=null&&!path.isEmpty())try{
             MediaScannerConnection.scanFile(ctx,new String[]{path},new String[]{mime},(file,item)->{
-                result[0]=item;scanned.countDown();
+                result.set(item);scanned.countDown();
             });
             scanned.await(1200,TimeUnit.MILLISECONDS);
         }catch(RuntimeException ignored){/* A provider can still rescan on close. */}
@@ -84,7 +84,9 @@ final class PhotoDates {
             Uri external=ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,id);
             if(!external.equals(uri))notifyItem(ctx,external);
             notifyItem(ctx,MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
-            Uri item=result[0];
+            // 部分系统图库监听 Files 集合而非 Images 集合。
+            notifyItem(ctx,MediaStore.Files.getContentUri("external"));
+            Uri item=result.get();
             if(item!=null&&MediaStore.AUTHORITY.equals(item.getAuthority())&&ContentUris.parseId(item)==id
                     &&!uri.equals(item)&&!external.equals(item))notifyItem(ctx,item);
         }catch(IllegalArgumentException ignored){}
@@ -137,7 +139,7 @@ final class PhotoDates {
             if(refreshRow)refreshPublishedPhoto(ctx,uri,added);
             scan(ctx,uri,path,mime);
             // A scanner callback can arrive before the new row is visible to a reader.
-            for(int delay:new int[]{0,100,250,450}){
+            for(int delay:new int[]{0,100,250,450,800}){
                 if(delay>0)Thread.sleep(delay);
                 current=read(ctx,uri);
                 if((expected==null||sameSecond(current.taken,expected))&&(!checkModified||sameSecond(current.modified,targetModified)))break;

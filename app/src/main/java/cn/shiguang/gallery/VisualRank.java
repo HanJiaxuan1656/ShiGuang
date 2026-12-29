@@ -26,6 +26,9 @@ final class VisualRank {
     boolean byImage(){return neutral==null;}
     double score(byte[] frame){
         if(frame==null||frame.length!=query.length)return -1;
+        if(caption!=null&&caption.length!=query.length||neutral!=null&&neutral.length!=query.length
+            ||context!=null&&context.length!=query.length||alternative!=null&&alternative.length!=query.length)return -1;
+        for(byte[] part:parts)if(part==null||part.length!=query.length)return -1;
         double raw=Engine.sim(query,frame);
         if(byImage())return caption==null?raw:Math.max(raw,Engine.sim(caption,frame));
         double main=.5*(raw+Engine.sim(caption,frame));

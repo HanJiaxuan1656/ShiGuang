@@ -339,4 +339,49 @@ public class FeaturesTest {
         VisualRank.Refine image=new VisualRank.Refine(new VisualRank.Cutoffs(scores,true),leaders,pool);
         assertEquals(0,image.adjustment(yes),0);
     }
+    @Test public void naturalFilterEdgeCasesAndSubfolderScreenshots()throws Exception{
+        assertEquals(250,NaturalFilters.number("二百五"),0);
+        assertEquals(120,NaturalFilters.number("一百二"),0);
+        assertEquals(102,NaturalFilters.number("一百零二"),0);
+        Media lateMorning=make(false),night=make(false),subShot=make(false);
+        LocalDate day=LocalDate.of(2025,5,16);ZoneId zone=ZoneId.systemDefault();
+        lateMorning.time=day.atTime(11,15).atZone(zone).toInstant().toEpochMilli();
+        night.time=day.atTime(23,15).atZone(zone).toInstant().toEpochMilli();
+        lateMorning.meta.put("tags","猫").put("stars","4");
+        subShot.dir="Sub";subShot.relativePath="Pictures/Screenshots/Sub/";
+        assertTrue(SearchFilters.screenshot(subShot));
+        only("中午11点的照片",lateMorning);
+        only("晚上12点以前拍的照片",lateMorning,night,subShot);
+        only("2025年照片，不要猫的",night,subShot);
+        only("大于四星以下的照片");
+        Search.Query conflict=new Search.Query("大于四星以下的照片");
+        assertTrue(conflict.filters.natural.invalid);
+    }
+    @Test public void searchChannelAndScoreEdgeCases(){
+        Search.Query mixed=new Search.Query("旅游 文字：门票");
+        assertEquals("ocr",mixed.intent.channel);
+        assertTrue(mixed.terms.contains("旅游")&&mixed.terms.contains("门票"));
+        assertFalse(mixed.terms.contains("文字"));
+        Search.Query sub=new Search.Query("字幕：出发");
+        assertEquals("text",sub.intent.channel);
+        Search.Query exam=new Search.Query("100分");
+        assertFalse(exam.filters.invalid);
+        assertTrue(exam.terms.contains("100分"));
+        Search.Query clock=new Search.Query("8点5分");
+        assertFalse(clock.filters.invalid);
+        Search.Query excl=new Search.Query("不要截图的猫");
+        assertEquals(Collections.singletonList("截图"),excl.filters.natural.exclusions);
+        assertEquals(Collections.singletonList("猫"),excl.terms);
+        Search.Query combo=new Search.Query("收藏的 去年保存的截图");
+        assertTrue(combo.filters.types.contains("收藏"));
+        assertTrue(combo.filters.saved);
+        assertTrue(combo.filters.onlyScreenshots());
+        Search.Query both=new Search.Query("今年的照片和视频");
+        assertTrue(both.photos&&both.videos&&both.terms.isEmpty());
+        Search.Query place=new Search.Query("在海边拍的照片");
+        assertFalse(place.intent.knownPlace);
+        assertEquals("34.619000,112.454000",String.format(Locale.ROOT,"%.6f,%.6f",Metadata.coords("34.619，112.454")[0],Metadata.coords("34.619，112.454")[1]));
+        Media rotated=new Media();rotated.w=4000;rotated.h=3000;rotated.orientation=90;
+        assertEquals(3000,rotated.displayWidth());assertEquals(4000,rotated.displayHeight());
+    }
 }

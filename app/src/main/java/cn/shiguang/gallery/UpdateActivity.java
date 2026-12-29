@@ -12,10 +12,13 @@ import java.util.*;
 public class UpdateActivity extends Ui {
     static volatile boolean active;
     SharedPreferences settings;
-    TextView version,summary,description,last,check,apply,cancelButton,permission;
+    TextView version,summary,description,last,check,apply,cancelButton,permission,noticeButton;
     ProgressBar bar;
-    RadioGroup options;
     TextView[] choices=new TextView[3];
+    private String cachedReleaseRaw;
+    private Updates.Release cachedRelease;
+    private int lastMode=-1;
+    private Boolean lastIndeterminate;
     final Runnable tick=new Runnable(){
         public void run(){refresh();ui.postDelayed(this,450);}
     };
@@ -34,7 +37,7 @@ public class UpdateActivity extends Ui {
         description=body("");panel.addView(description);
         apply=primary("下载更新",this::action);panel.addView(apply);space(panel,6);
         check=primary("手动检查更新",()->run(Updates.CHECK));panel.addView(check);
-        cancelButton=pill("暂停下载",true,()->Updates.cancel=true);panel.addView(cancelButton);
+        cancelButton=pill("暂停下载",true,()->{Updates.cancelCurrent();cancelButton.setEnabled(false);cancelButton.setText("正在暂停…");});panel.addView(cancelButton);
         l.addView(panel);section(l,"更新方式");
         for(int i=0;i<3;i++){
             int v=i;TextView choice=txt("",16,ink,true);choices[i]=choice;pad(choice,14,13);
@@ -42,9 +45,7 @@ public class UpdateActivity extends Ui {
         }
         l.addView(body("系统每天最多安排一轮常规检查，自动任务只在非计费网络且电量充足时运行。自动安装还需要设备空闲及系统授权，可能需要你点按确认。"));
         permission=pill("允许拾光安装更新",true,this::allowInstall);l.addView(permission);
-        if(Build.VERSION.SDK_INT>=33&&!hasNotificationPermission()){
-            space(l,8);l.addView(pill("允许更新提醒",false,this::requestNotices));
-        }
+        space(l,8);noticeButton=pill("允许更新提醒",false,this::requestNotices);l.addView(noticeButton);
         section(l,"来源与隐私");
         l.addView(body("仅连接 GitHub 查询和下载拾光正式版，不上传相册、标签或索引。更新前会校验文件摘要、签名、包名和版本。选择仅手动检查可关闭自动联网。"));
         l.addView(menu("next","在 GitHub 上查看版本","HanJiaxuan1656 / ShiGuang",()->{
@@ -54,6 +55,10 @@ public class UpdateActivity extends Ui {
         refresh();
     }
     boolean hasNotificationPermission(){return getSystemService(NotificationManager.class).areNotificationsEnabled();}
+    public void onRequestPermissionsResult(int code,String[] perms,int[] result){
+        super.onRequestPermissionsResult(code,perms,result);
+        if(code==80){toast(hasNotificationPermission()?"已允许更新提醒":"未开启通知权限，可在系统设置中开启");refresh();}
+    }
     void requestNotices(){
         if(Build.VERSION.SDK_INT>=33&&!hasNotificationPermission())
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},80);
@@ -76,7 +81,10 @@ public class UpdateActivity extends Ui {
         if(r==null||Updates.running.get())return;
         if(Updates.ready(this,r)){
             if(!getPackageManager().canRequestPackageInstalls())allowInstall();
+            else if(Indexer.active||Main.changingFiles)toast("请先暂停分析并等待文件操作完成");
             else run(Updates.INSTALL);
+        }else if(!Updates.hasNetwork(this)){
+            toast("当前无网络连接，请联网后重试");
         }else if(!Updates.unmetered(this)){
             new AlertDialog.Builder(this).setTitle("使用当前网络下载？")
                 .setMessage("安装包约 "+Media.size(r.size)+"，可能消耗移动流量。")
@@ -89,28 +97,44 @@ public class UpdateActivity extends Ui {
     }
     void refresh(){
         boolean busy=Updates.running.get();int pc=Updates.percent;
-        Updates.Release r=Updates.pending(this);
+        String rawRelease=settings.getString("release","");
+        if(!rawRelease.equals(cachedReleaseRaw)){
+            cachedReleaseRaw=rawRelease;cachedRelease=Updates.pending(this);
+        }
+        Updates.Release r=cachedRelease;
+        boolean canInstall=getPackageManager().canRequestPackageInstalls();
         boolean ready=Updates.ready(this,r);
         long date=settings.getLong("last",0);
         last.setText(date==0?"尚未检查更新":"上次检查  "+Media.fmt(date,"M月d日 HH:mm"));
         summary.setText(busy?Updates.progress:settings.getString("status","当前安装的是 "+Updates.current(this)));
-        bar.setVisibility(busy?View.VISIBLE:View.GONE);bar.setIndeterminate(pc<0);if(pc>=0)bar.setProgress(pc);
+        bar.setVisibility(busy?View.VISIBLE:View.GONE);
+        boolean indet=pc<0;
+        if(lastIndeterminate==null||lastIndeterminate!=indet){bar.setIndeterminate(indet);lastIndeterminate=indet;}
+        if(pc>=0)bar.setProgress(pc);
         apply.setVisibility(!busy&&r!=null?View.VISIBLE:View.GONE);
         description.setVisibility(r!=null?View.VISIBLE:View.GONE);
         if(r!=null){
             description.setText("拾光 "+r.version+"   ·   "+Media.size(r.size)+"\n"+r.notes);
-            apply.setText(ready?getPackageManager().canRequestPackageInstalls()?"安装已验证的更新":"允许安装更新":
+            apply.setText(ready?canInstall?"安装已验证的更新":"允许安装更新":
                 Updates.part(this).length()>0?"继续下载":"下载更新");
         }
         check.setVisibility(busy?View.GONE:View.VISIBLE);
-        cancelButton.setVisibility(busy&&pc>=0?View.VISIBLE:View.GONE);
+        boolean cancelling=Updates.isCancelling();
+        cancelButton.setVisibility(busy?View.VISIBLE:View.GONE);
+        cancelButton.setEnabled(!cancelling);
+        cancelButton.setText(cancelling?"正在暂停…":pc>=0?"暂停下载":"取消");
         int mode=Updates.mode(this);
-        for(int i=0;i<3;i++){
-            boolean on=i==mode;
-            choices[i].setText((on?"●   ":"○   ")+Updates.MODES[i]);
-            choices[i].setTextColor(on?accent:muted);choices[i].setBackground(bg(on?tint:faint,14));
-            choices[i].setSelected(on);
+        if(mode!=lastMode){
+            lastMode=mode;
+            for(int i=0;i<3;i++){
+                boolean on=i==mode;
+                choices[i].setText((on?"●   ":"○   ")+Updates.MODES[i]);
+                choices[i].setTextColor(on?accent:muted);choices[i].setBackground(bg(on?tint:faint,14));
+                choices[i].setSelected(on);
+            }
         }
-        permission.setVisibility(mode==Updates.AUTO&&!getPackageManager().canRequestPackageInstalls()?View.VISIBLE:View.GONE);
+        boolean showApplyAllow=!busy&&r!=null&&ready&&!canInstall;
+        permission.setVisibility(mode==Updates.AUTO&&!canInstall&&!showApplyAllow?View.VISIBLE:View.GONE);
+        if(noticeButton!=null)noticeButton.setVisibility(Build.VERSION.SDK_INT>=33&&!hasNotificationPermission()?View.VISIBLE:View.GONE);
     }
 }

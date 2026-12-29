@@ -26,6 +26,20 @@ public class Main extends Ui {
     static final int DELETE_FOREVER=48;
     static final String DELETE_KEYS="pendingPermanentDelete";
     static volatile boolean visible,changingFiles;
+    private static int fileOps;
+    static boolean beginFileOp(boolean allowDuringMove){
+        synchronized(Indexer.class){
+            if(!allowDuringMove&&(MoveActivity.running||Indexer.active))return false;
+            fileOps++;changingFiles=true;return true;
+        }
+    }
+    static void endFileOp(){
+        synchronized(Indexer.class){
+            if(fileOps>0)fileOps--;
+            changingFiles=fileOps>0;
+        }
+    }
+    boolean searchPending;
     SharedPreferences p;
     Media.Store db;
     final TrashIndex trashIndex=new TrashIndex(this);
@@ -102,7 +116,8 @@ public class Main extends Ui {
     Runnable afterWrite,writeCancelled,delayed;
     final ExecutorService scan=Executors.newSingleThreadExecutor();
     // 相机会分多次写入同一张照片，先合并通知，再在后台读取已经发布的媒体。
-    private boolean watching,foreground,refreshDue,metadataDue;
+    boolean foreground;
+    private boolean watching,refreshDue,metadataDue;
     private volatile int libraryQuery;
     private Uri changedItem;
     private boolean fullRefresh,reading,readingFromDb,retryMetadata;
@@ -185,10 +200,11 @@ public class Main extends Ui {
         super.onResume();visible=true;foreground=true;fullRefresh=true;retryMetadata=true;
         if(Indexer.automatic)Indexer.stop=true;
         if(!access()){
-            refreshDue=false;
+            refreshDue=false;searchPending=false;
             if(showing)viewer.stop();
-            epoch++;trashQuery++;showing=false;loaded=false;inTrash=false;trashItems=null;similar=null;
-            subset=null;category="";albumKind=AlbumKind.FIXED;
+            viewer=null;epoch++;trashQuery++;showing=false;loaded=false;inTrash=false;trashItems=null;similar=null;
+            subset=null;category="";albumKind=AlbumKind.FIXED;folderKey=null;smartRule=null;exactTag=null;
+            query="";moreResults=hideScreenshots=false;
             cleanup=null;fold=false;
             library=new ArrayList<>();shown=new ArrayList<>();hits.clear();selected.clear();images.evictAll();render();
         }
@@ -633,7 +649,7 @@ public class Main extends Ui {
         runSearch(!query.isEmpty());
     }
     void runSearch(boolean now){
-        lastSearch=null;int id=++queryId;
+        lastSearch=null;searchPending=false;int id=++queryId;
         if(delayed!=null)ui.removeCallbacks(delayed);
         results.removeAllViews();hits.clear();grid=null;shown=new ArrayList<>();
         if(!selected.isEmpty()){selected.clear();bars();toast("搜索结果已刷新，已取消多选");}
@@ -660,12 +676,22 @@ public class Main extends Ui {
         delayed=()->searchThread.execute(()->{
             if(queryId!=id)return;
             Search answer=new Search(this,pool);
-            if(textEngine==null)textEngine=new Engine(getApplicationContext());
-            try{if(tag!=null)answer.exactTag(tag);else answer.typed(term,id,textEngine);}catch(Throwable e){
-                textEngine.close();textEngine=null;answer.hint="画面查询失败，已保留文字结果";
+            try{
+                if(tag!=null)answer.exactTag(tag);
+                else{
+                    if(textEngine==null)textEngine=new Engine(getApplicationContext());
+                    answer.typed(term,id,textEngine);
+                }
+            }catch(Throwable e){
+                if(textEngine!=null){textEngine.close();textEngine=null;}
+                answer.hint="画面查询失败，已保留文字结果";
             }
             if(tag==null&&queryId==id)answer.classifyScreenshots();
-            ui.post(()->{if(queryId!=id||showing||isDestroyed())return;answer.expanded=moreResults;displayResults(answer);});
+            ui.post(()->{
+                if(queryId!=id||isDestroyed())return;
+                if(showing){searchPending=true;return;}
+                answer.expanded=moreResults;displayResults(answer);
+            });
         });
         ui.removeCallbacks(releaseSearch);
         ui.postDelayed(delayed,now?0:380);
@@ -780,17 +806,28 @@ public class Main extends Ui {
         progress=body("");panel.addView(progress);
         panel.addView(txt("已完成 / 总数",13,muted,false));
         Arrays.fill(indexButtons,null);
+        final CheckBox[] autoRef=new CheckBox[1];
         for(int i=0;i<Indexer.KINDS.length;i++){
             String kind=Indexer.KINDS[i];if(kind.equals("face")&&!Indexer.hasNames(p))continue;
             CheckBox ck=new CheckBox(this);indexButtons[i]=ck;
             ck.setTextColor(ink);ck.setTextSize(15);ck.setChecked(p.getBoolean("enable"+kind,i==0));
             ck.setMinHeight(dp(44));ck.setText("  "+Indexer.LABELS[i]);
-            ck.setOnCheckedChangeListener((btn,v)->p.edit().putBoolean("enable"+kind,v).apply());panel.addView(ck);
+            ck.setOnCheckedChangeListener((btn,v)->{
+                p.edit().putBoolean("enable"+kind,v).apply();
+                if(!v&&AutoIndexJob.enabled(this)){
+                    boolean any=false;for(boolean flag:Indexer.enabled(p))any|=flag;
+                    if(!any){
+                        AutoIndexJob.set(this,false);
+                        if(autoRef[0]!=null)autoRef[0].setChecked(false);
+                        toast("已取消所有分析项，已关闭自动补建");
+                    }
+                }
+            });panel.addView(ck);
         }
         refreshCounts();
         CheckBox charge=new CheckBox(this);charge.setText("  仅在充电时分析");charge.setTextColor(muted);charge.setChecked(p.getBoolean("charge",false));
         charge.setOnCheckedChangeListener((v,a)->p.edit().putBoolean("charge",a).apply());panel.addView(charge);
-        CheckBox auto=new CheckBox(this);auto.setText("  充电且空闲时自动补建索引");auto.setTextColor(ink);
+        CheckBox auto=autoRef[0]=new CheckBox(this);auto.setText("  充电且空闲时自动补建索引");auto.setTextColor(ink);
         auto.setChecked(AutoIndexJob.enabled(this));
         auto.setOnCheckedChangeListener((button,on)->{
             if(on){
@@ -848,11 +885,12 @@ public class Main extends Ui {
         work(title,job,next,null);
     }
     void work(String title,Job job,Runnable next,Runnable cancel){
-        if(busy||MoveActivity.running){toast("请等待上次操作完成");return;}
-        busy=true;changingFiles=true;
+        if(isFinishing()||isDestroyed())return;
+        if(busy||!beginFileOp(false)){toast("请等待上次操作或分析完成");return;}
+        busy=true;
         ProgressDialog dlg=new ProgressDialog(this);dlg.setMessage(title);dlg.setCancelable(false);
         if(cancel!=null)dlg.setButton(DialogInterface.BUTTON_NEGATIVE,"停止",(dialog,i)->cancel.run());
-        dlg.show();
+        try{dlg.show();}catch(RuntimeException badToken){busy=false;endFileOp();return;}
         io.execute(()->{
             // 只有正常返回才允许继续。部分媒体提供程序抛出的异常没有内容，不能把空消息当作成功。
             String error=null;
@@ -860,11 +898,13 @@ public class Main extends Ui {
                 error=e.getMessage();
                 if(error==null||error.trim().isEmpty())error="操作失败，请检查权限和可用空间";
             }
-            changingFiles=false;
+            endFileOp();
             final String message=error;
             ui.post(()->{
-                busy=false;if(isDestroyed())return;
-                dlg.dismiss();if(message==null)next.run();else showText("操作未完成",message);
+                busy=false;
+                try{if(dlg.isShowing())dlg.dismiss();}catch(IllegalArgumentException ignored){}
+                if(isFinishing()||isDestroyed())return;
+                if(message==null)next.run();else showText("操作未完成",message);
             });
         });
     }
@@ -901,7 +941,9 @@ public class Main extends Ui {
         }
         if(request==ReadText.SAVE){
             String export=pendingText;pendingText=null;
+            if(export==null)export=ReadText.takePending(this);
             if(result==RESULT_OK&&export!=null&&data!=null)ReadText.export(this,data.getData(),export);
+            else if(result==RESULT_OK&&export==null)toast("导出内容已失效，请重新提取文字");
             return;
         }
         if(request==44){

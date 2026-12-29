@@ -15,6 +15,7 @@ final class Viewer {
     final Main a;
     Media m;
     VideoView video;
+    MediaController controls;
     File temp;
     FrameLayout stage;
     LinearLayout dock,top;
@@ -37,7 +38,7 @@ final class Viewer {
         if(retained==0){a.render();return;}
         removeViewer();a.window(false);
         for(int i=0;i<retained;i++)a.root.getChildAt(i).setVisibility(View.VISIBLE);
-        if(favoritesChanged&&a.lastSearch!=null&&a.lastSearch.filtersFavorites())a.runSearch(true);
+        if(favoritesChanged&&a.lastSearch!=null&&a.lastSearch.filtersFavorites()||a.searchPending)a.runSearch(true);
         else a.refreshSelection();
     }
     void next(int by){
@@ -61,11 +62,15 @@ final class Viewer {
         ImageView img=new ImageView(a);img.setScaleType(ImageView.ScaleType.FIT_CENTER);stage.addView(img,MATCH,MATCH);
         img.setImageBitmap(a.images.get(m.key+m.stamp()));
         if(!m.video){
+            gestures(stage,img);
             a.thumbs.execute(()->{
+                if(token!=serial)return;
                 try{
-                    Bitmap b=Engine.photo(a,item,3500);
-                    a.ui.post(()->{if(token==serial){img.setImageBitmap(b);gestures(img);}else b.recycle();});
-                }catch(Throwable e){a.toast(item.trashed?"系统未提供预览，仍可尝试恢复":"原图暂不可用");}
+                    Bitmap b=Engine.photo(a,item,3500,16000000);
+                    a.ui.post(()->{if(token==serial)img.setImageBitmap(b);else b.recycle();});
+                }catch(Throwable e){
+                    if(token==serial)a.toast(item.trashed?"系统未提供预览，仍可尝试恢复":"原图暂不可用");
+                }
             });
         }
         Search.Hit result=a.hits.get(item);
@@ -75,7 +80,7 @@ final class Viewer {
             FrameLayout.LayoutParams params=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.BOTTOM|Gravity.END);
             params.setMargins(0,0,a.dp(16),a.dp(18));stage.addView(read,params);
         }
-        if(m.motion()){
+        if(m.motion()&&!a.inTrash){
             TextView live=a.pill("◉  播放动态",true,()->motion(item,token));
             FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(WRAP,WRAP,Gravity.TOP|Gravity.START);
             lp.setMargins(a.dp(16),a.dp(18),0,0);stage.addView(live,lp);
@@ -87,7 +92,7 @@ final class Viewer {
     }
     void play(Uri u,int offset){
         video=new VideoView(a);stage.addView(video,new FrameLayout.LayoutParams(MATCH,MATCH,Gravity.CENTER));
-        MediaController controls=new MediaController(a);video.setMediaController(controls);controls.setAnchorView(video);
+        controls=new MediaController(a);video.setMediaController(controls);controls.setAnchorView(video);
         VideoView playing=video;
         if(m.motion()){
             stopPlayback=a.pill("停止动态",true,this::stopVideo);
@@ -107,8 +112,10 @@ final class Viewer {
     }
     TextView stopPlayback;
     void stopVideo(){
+        MediaController oldControls=controls;controls=null;
+        if(oldControls!=null)oldControls.hide();
         VideoView old=video;video=null;
-        if(old!=null){old.stopPlayback();stage.removeView(old);}
+        if(old!=null){old.setMediaController(null);old.stopPlayback();stage.removeView(old);}
         if(stopPlayback!=null){stage.removeView(stopPlayback);stopPlayback=null;}
     }
     void motion(Media source,int token){
@@ -117,32 +124,45 @@ final class Viewer {
             if(temp==null||!temp.isFile())temp=MotionTools.extract(a,source);
         },()->{if(token==serial)play(Uri.fromFile(temp),0);});
     }
-    void gestures(ImageView img){
+    void gestures(FrameLayout host,ImageView img){
+        ScaleGestureDetector[] sgRef=new ScaleGestureDetector[1];
         GestureDetector g=new GestureDetector(a,new GestureDetector.SimpleOnGestureListener(){
             public boolean onDown(MotionEvent e){return true;}
             public void onLongPress(MotionEvent e){if(m.motion()&&!a.inTrash)motion(m,serial);}
             public boolean onSingleTapConfirmed(MotionEvent e){visible=!visible;top.setVisibility(visible?0:4);dock.setVisibility(visible?0:4);return true;}
             public boolean onDoubleTap(MotionEvent e){
-                if(img.getScaleX()>1.01f)zoom(img,1);else{img.setPivotX(e.getX());img.setPivotY(e.getY());zoom(img,2.4f);}return true;
+                if(img.getScaleX()>1.01f)zoom(img,1);
+                else{img.setPivotX(e.getX());img.setPivotY(e.getY());zoom(img,2.4f);}
+                return true;
             }
             public boolean onScroll(MotionEvent down,MotionEvent now,float dx,float dy){
-                if(img.getScaleX()>1.01f){img.setTranslationX(img.getTranslationX()-dx);img.setTranslationY(img.getTranslationY()-dy);}return true;
+                if(!sgRef[0].isInProgress()&&img.getScaleX()>1.01f){
+                    img.setTranslationX(img.getTranslationX()-dx);img.setTranslationY(img.getTranslationY()-dy);
+                    clamp(img);
+                }
+                return true;
             }
             public boolean onFling(MotionEvent start,MotionEvent end,float x,float y){
-                if(img.getScaleX()>1.01f||start==null)return false;
+                if(sgRef[0].isInProgress()||img.getScaleX()>1.01f||start==null)return false;
                 if(Math.abs(x)>Math.abs(y)&&Math.abs(x)>300)next(x<0?1:-1);
                 else if(y>500)close();else if(y< -500&&!a.inTrash)info();
                 return true;
             }
         });
-        ScaleGestureDetector sg=new ScaleGestureDetector(a,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
+        ScaleGestureDetector sg=sgRef[0]=new ScaleGestureDetector(a,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
             public boolean onScale(ScaleGestureDetector d){zoom(img,img.getScaleX()*d.getScaleFactor());return true;}
         });
-        img.setOnTouchListener((v,e)->{sg.onTouchEvent(e);g.onTouchEvent(e);return true;});
+        host.setOnTouchListener((v,e)->{sg.onTouchEvent(e);g.onTouchEvent(e);return true;});
+    }
+    void clamp(ImageView v){
+        float s=v.getScaleX(),maxX=Math.max(0,v.getWidth()*(s-1)/2f),maxY=Math.max(0,v.getHeight()*(s-1)/2f);
+        v.setTranslationX(Math.max(-maxX,Math.min(maxX,v.getTranslationX())));
+        v.setTranslationY(Math.max(-maxY,Math.min(maxY,v.getTranslationY())));
     }
     void zoom(ImageView v,float scale){
         float s=Math.max(1,Math.min(6,scale));v.setScaleX(s);v.setScaleY(s);
         if(s==1){v.setTranslationX(0);v.setTranslationY(0);v.setPivotX(v.getWidth()/2f);v.setPivotY(v.getHeight()/2f);}
+        else clamp(v);
     }
     void actions(){
         dock.removeAllViews();a.pad(dock,6,8);
@@ -187,14 +207,14 @@ final class Viewer {
                 if(answer.matches.isEmpty()&&answer.related.isEmpty()){
                     a.toast(answer.hint.isEmpty()?"没有找到相似画面":answer.hint);return;
                 }
-                stop();a.showing=false;a.showSimilar(answer);
+                stop();a.showing=false;a.viewer=null;a.showSimilar(answer);
             });
         });
         s.option("back","上一项","",()->next(-1));s.option("next","下一项","",()->next(1));s.open();
     }
     void info(){
         Ui.Sheet s=a.new Sheet("文件详情");
-        String timeSource=Metadata.localChanges(m).has("date")?"（仅本机）":m.inferredDate&&!m.meta.has("date")?"（暂无拍摄时间，显示系统添加时间）":"";
+        String timeSource=Metadata.localChanges(m).has("date")?"（仅本机）":m.captureDate()==null?"（暂无拍摄时间，显示系统添加时间）":"";
         s.box.addView(a.body(m.name+"\n"+m.w+" × "+m.h+"   ·   "+size(m.size)+"   ·   "+m.mime+"\n"+SmartAlbums.path(m)+"\n拾光时间    "+PhotoDates.format(m.date())+timeSource));
         if(!m.video){
             Media item=m;
@@ -202,7 +222,7 @@ final class Viewer {
             s.box.addView(dates);
             a.io.execute(()->{
                 String details=PhotoDates.read(a,item.uri).detailsWithFile(a,item);
-                a.ui.post(()->dates.setText(details));
+                a.ui.post(()->{if(!a.isDestroyed()&&s.d.isShowing())dates.setText(details);});
             });
             if(android.os.Build.VERSION.SDK_INT>=30&&!Metadata.localChanges(item).has("date")&&item.writable())
                 s.option("photo","重新同步日期","让系统重新读取原图拍摄时间",()->resync(item));
@@ -243,7 +263,7 @@ final class Viewer {
                 result[0]=PhotoDates.sync(a,item.uri,item.meta.optString("imageMime",item.mime),expected,modified[0]);
             },()->{
                 String warning=result[0].warning(expected,modified[0]);
-                if(result[0].modified!=null)item.version=result[0].modified/1000L;
+                a.load();
                 a.showText(warning.isEmpty()?"已核对系统媒体库":"日期同步结果",
                         "原图拍摄时间    "+PhotoDates.format(expected)+"\n"+result[0].details()+"\n\n"+
                         (warning.isEmpty()?"系统拍摄时间与原图一致。图库时间线的位置由图库决定。":warning));

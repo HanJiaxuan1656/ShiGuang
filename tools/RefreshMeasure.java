@@ -93,7 +93,8 @@ public class RefreshMeasure {
             for(Media m:before)a.db.mark(m,"visual");
             p.present.add("7");p.failBatch=true;a.trashIndex.libraryChanged(after);assertEquals(1000,a.db.analysisKeys().size());
             p.batches=0;p.failBatch=false;a.trashIndex.libraryChanged(after);
-            assertEquals(4,p.batches);assertEquals(0,p.individualReads);assertEquals(1,a.db.analysisKeys().size());
+            // 分类集合 4 批 + MediaStore.Files 兜底复核 4 批（防部分 ROM 隐藏回收站项）。
+            assertEquals(8,p.batches);assertEquals(0,p.individualReads);assertEquals(1,a.db.analysisKeys().size());
             System.out.println("Indexed removal: batches="+p.batches+", retained="+a.db.analysisKeys().size());
             p.present.clear();a.trashIndex.libraryChanged(after);assertTrue(a.db.analysisKeys().isEmpty());
             p.individualReads=0;p.trashReads=0;a.trashIndex.libraryChanged(after);

@@ -1,9 +1,12 @@
-param([string]$Kit="$env:LOCALAPPDATA\ShiGuangDev",[switch]$Quick)
+﻿param([string]$Kit="$env:LOCALAPPDATA\ShiGuangDev",[switch]$Quick)
 $ErrorActionPreference='Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $root=$PWD.Path
 $version=([xml](Get-Content 'app/src/main/AndroidManifest.xml' -Raw -Encoding utf8)).manifest.versionName
+$versionCode=([xml](Get-Content 'app/src/main/AndroidManifest.xml' -Raw -Encoding utf8)).manifest.versionCode
 if($version -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid version name'}
+$gradle=Get-Content 'app/build.gradle' -Raw -Encoding utf8
+if($gradle -notmatch "versionName '$version'" -or $gradle -notmatch "versionCode $versionCode\b"){throw 'Version mismatch between AndroidManifest.xml and app/build.gradle'}
 $sdk="$Kit\sdk"
 $bt="$sdk\build-tools\35.0.0"
 if(!(Test-Path $bt)){ $bt="$sdk\build-tools\android-15" }
@@ -11,10 +14,21 @@ $jar="$sdk\platforms\android-35\android.jar"
 $env:JAVA_HOME=if(Test-Path "$env:USERPROFILE\.jdks\openjdk-22.0.1\bin\javac.exe"){"$env:USERPROFILE\.jdks\openjdk-22.0.1"}else{$env:JAVA_HOME}
 $env:PATH="$env:JAVA_HOME\bin;$bt;$env:PATH"
 function Assert-BuildStep($step){ if($LASTEXITCODE -ne 0){throw "$step failed (exit $LASTEXITCODE)"} }
-$out=Join-Path $Kit "compile"
-New-Item -ItemType Directory -Force $out,'out',"$out\classes","$out\dex","$out\lib" | Out-Null
-if(Test-Path "$out\classes\cn"){Get-ChildItem "$out\classes\cn" -Filter '*.class' -Recurse -File | Remove-Item -Force}
+$out=[IO.Path]::GetFullPath((Join-Path $Kit "compile"))
+New-Item -ItemType Directory -Force $out,'out' | Out-Null
+foreach($sub in 'classes','gen','dex','lib'){
+ $p=Join-Path $out $sub
+ if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Recurse -Force}
+ New-Item -ItemType Directory -Force $p | Out-Null
+}
+Get-ChildItem -LiteralPath $out -Filter 'classes*.dex' -File -ErrorAction SilentlyContinue | Remove-Item -Force
 $deps=@('exifinterface-1.4.1','onnxruntime-android-1.22.0','vosk-android-0.3.75','jna-5.18.1')
+$aarHashes=@{
+    'exifinterface-1.4.1'='17E17A6B86BB54074D3A7ECFA695AB920EAFF4CF667A8371ED82E377580CFCF6'
+    'onnxruntime-android-1.22.0'='04A4617A9C797CF49225595E45B5546081CB34C86AC817581141577D3B7DBFE2'
+    'vosk-android-0.3.75'='AB2F8B91AC8051561AA325546B35FED9A68B36B8121BAC5C6FB927525C4ADFAD'
+    'jna-5.18.1'='7F053E3EC99E14DD71259C82C1C8A02738D64A13C31226B2ACC170F3060951E0'
+}
 # 与 Gradle 保持相同依赖。首次下载后每次构建仍校验文件，避免缓存损坏。
 $libs=@()
 foreach ($item in @(
@@ -29,10 +43,12 @@ foreach ($item in @(
     $libs+=$file
 }
 foreach ($lib in $deps){
+ $aar="$Kit\$lib.aar"
+ if((Get-FileHash -LiteralPath $aar -Algorithm SHA256).Hash -ne $aarHashes[$lib]){throw "Dependency verification failed: $aar"}
  $dir="$Kit\deps\$lib"
  if(!(Test-Path "$dir\classes.jar")){
   New-Item -ItemType Directory -Force $dir|Out-Null
-  tar.exe -xf "$Kit\$lib.aar" -C $dir
+  tar.exe -xf $aar -C $dir
   Assert-BuildStep "extract $lib"
  }
  $libs+="$dir\classes.jar"

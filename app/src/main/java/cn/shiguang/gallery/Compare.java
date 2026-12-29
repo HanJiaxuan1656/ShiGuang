@@ -88,19 +88,30 @@ final class Compare {
         image.setTag(m.key);image.setContentDescription(m.name);image.setImageDrawable(null);
         info[side].setText((index[side]+1)+"/"+list.size()+"  "+(index[side]==0&&scan==a.cleanup?"建议保留":"")+"\n"+m.name+"\n"+scan.detail(m));update();
         boolean needsPrint=!scan.prints.containsKey(m);
+        boolean suggested=index[side]==0&&scan==a.cleanup;
         int token=revisions.incrementAndGet(side);
         a.thumbs.execute(()->{
             if(token!=revisions.get(side))return;
+            Bitmap b=null;
+            boolean handed=false;
             try{
-                Bitmap b=Engine.photo(a,m,2560,4300000);
+                b=Engine.photo(a,m,2560,4300000);
                 if(needsPrint){
                     float ratio=Math.min(1,256f/Math.max(b.getWidth(),b.getHeight()));
                     Bitmap small=Bitmap.createScaledBitmap(b,Math.max(1,Math.round(b.getWidth()*ratio)),Math.max(1,Math.round(b.getHeight()*ratio)),true);
-                    Cleanup.Print f=new Cleanup.Print(small);if(small!=b)small.recycle();
-                    a.ui.post(()->{scan.prints.put(m,f);if(d.isShowing()&&m.key.equals(image.getTag()))info[side].setText((index[side]+1)+"/"+list.size()+"\n"+m.name+"\n"+scan.detail(m));});
+                    Cleanup.Print f;
+                    try{f=new Cleanup.Print(small);}finally{if(small!=b)small.recycle();}
+                    a.ui.post(()->{
+                        scan.prints.put(m,f);
+                        if(d.isShowing()&&m.key.equals(image.getTag()))info[side].setText((index[side]+1)+"/"+list.size()+(suggested?"  建议保留":"")+"\n"+m.name+"\n"+scan.detail(m));
+                    });
                 }
-                a.ui.post(()->{if(d.isShowing()&&m.key.equals(image.getTag()))image.setImageBitmap(b);else b.recycle();});
-            }catch(Throwable failure){a.toast("无法载入 "+m.name);}
+                final Bitmap result=b;handed=true;
+                a.ui.post(()->{if(d.isShowing()&&m.key.equals(image.getTag()))image.setImageBitmap(result);else result.recycle();});
+            }catch(Throwable failure){
+                if(!handed&&b!=null&&!b.isRecycled())b.recycle();
+                a.ui.post(()->{if(d.isShowing()&&token==revisions.get(side))a.toast("无法载入 "+m.name);});
+            }
         });
     }
     void sync(){
@@ -121,7 +132,7 @@ final class Compare {
             public boolean onDown(MotionEvent e){return true;}
             public boolean onDoubleTap(MotionEvent e){zoom=zoom>1?1:3;sync();return true;}
             public boolean onScroll(MotionEvent e,MotionEvent n,float x,float y){
-                if(!pinch.isInProgress()){tx-=x/frame.getWidth();ty-=y/frame.getHeight();sync();}return true;
+                if(!pinch.isInProgress()&&frame.getWidth()>0&&frame.getHeight()>0){tx-=x/frame.getWidth();ty-=y/frame.getHeight();sync();}return true;
             }
         });
         frame.setOnTouchListener((v,e)->{pinch.onTouchEvent(e);drag.onTouchEvent(e);return true;});

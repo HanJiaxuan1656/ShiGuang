@@ -11,7 +11,7 @@ import org.json.*;
 
 /** 换机清单：只携带可迁移的逻辑记录，不复制旧手机的数据库、URI 或系统任务状态。 */
 final class MoveBook {
-    static final int MAX_FILES=200000, MAX_ROW=2*1024*1024;
+    static final int MAX_FILES=200000, MAX_ROW=2*1024*1024, MAX_LIST=2000, MAX_OVERRIDES=65536;
     static final long MAX_BOOK=2L<<30;
     static final String MODEL="sg-clip-ocr-sface-vosk-1";
     private static final Set<String> CHANNELS=new HashSet<>(Arrays.asList(Indexer.KINDS));
@@ -27,7 +27,7 @@ final class MoveBook {
     MoveJournal journal;
     static final class Item {
         String id,name,mime,path,hash,ticket,previous,appliedBatch;
-        boolean merged;
+        boolean merged,everMerged;
         long size;
         boolean video;
         Media src,dst;
@@ -52,22 +52,24 @@ final class MoveBook {
         if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("已停止迁移");
     }
     private static boolean setting(String k,Object v){
-        if(k.startsWith("tagGroup:")&&k.length()>9)return v instanceof String;
-        if(k.startsWith("tagColor:")&&k.length()>9)return v instanceof Integer;
         if(LibraryBackup.setting(k,v))return true;
         if(v instanceof Boolean)return k.equals("motionMute")||k.equals("motionLoop")||k.equals("charge")||k.equals("autoIndex")||
                 k.equals("historyOn")||k.startsWith("enable")&&CHANNELS.contains(k.substring(6));
         if(k.equals("span"))return v instanceof Integer&&(int)v>=2&&(int)v<=5;
         if(k.equals("updateMode"))return v instanceof Integer&&(int)v>=0&&(int)v<=2;
         if(!(v instanceof String))return false;
-        if(k.equals("tagRecent"))return true;
+        if(k.equals("tagRecent"))return ((String)v).length()<=2048;
         if(k.equals("history"))try{
             JSONArray a=new JSONArray((String)v);if(a.length()>24)return false;
             for(int i=0;i<a.length();i++)if(!(a.get(i) instanceof String)||a.getString(i).length()>200)return false;
             return true;
         }catch(JSONException bad){return false;}
-        if(k.startsWith("person:")&&k.length()<2048)try{return Base64.decode(k.substring(7),Base64.NO_WRAP).length==128;}
-        catch(IllegalArgumentException bad){return false;}
+        if(k.startsWith("person:")&&k.length()<2048){
+            String encoded=k.substring(7);
+            if(!encoded.matches("[A-Za-z0-9+/]+={0,2}"))return false;
+            try{return Base64.decode(encoded,Base64.NO_WRAP).length==128;}
+            catch(IllegalArgumentException bad){return false;}
+        }
         return false;
     }
     private static void row(DataOutputStream out,Object... fields)throws Exception{
@@ -78,10 +80,14 @@ final class MoveBook {
     private static String binary(byte[] bytes){return bytes==null?null:Base64.encodeToString(bytes,Base64.NO_WRAP);}
     private static String nullable(JSONArray r,int i)throws JSONException{return r.isNull(i)?null:r.getString(i);}
     private static JSONObject changes(JSONObject j)throws Exception{
+        check(j.toString().getBytes(StandardCharsets.UTF_8).length<=MAX_OVERRIDES);
         for(Iterator<String> keys=j.keys();keys.hasNext();){
             String k=keys.next();Object value=j.get(k);check(Arrays.asList(Metadata.EDITABLE).contains(k));
-            if(k.equals("date"))check(value instanceof Long||value instanceof Integer);
-            else check(value instanceof String);
+            if(k.equals("date")){
+                check(value instanceof Long||value instanceof Integer);
+                long ms=((Number)value).longValue();
+                check(ms>=-62135596800000L&&ms<=253402300799999L);
+            }else check(value instanceof String&&((String)value).length()<=32768);
         }
         return j;
     }
@@ -129,8 +135,11 @@ final class MoveBook {
                     throw new IOException("发现无法迁移的旧设置，请先检查人物、标签和智能相册");
             }
             row(out,"pref","updateMode",Updates.mode(c));
-            try(Cursor cur=db.rawQuery("SELECT k FROM info WHERE v LIKE '%\"overrides\":%' OR v LIKE '%\"local\":true%'",null)){
-                while(cur.moveToNext())referenced.add(cur.getString(0));
+            try(Cursor cur=db.rawQuery("SELECT k,v FROM info WHERE v LIKE '%\"overrides\":%' OR v LIKE '%\"local\":true%'",null)){
+                while(cur.moveToNext()){
+                    JSONObject v=Media.json(cur.getString(1));JSONObject o=v.optJSONObject("overrides");
+                    if(v.optBoolean("local")||o!=null&&o.length()>0)referenced.add(cur.getString(0));
+                }
             }
             int n=0;
             for(Media m:library){
@@ -180,7 +189,8 @@ final class MoveBook {
         try(DataInputStream in=new DataInputStream(new BufferedInputStream(new FileInputStream(file)))){
             while(true){
                 active();int len=in.readInt();check(len>0&&len<=MAX_ROW);byte[] bytes=new byte[len];in.readFully(bytes);
-                JSONArray r=new JSONArray(new String(bytes,StandardCharsets.UTF_8));reader.accept(r);
+                String text=StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+                JSONArray r=new JSONArray(text);reader.accept(r);
                 if("end".equals(r.getString(0))){check(in.read()==-1);return;}
             }
         }
@@ -189,21 +199,26 @@ final class MoveBook {
         MoveBook b=new MoveBook();Set<String> seen=new HashSet<>();
         class Validator implements Reader {
             int expected=-1,last=-1;String channel;
+            final Set<String> seenChannels=new HashSet<>();
+            Set<Long> seenMs=new HashSet<>();
+            private void requireText(JSONArray r,int i)throws Exception{check(!r.isNull(i)&&r.get(i) instanceof String);}
             public void accept(JSONArray r)throws Exception{
                 String kind=r.getString(0);
                 if(expected<0){check(kind.equals("header"));b.model=r.getString(1);b.includeAI=r.getBoolean(2);
                     if(r.length()>4){b.source=r.getString(4);check(b.source.matches("[A-Za-z0-9+/]{43}="));}
                     expected=r.getInt(3);check(expected>=0&&expected<=MAX_FILES);return;}
                 switch(kind){
-                    case "pref":{String key=r.getString(1);Object v=r.get(2);check(setting(key,v)&&b.settings.put(key,v)==null);break;}
-                    case "album":{String name=r.getString(1);check(!name.trim().isEmpty()&&name.length()<=60&&b.albums.add(name));break;}
+                    case "pref":{String key=r.getString(1);Object v=r.get(2);check(b.settings.size()<MAX_LIST&&setting(key,v)&&b.settings.put(key,v)==null);break;}
+                    case "album":{String name=r.getString(1);check(b.albums.size()<MAX_LIST&&!name.trim().isEmpty()&&name.length()<=60&&b.albums.add(name));break;}
                     case "file":{
                         Item item=new Item();item.id=r.getString(1);item.name=r.getString(2);item.mime=r.getString(3);item.path=r.getString(4);
                         item.size=r.getLong(5);item.video=r.getBoolean(6);item.hash=r.getString(7);
                         check(b.items.size()<expected&&seen.add(item.id)&&item.id.matches("[A-Za-z0-9+/]{43}=")&&item.hash.matches("[A-Za-z0-9+/]{43}="));
                         check(item.size>0&&item.size<=(1L<<44)&&item.name.length()<=512&&!item.name.isEmpty()&&!item.name.equals(".")&&!item.name.equals("..")&&
                                 !item.name.matches("(?s).*[\\\\/\\x00].*")&&item.path.length()<=4096&&item.mime.matches((item.video?"video":"image")+"/[a-zA-Z0-9.+_-]+"));
-                        r.getLong(8);r.getLong(9);r.getBoolean(10);r.getBoolean(11);
+                        long added=r.getLong(8),baseTime=r.getLong(9);
+                        check(added>=-62135596800000L&&added<=253402300799999L&&baseTime>=-62135596800000L&&baseTime<=253402300799999L);
+                        r.getBoolean(10);r.getBoolean(11);
                         JSONArray names=r.getJSONArray(12);for(int j=0;j<names.length();j++)check(b.albums.contains(names.getString(j)));
                         JSONObject overrides=changes(r.getJSONObject(13));check(r.getString(14).length()<=4096);
                         item.ticket=MoveJournal.ticket(item,overrides);
@@ -215,6 +230,7 @@ final class MoveBook {
                         int id=r.getInt(1);check(id>=0&&id<b.items.size());
                         if(kind.equals("vote")){check(Math.abs(r.getInt(3))==1&&!r.getString(2).isEmpty());b.feedback++;}
                         else if(kind.equals("log")){
+                            requireText(r,2);requireText(r,4);requireText(r,6);requireText(r,7);requireText(r,8);
                             check(r.getInt(11)==0||r.getInt(11)==1);r.getBoolean(5);r.getLong(3);
                             if(!r.isNull(10)){
                                 changes(new JSONObject(r.getString(9)));JSONObject applied=changes(new JSONObject(r.getString(10)));
@@ -222,9 +238,12 @@ final class MoveBook {
                                 if(r.getBoolean(5)&&r.getInt(11)==0&&item.overrides!=null&&EditHistory.same(item.overrides,applied))item.appliedBatch=r.getString(2);
                             }
                             b.history++;
-                        }else if(kind.equals("done")){last=id;channel=r.getString(2);check(b.includeAI&&(!MODEL.equals(b.model)||CHANNELS.contains(channel)));}
-                        else if(kind.equals("feature")){
-                            check(id==last&&r.getString(2).equals(channel));r.getLong(3);
+                        }else if(kind.equals("done")){
+                            last=id;channel=r.getString(2);
+                            check(b.includeAI&&(!MODEL.equals(b.model)||CHANNELS.contains(channel))&&seenChannels.add(id+"\0"+channel));
+                            seenMs=new HashSet<>();
+                        }else if(kind.equals("feature")){
+                            check(id==last&&r.getString(2).equals(channel)&&seenMs.add(r.getLong(3)));
                             if(MODEL.equals(b.model)){
                                 boolean text=channel.equals("ocr")||channel.equals("voice")||channel.equals(Indexer.STRIPS);
                                 if(text)check(r.isNull(4)&&!r.isNull(5));
@@ -270,7 +289,7 @@ final class MoveBook {
             if(existing.containsKey(key)&&!v.equals(existing.get(key))){
                 result.conflict(key.startsWith("person:")?"人物命名":"偏好或规则："+key);continue;
             }
-            if(key.equals("history")&&Boolean.FALSE.equals(existing.get("historyOn"))){result.conflict("搜索历史已关闭");continue;}
+            if(key.equals("history")&&(Boolean.FALSE.equals(existing.get("historyOn"))||Boolean.FALSE.equals(settings.get("historyOn")))){result.conflict("搜索历史已关闭");continue;}
             if(!journal.firstPreference(null,key,v)||existing.containsKey(key))continue;
             if(v instanceof String)edit.putString(key,(String)v);
             else if(v instanceof Boolean)edit.putBoolean(key,(Boolean)v);
@@ -287,11 +306,16 @@ final class MoveBook {
                         Item item=items.get(index++);Media m=item.dst;check(item.id.equals(r.getString(1)));
                         JSONObject saved=store.checkedSnapshot(m),local=Metadata.localChanges(m,saved),incoming=r.getJSONObject(13);
                         boolean changed=false;
-                        if(item.merged&&!EditHistory.same(local,incoming)){result.retained++;blocked.add(m.key);}
-                        for(Iterator<String> keys=incoming.keys();!item.merged&&keys.hasNext();){
+                        if((item.merged||item.everMerged)&&!EditHistory.same(local,incoming)){result.retained++;blocked.add(m.key);}
+                        for(Iterator<String> keys=incoming.keys();!item.merged&&!item.everMerged&&keys.hasNext();){
                             String k=keys.next();
-                            if(!local.has(k)){local.put(k,incoming.get(k));changed=true;}
-                            else if(!local.optString(k).equals(incoming.optString(k))){result.conflict(m.name+" · "+k);blocked.add(m.key);}
+                            if(local.has(k)&&!local.optString(k).equals(incoming.optString(k))){result.conflict(m.name+" · "+k);blocked.add(m.key);}
+                        }
+                        if(!item.merged&&!item.everMerged&&!blocked.contains(m.key)){
+                            for(Iterator<String> keys=incoming.keys();keys.hasNext();){
+                                String k=keys.next();
+                                if(!local.has(k)){local.put(k,incoming.get(k));changed=true;}
+                            }
                         }
                         if(changed){
                             String json=Metadata.withLocal(saved,local).toString();
@@ -359,8 +383,10 @@ final class MoveBook {
         SharedPreferences updates=Updates.prefs(c);Integer mode=(Integer)settings.get("updateMode");
         if(mode!=null){
             if(updates.contains("mode")){if(Updates.mode(c)!=mode)result.conflict("应用更新方式");}
-            else if(journal.firstPreference(null,"updateMode",mode)&&!updates.edit().putInt("mode",mode).commit())throw new IOException("更新设置未保存，请重新迁移");
-            UpdateJob.schedule(c,true);
+            else if(journal.firstPreference(null,"updateMode",mode)){
+                if(!updates.edit().putInt("mode",mode).commit())throw new IOException("更新设置未保存，请重新迁移");
+                UpdateJob.schedule(c,true);
+            }
         }
         journal.preferencesSaved();
         if(AutoIndexJob.enabled(c)&&!AutoIndexJob.schedule(c))result.conflict("系统未能安排自动分析，请在工具页重新开启");

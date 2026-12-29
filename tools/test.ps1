@@ -4,6 +4,7 @@ Set-Location (Split-Path $PSScriptRoot)
 if(!$Compile){$Compile=Join-Path $Kit 'compile'}
 $java=if(Test-Path "$env:USERPROFILE\.jdks\openjdk-22.0.1\bin\javac.exe"){"$env:USERPROFILE\.jdks\openjdk-22.0.1\bin"}else{"$env:JAVA_HOME\bin"}
 $test=Join-Path $pwd.Path 'out\robolectric'
+if(Test-Path -LiteralPath $test){Get-ChildItem -LiteralPath $test -Filter '*.class' -Recurse -File | Remove-Item -Force}
 New-Item -ItemType Directory -Force "$test\com\android\tools"|Out-Null
 $deps=@('exifinterface-1.4.1','onnxruntime-android-1.22.0','vosk-android-0.3.75','jna-5.18.1')|ForEach-Object{"$Kit\deps\$_\classes.jar"}
 $deps+=@("$Kit\core-3.5.3.jar","$Kit\gifencoder-0.10.1.jar")

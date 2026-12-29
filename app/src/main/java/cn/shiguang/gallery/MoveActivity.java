@@ -29,8 +29,8 @@ public final class MoveActivity extends Ui {
     private volatile boolean cancelled;
     private boolean busy,scanning,away,exportAI=true;
     private MoveLink link;
-    private long lastTick;
-    private String lastTitle="";
+    private volatile long lastTick;
+    private volatile String lastTitle="";
     private final Runnable back=this::onBackPressed;
     public void onCreate(Bundle state){
         super.onCreate(state);getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -60,8 +60,11 @@ public final class MoveActivity extends Ui {
             long bytes=0;for(File f:parts)bytes+=f.length();space(page,12);
             page.addView(menu("trash","清理未传完的临时文件 · "+Media.size(bytes),"不删除图库原件，下次从该文件开头重传",()->{
                 if(running)return;
-                new AlertDialog.Builder(this).setTitle("清理未完成的传输？").setNegativeButton("保留",null).setPositiveButton("清理",(dialog,i)->{
-                    if(!running)for(File f:parts())f.delete();home();}).show();
+                new AlertDialog.Builder(this).setTitle("清理未完成的传输？").setNegativeButton("保留",null).setPositiveButton("清理",(dialog,i)->
+                    io.execute(()->{
+                        synchronized(Indexer.class){if(!running)for(File f:parts())f.delete();}
+                        ui.post(()->{if(!isFinishing()&&!isDestroyed())home();});
+                    })).show();
             }));
         }
     }
@@ -86,7 +89,7 @@ public final class MoveActivity extends Ui {
         scanner=new MoveQr(this);page.addView(scanner.view,MATCH,Math.min(dp(410),width()));
         page.addView(body("只在此页面使用摄像头识别换机码，不会保存照片。"));
     }
-    void scanError(){home();showText("相机不可用","请检查相机权限、关闭占用相机的应用，或改用完整备份文件。");}
+    void scanError(){if(isFinishing()||isDestroyed())return;home();showText("相机不可用","请检查相机权限、关闭占用相机的应用，或改用完整备份文件。");}
     void scanned(String code){
         closeScan();start("接收旧手机图库",job->{
             MoveBook.Result r=link.join(code,job,t->confirm("确认接收",t));return report(r);
@@ -129,8 +132,8 @@ public final class MoveActivity extends Ui {
     private interface Work {String run(MoveTransfer task)throws Exception;}
     private void start(String title,Work work){
         synchronized(Indexer.class){
-            if(running||Indexer.active||Main.changingFiles){home();toast("请暂停分析并等待其他操作结束");return;}
-            running=true;Main.changingFiles=true;
+            if(running||!Main.beginFileOp(false)){home();toast("请暂停分析并等待其他操作结束");return;}
+            running=true;
         }
         screen(title);busy=true;cancelled=false;link=new MoveLink();lastTick=0;lastTitle="";
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);page.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -144,11 +147,12 @@ public final class MoveActivity extends Ui {
             try{if(cancelled)throw new InterruptedIOException();outcome=work.run(new MoveTransfer(this,this::update));finished=true;}
             catch(Exception e){
                 if(cancelled)outcome="已停止。";
+                else if(e instanceof TimeoutException)outcome="确认超时，请重新配对。";
                 else if(e instanceof SocketTimeoutException)outcome="连接或等待超时，请重新扫码。";
                 else if(e instanceof SSLException||e instanceof SocketException||e instanceof EOFException)outcome="连接中断、未收到回执或备份不完整。请检查两端结果和局域网，必要时重新开始。";
                 else outcome=e.getMessage()==null?"请检查空间、媒体权限和备份文件后重试。":e.getMessage();
             }finally{
-                worker=null;link.close();Thread.interrupted();synchronized(Indexer.class){running=false;Main.changingFiles=false;}
+                worker=null;link.close();Thread.interrupted();synchronized(Indexer.class){running=false;}Main.endFileOp();
             }
             final String text=outcome;final boolean ok=finished;
             ui.post(()->{
@@ -162,7 +166,7 @@ public final class MoveActivity extends Ui {
         });
     }
     private void update(String title,long done,long total){
-        long now=SystemClock.elapsedRealtime();if(total>0&&lastTick!=0&&now-lastTick<200)return;
+        long now=SystemClock.elapsedRealtime();if(total>0&&done<total&&lastTick!=0&&now-lastTick<200)return;
         if(title.equals(lastTitle)&&total==0)return;lastTick=now;lastTitle=title;
         ui.post(()->{if(!busy||cancelled||isDestroyed())return;
             qr.setVisibility(View.GONE);progress.setVisibility(View.VISIBLE);progress.setIndeterminate(total==0);

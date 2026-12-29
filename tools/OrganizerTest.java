@@ -314,7 +314,7 @@ public class OrganizerTest {
         android.database.sqlite.SQLiteDatabase db=a.db.getWritableDatabase();db.execSQL("DROP TABLE edit_history");db.setVersion(3);
         a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);
         assertEquals("旧值",a.db.allMeta().get(m.key).getString("tags"));assertArrayEquals(new byte[]{1,2},a.db.first(m,"visual"));
-        assertTrue(EditHistory.groups(a).isEmpty());assertEquals(6,a.db.getReadableDatabase().getVersion());
+        assertTrue(EditHistory.groups(a).isEmpty());assertEquals(7,a.db.getReadableDatabase().getVersion());
     }
     @Test public void dateRepairRejectsSaveTimeAndChecksFileBeforeApplying()throws Exception{
         byte[] original=sample();
@@ -371,5 +371,25 @@ public class OrganizerTest {
         assertEquals(Collections.singletonList(match),a.shown);
         match.meta=edits("tags","新标签");a.render();assertTrue(a.shown.isEmpty());
         otherVolume.meta=new JSONObject();a.render();assertEquals(Collections.singletonList(otherVolume),a.shown);
+    }
+    @Test public void copyAnalysisPreservesOriginalAndLegacyLocalSnapshotCanUndo()throws Exception{
+        Media original=add("orig.jpg",sample()),copy=add("SG_orig.jpg",sample());
+        byte[] vec={3,4,5};
+        a.db.add(original,"visual",0,vec,null);a.db.mark(original,"visual");
+        a.db.copyAnalysis(original,copy);
+        assertArrayEquals(vec,a.db.first(original,"visual"));
+        assertArrayEquals(vec,a.db.first(copy,"visual"));
+        assertEquals(copy.stamp(),a.db.done("visual").get(copy.key));
+        // 模拟旧版仅保存 local:true 但缺少 overrides 键的记录。
+        JSONObject legacy=edits("tags","旧本机标签").put("local",true);
+        original.meta=legacy;a.db.save(original);
+        JSONObject applied=Metadata.localChanges(original);
+        android.database.sqlite.SQLiteDatabase db=a.db.getWritableDatabase();
+        db.execSQL("INSERT INTO edit_history(batch,created,title,k,stamp,name,method,detail,prior,applied,undone) VALUES(?,?,?,?,?,?,?,?,?,?,0)",
+                new Object[]{"legacy-batch",1000L,"旧编辑",original.key,original.stamp(),original.name,"仅本机","旧标签","{}",applied.toString()});
+        List<Media> current=Media.list(a);
+        assertEquals(1,EditHistory.undo(a,"legacy-batch",current));
+        Media after=current.stream().filter(m->m.key.equals(original.key)).findFirst().get();
+        assertEquals(0,Metadata.localChanges(after).length());
     }
 }

@@ -53,12 +53,15 @@ final class ImageQuery {
         row.addView(a.pill("恢复整图",false,view::reset),a.weight());
         a.space(row,8);
         row.addView(a.pill("提取文字",false,()->{sheet.d.dismiss();new ReadText(a).open(Collections.singletonList(source),"");}),a.weight());
-        if(external)sheet.option("calendar","查找原图与拍摄日期","比较整张画面，列出相似照片和参考日期",()->find(sample,new Rect(0,0,sample.getWidth(),sample.getHeight()),true));
+        boolean[] handed={false};
+        if(external)sheet.option("calendar","查找原图与拍摄日期","比较整张画面，列出相似照片和参考日期",()->{handed[0]=true;find(sample,new Rect(0,0,sample.getWidth(),sample.getHeight()),true);});
         sheet.confirm("在本机查找相似画面",()->{
             Rect area=view.area();
             if(area.width()<12||area.height()<12){a.toast("选区太小，请重新框选");return;}
-            sheet.d.dismiss();find(sample,area,false);
-        });sheet.open();
+            handed[0]=true;sheet.d.dismiss();find(sample,area,false);
+        });
+        sheet.d.setOnDismissListener(d->{if(!handed[0]&&!sample.isRecycled())sample.recycle();});
+        sheet.open();
     }
     void find(Bitmap bitmap,Rect area,boolean originals){
         List<Media> pool=new ArrayList<>(a.library);
@@ -68,7 +71,10 @@ final class ImageQuery {
             Bitmap part=Bitmap.createBitmap(bitmap,area.left,area.top,area.width(),area.height());
             try(Engine engine=new Engine(a)){
                 answer.byPixels(external?null:source,VisualRank.image(engine.visual(part),engine.fullFrame(part)));
-            }finally{if(part!=bitmap)part.recycle();}
+            }finally{
+                if(part!=bitmap&&!part.isRecycled())part.recycle();
+                if(!bitmap.isRecycled())bitmap.recycle();
+            }
         },()->{
             answer.refreshSimilar(a.library);
             if(answer.matches.isEmpty()&&answer.related.isEmpty()){
@@ -84,7 +90,7 @@ final class ImageQuery {
                 for(Media item:ordered.subList(0,Math.min(6,ordered.size()))){
                     LinearLayout row=a.row();a.pad(row,2,6);s.box.addView(row);
                     ImageView pic=new ImageView(a);a.thumb(item,pic);row.addView(pic,a.dp(64),a.dp(64));a.space(row,10);
-                    String date=item.inferredDate&&!item.meta.has("date")?"拍摄日期未知":Media.fmt(item.date(),"yyyy-MM-dd HH:mm");
+                    String date=item.captureDate()==null?"拍摄日期未知":Media.fmt(item.date(),"yyyy-MM-dd HH:mm");
                     row.addView(a.txt(date+"  "+item.place()+"\n"+item.w+" × "+item.h+" · "+item.name,14,a.ink,true),a.weight());
                     a.click(row,()->{
                         s.d.dismiss();answer.expanded=true;a.showSimilar(answer);

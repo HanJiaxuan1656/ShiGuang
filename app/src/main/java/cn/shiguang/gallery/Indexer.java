@@ -86,7 +86,7 @@ public class Indexer extends Service {
         PendingIntent pause=PendingIntent.getService(this,1,new Intent(this,Indexer.class).setAction("pause"),PendingIntent.FLAG_IMMUTABLE);
         String[] rows=counts;int current=stage;
         String text=rows!=null&&current>=0?rows[current]:status;
-        return new Notification.Builder(this,"index").setContentTitle("拾光 · 正在后台分析").setContentText(text).setSmallIcon(R.drawable.logo)
+        return new Notification.Builder(this,"index").setContentTitle("拾光 · 正在后台分析").setContentText(text).setSmallIcon(R.drawable.ic_notice)
                 .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"暂停",pause).build()).build();
     }
     public IBinder onBind(Intent intent){return null;}
@@ -94,51 +94,67 @@ public class Indexer extends Service {
         c.getSharedPreferences("sg",0).edit().putBoolean("indexRunning",false).apply();
         stop=true;
     }
+    private void briefForeground(){
+        try{
+            if(nm==null)nm=getSystemService(NotificationManager.class);
+            nm.createNotificationChannel(new NotificationChannel("index","本地分析",NotificationManager.IMPORTANCE_LOW));
+            startForeground(23,note());
+        }catch(RuntimeException ignored){}
+    }
     public int onStartCommand(Intent intent,int flags,int startId){
         SharedPreferences p=getSharedPreferences("sg",0);
         if(intent!=null&&"pause".equals(intent.getAction())||intent==null&&!p.getBoolean("indexRunning",false)){
-            if(!automatic)pause(this);if(!ownsRun)stopSelf();return START_NOT_STICKY;
+            if(!automatic)pause(this);
+            if(!ownsRun){briefForeground();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
+            return START_NOT_STICKY;
         }
         if(!claim(false)){
             if(ownsRun)return START_STICKY;
-            stopSelf();return START_NOT_STICKY;
+            briefForeground();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();return START_NOT_STICKY;
         }
-        ownsRun=true;
+        ownsRun=true;timedOut=false;
         nm=getSystemService(NotificationManager.class);
         try{
             nm.createNotificationChannel(new NotificationChannel("index","本地分析",NotificationManager.IMPORTANCE_LOW));
             startForeground(23,note());
         }catch(RuntimeException e){
-            ownsRun=false;release();status="系统未允许后台分析，请回到前台重试";stopSelf();return START_NOT_STICKY;
+            ownsRun=false;p.edit().putBoolean("indexRunning",false).apply();release();
+            status="系统未允许后台分析，请回到前台重试";stopSelf();return START_NOT_STICKY;
         }
         p.edit().putBoolean("indexRunning",true).apply();
         boolean[] enabled=enabled(p);
-        new Thread(()->{
-            PowerManager power=getSystemService(PowerManager.class);
-            PowerManager.WakeLock lock=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"shiguang:index");
-            // Renew only during an active run, including long videos with the display off.
-            lock.setReferenceCounted(false);
-            Handler handler=new Handler(Looper.getMainLooper());
-            Runnable renew=new Runnable(){
-                public void run(){
-                    if(!stop&&active){lock.acquire(30*60*1000L);handler.postDelayed(this,20*60*1000L);}
+        try{
+            new Thread(()->{
+                PowerManager power=getSystemService(PowerManager.class);
+                PowerManager.WakeLock lock=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"shiguang:index");
+                // Renew only during an active run, including long videos with the display off.
+                lock.setReferenceCounted(false);
+                Handler handler=new Handler(Looper.getMainLooper());
+                Runnable renew=new Runnable(){
+                    public void run(){
+                        if(!stop&&active){lock.acquire(30*60*1000L);handler.postDelayed(this,20*60*1000L);}
+                    }
+                };
+                try{renew.run();runIndex(this,enabled,this::publish);}
+                catch(Throwable e){status="分析暂停 · "+e.getClass().getSimpleName();}
+                finally{
+                    handler.post(()->{
+                        handler.removeCallbacks(renew);
+                        if(lock.isHeld())lock.release();
+                        if(timedOut)status="已达到系统后台时限，打开应用可继续分析";
+                        p.edit().putString("lastIndex",status).putBoolean("indexRunning",false).apply();
+                        ownsRun=false;release();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
+                    });
                 }
-            };
-            try{renew.run();runIndex(this,enabled,this::publish);}
-            catch(Throwable e){status="分析暂停 · "+e.getClass().getSimpleName();}
-            finally{
-                handler.post(()->{
-                    handler.removeCallbacks(renew);
-                    if(lock.isHeld())lock.release();
-                    if(timedOut)status="已达到系统后台时限，打开应用可继续分析";
-                    p.edit().putString("lastIndex",status).putBoolean("indexRunning",false).apply();
-                    ownsRun=false;release();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
-                });
-            }
-        },"SG-index").start();
+            },"SG-index").start();
+        }catch(Throwable error){
+            ownsRun=false;p.edit().putBoolean("indexRunning",false).apply();release();
+            status="系统资源不足，未能启动后台分析";stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
+            return START_NOT_STICKY;
+        }
         return START_STICKY;
     }
-    public void onTimeout(int startId,int fgsType){timedOut=true;pause(this);stopSelf();}
+    public void onTimeout(int startId,int fgsType){timedOut=true;pause(this);stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
     public void onDestroy(){if(ownsRun)stop=true;super.onDestroy();}
     private void publish(Progress progress){
         counts=progress.rows.clone();
@@ -211,7 +227,7 @@ public class Indexer extends Service {
                             if(extra)progress.finishExtra(m,true);else progress.finish(k,true);
                             reporter.show(progress);consecutive=0;
                         }
-                    }catch(Exception e){
+                    }catch(Exception|OutOfMemoryError e){
                         if(stop||db.removed(m))continue;
                         db.begin(m,kind);if(both)db.begin(m,"visualFull");
                         errors++;

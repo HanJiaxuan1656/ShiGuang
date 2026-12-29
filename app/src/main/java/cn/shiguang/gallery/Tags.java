@@ -54,7 +54,7 @@ final class Tags {
     void center(){
         Map<String,Integer> count=counts();
         Ui.Sheet s=a.new Sheet("标签管理 · "+count.size()+" 个");
-        s.option("edit","批量重命名、合并或删除","按标签筛选，保存前逐项预览",()->edit(a.library,2,"",true));
+        s.option("edit","批量重命名、合并或删除","按标签筛选，保存前逐项预览",()->editGlobal(2,""));
         Map<String,List<String>> groups=new TreeMap<>();
         for(String t:count.keySet())groups.computeIfAbsent(a.p.getString("tagGroup:"+t,"未分组"),k->new ArrayList<>()).add(t);
         if(count.isEmpty())s.box.addView(a.body("打开照片或多选文件后，选择「管理标签」即可追加。"));
@@ -73,18 +73,29 @@ final class Tags {
     void config(String tag){
         Ui.Sheet s=a.new Sheet(tag);
         s.option("photo","浏览该标签","",()->a.album(tag,a.library,Main.AlbumKind.TAG));
-        s.option("edit","重命名或合并","可继续输入更多旧标签",()->edit(a.library,2,tag,true));
-        s.option("close","移除此标签","保留其他标签",()->edit(a.library,1,tag,true));
+        s.option("edit","重命名或合并","可继续输入更多旧标签",()->editGlobal(2,tag));
+        s.option("close","移除此标签","保留其他标签",()->editGlobal(1,tag));
         a.section(s.box,"分组和颜色 · 仅在拾光内");
         EditText name=a.field("分组，如 旅行、家人",a.p.getString("tagGroup:"+tag,""));s.box.addView(name);
-        Spinner spinner=new Spinner(a);spinner.setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_spinner_dropdown_item,colors));
+        Spinner spinner=new Spinner(a);spinner.setAdapter(a.spinnerAdapter(colors));
         for(int i=0;i<shades.length;i++)if(shades[i]==a.p.getInt("tagColor:"+tag,0))spinner.setSelection(i);
         s.box.addView(spinner);
         s.confirm("保存显示设置",()->{
             String group=name.getText().toString().trim();
+            if(group.length()>60){name.setError("分组名称最多 60 字符");return;}
             a.p.edit().putString("tagGroup:"+tag,group.isEmpty()?"未分组":group)
              .putInt("tagColor:"+tag,shades[spinner.getSelectedItemPosition()]).apply();s.d.dismiss();center();
         });s.open();
+    }
+    void editGlobal(int start,String preset){
+        List<Media> items=new ArrayList<>(a.library);
+        new Editor(a,items).prepare(()->{
+            boolean originals=a.has("ACCESS_MEDIA_LOCATION");
+            items.removeIf(m->!m.str("stamp").equals(Metadata.stamp(m,originals)));
+            if(items.isEmpty()){a.toast("无法读取原标签，请刷新后重试");return;}
+            if(items.size()!=a.library.size())a.toast("已跳过 "+(a.library.size()-items.size())+" 项未读到原标签的文件");
+            edit(items,start,preset,true);
+        });
     }
     void edit(List<Media> list){
         List<Media> items=new ArrayList<>(list);
@@ -101,7 +112,7 @@ final class Tags {
         Ui.Sheet s=a.new Sheet(global?"管理已有标签":"管理标签 · "+items.size()+" 项");
         Spinner type=new Spinner(a);
         String[] options=global?new String[]{modes[1],modes[2]}:modes;
-        type.setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_spinner_dropdown_item,options));s.box.addView(type);
+        type.setAdapter(a.spinnerAdapter(options));s.box.addView(type);
         EditText old=a.field("旧标签，多个表示任意一个",preset),value=a.field("新标签，空格或逗号分隔","");
         s.box.addView(old);a.space(s.box,6);s.box.addView(value);
         LinearLayout shortcuts=a.col();s.box.addView(shortcuts);
@@ -114,25 +125,25 @@ final class Tags {
             }
         });type.setSelection(start-(global?1:0));
         s.box.addView(a.body("替换或合并时，只修改含任一旧标签的项目。统一设置会替换每张照片的全部标签。"));
-        Spinner method=new Spinner(a);method.setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_spinner_dropdown_item,Editor.METHODS));
+        Spinner method=new Spinner(a);method.setAdapter(a.spinnerAdapter(Editor.METHODS));
         method.setSelection(2);s.box.addView(method);
         s.confirm("预览修改",()->{
             int op=type.getSelectedItemPosition()+(global?1:0),save=method.getSelectedItemPosition();
             String from=old.getText().toString(),to=value.getText().toString();
             if((op==1||op==2)&&split(from).isEmpty()){old.setError("请填写旧标签");return;}
             if(op!=1&&split(to).isEmpty()){value.setError("请填写新标签");return;}
-            if(save==0&&Build.VERSION.SDK_INT<30){a.toast("请使用另存或仅本机");return;}
+            if((save==0||save==3)&&Build.VERSION.SDK_INT<30){a.toast("Android 10 请使用另存新文件或仅本机");return;}
             Map<Media,String> plan=new LinkedHashMap<>();
             for(Media m:items){
                 String next=apply(m.tags(),op,from,to);
                 if(!next.equals(join(split(m.tags()))))plan.put(m,next);
             }
             if(plan.isEmpty()){a.toast("没有符合条件的改动");return;}
-            preview(s,plan,save);
+            preview(s,plan,save,op==1?"":to);
         });s.open();
 
     }
-    void preview(Ui.Sheet sheet,Map<Media,String> plan,int save){
+    void preview(Ui.Sheet sheet,Map<Media,String> plan,int save,String remember){
         List<Media> eligible=new ArrayList<>();List<String> rows=new ArrayList<>();
         Map<Media,String> before=new LinkedHashMap<>();
         for(Media m:plan.keySet()){
@@ -146,7 +157,7 @@ final class Tags {
             .setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_list_item_1,rows),null)
             .setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
                 if(save!=2&&!a.original())return;
-                Editor editor=new Editor(a,eligible);editor.s=sheet;editor.save=save;editor.plannedTags=plan;editor.previousTags=before;
+                Editor editor=new Editor(a,eligible);editor.s=sheet;editor.save=save;editor.plannedTags=plan;editor.previousTags=before;editor.rememberTags=remember;
                 Runnable run=editor.new Batch(eligible,Collections.emptyMap(),false,false)::start;
                 if(save==0)a.authorize(eligible,run);else run.run();
             }).show();

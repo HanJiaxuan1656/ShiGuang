@@ -31,8 +31,9 @@ final class SearchIntent {
     }
     final String content,place,scene,channel;
     final long from,until;
-    final boolean textFirst;
-    SearchIntent(String text,Collection<Media> library,LocalDate today){
+    final boolean textFirst,knownPlace;
+    SearchIntent(String text,Collection<Media> library,LocalDate today){this(text,"",library,today);}
+    SearchIntent(String text,String channelPart,Collection<Media> library,LocalDate today){
         String rest=text;
         Matcher when=WHEN.matcher(rest);
         LocalDate first=null,end=null;
@@ -75,15 +76,28 @@ final class SearchIntent {
         ZoneId zone=ZoneId.systemDefault();
         from=first==null?0:first.atStartOfDay(zone).toInstant().toEpochMilli();
         until=end==null?0:end.atStartOfDay(zone).toInstant().toEpochMilli();
-        // 明确指定文字来源时不混入纯画面候选；没有前缀则全部通道联合查找。
-        Matcher requested=CHANNEL.matcher(rest);
-        if(requested.matches()){
-            channel=requested.group(1).equals("对白")?"voice":"ocr";
-            rest=requested.group(2);
-        }else channel="";
+        // 明确指定文字来源时不混入纯画面候选；渠道文本单独解析，避免前缀前有正文词导致失效。
+        String channelSource=channelPart==null?"":channelPart.trim();
+        if(!channelSource.isEmpty()){
+            Matcher requested=CHANNEL.matcher(channelSource);
+            if(requested.matches()){
+                String label=requested.group(1);
+                channel=label.equals("对白")?"voice":label.equals("字幕")?"text":"ocr";
+                rest=(rest.trim()+" "+requested.group(2).trim()).trim();
+            }else{
+                channel="";rest=(rest.trim()+" "+channelSource).trim();
+            }
+        }else{
+            Matcher requested=CHANNEL.matcher(rest);
+            if(requested.matches()){
+                String label=requested.group(1);
+                channel=label.equals("对白")?"voice":label.equals("字幕")?"text":"ocr";
+                rest=requested.group(2);
+            }else channel="";
+        }
         content=rest.trim();
         textFirst=content.matches(".*(截图|截屏|聊天记录|文字|发票|票据|车票|订单|通知书|验证码|二维码|快递单|对白|字幕|说过|[0-9]{3,}).*");
-        String area="",body=content;
+        String area="",body=content;boolean fromLibrary=false;
         Matcher city=CITY.matcher(body);
         if(channel.isEmpty()&&city.find())area=city.group(1);
         // 从本机已有地点中取最长前缀，不根据 GPS 猜城市，也不联网反查。无边界时不拆「北京工业大学」。
@@ -93,11 +107,15 @@ final class SearchIntent {
             for(String word:p.toLowerCase(Locale.ROOT).split("[·,，、/\\s]+")){
                 if(word.length()<2||word.length()<=area.length()||!prefix.startsWith(word))continue;
                 String after=prefix.substring(word.length());
-                if(after.isEmpty()||after.startsWith(" ")||after.startsWith("的")||after.startsWith("穿")||after.startsWith("拍"))area=word;
+                if(after.isEmpty()||after.startsWith(" ")||after.startsWith("的")||after.startsWith("穿")||after.startsWith("拍")){area=word;fromLibrary=true;}
             }
         }
+        if(!area.isEmpty()&&!fromLibrary){
+            String areaLow=area.toLowerCase(Locale.ROOT);
+            for(Media item:library)if(item.place().toLowerCase(Locale.ROOT).contains(areaLow)){fromLibrary=true;break;}
+        }
         if(!area.isEmpty())body=prefix.substring(area.length()).replaceFirst("^\\s*(?:拍摄的|拍的|拍摄$|拍$|的)?\\s*","");
-        place=area;
+        place=area;knownPlace=fromLibrary;
         scene=body.replaceFirst("^穿(?:着)?(?=.{2,})","").trim();
     }
     boolean dated(){return from!=until;}

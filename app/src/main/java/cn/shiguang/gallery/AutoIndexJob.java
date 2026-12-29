@@ -40,18 +40,22 @@ public final class AutoIndexJob extends JobService {
         boolean[] kinds=Indexer.enabled(prefs);boolean any=false;for(boolean flag:kinds)any|=flag;
         if(!any||!Indexer.claim(true))return false;
         running=job;
-        new Thread(()->{
-            try{
-                Indexer.runIndex(this,kinds,progress->Indexer.counts=progress.rows.clone());
-            }catch(Throwable error){Indexer.status="自动补建暂停 · "+error.getClass().getSimpleName();}
-            finally{
-                new Handler(Looper.getMainLooper()).post(()->{
-                    prefs.edit().putString("lastIndex",Indexer.status).apply();Indexer.release();
-                    // onStopJob 返回后，任务已经由系统收回，不能再调用 jobFinished。
-                    if(running==job){running=null;jobFinished(job,false);}
-                });
-            }
-        },"SG-auto-index").start();
+        try{
+            new Thread(()->{
+                try{
+                    Indexer.runIndex(this,kinds,progress->Indexer.counts=progress.rows.clone());
+                }catch(Throwable error){Indexer.status="自动补建暂停 · "+error.getClass().getSimpleName();}
+                finally{
+                    new Handler(Looper.getMainLooper()).post(()->{
+                        prefs.edit().putString("lastIndex",Indexer.status).apply();Indexer.release();
+                        // onStopJob 返回后，任务已经由系统收回，不能再调用 jobFinished。
+                        if(running==job){running=null;jobFinished(job,false);}
+                    });
+                }
+            },"SG-auto-index").start();
+        }catch(Throwable error){
+            running=null;Indexer.release();return false;
+        }
         return true;
     }
     @Override public boolean onStopJob(JobParameters job){

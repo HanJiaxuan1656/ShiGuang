@@ -12,10 +12,10 @@ import static cn.shiguang.gallery.Media.*;
 final class EditHistory {
     // v0.7.0 已将操作类型按这两个固定值持久化。副本历史仍归入来源照片，
     // 但不会改动其本机字段，也不应成为永远不能撤销的后续编辑。
-    static final String COPY="另存新文件",STILL_COPY="另存静态图";
+    static final String COPY="另存新文件",STILL_COPY="另存静态图",REBUILD="另存并回收原件";
     private static final String CAN_UNDO="h.applied IS NOT NULL AND h.undone=0 AND NOT EXISTS ("+
             "SELECT 1 FROM edit_history newer WHERE newer.k=h.k AND newer.id>h.id AND newer.undone=0 "+
-            "AND COALESCE(newer.method,'') NOT IN (?,?))";
+            "AND COALESCE(newer.method,'') NOT IN (?,?,?))";
     final Main a;
     final String batch=UUID.randomUUID().toString(),title;
     final long created=System.currentTimeMillis();
@@ -92,7 +92,7 @@ final class EditHistory {
         List<Group> groups=new ArrayList<>();
         String sql="SELECT batch,created,title,COUNT(*),SUM(CASE WHEN "+CAN_UNDO+" THEN 1 ELSE 0 END) "+
                 "FROM edit_history h GROUP BY batch ORDER BY MAX(id) DESC";
-        try(Cursor c=a.db.getReadableDatabase().rawQuery(sql,new String[]{COPY,STILL_COPY})){
+        try(Cursor c=a.db.getReadableDatabase().rawQuery(sql,new String[]{COPY,STILL_COPY,REBUILD})){
             while(c.moveToNext())groups.add(new Group(c));
         }
         return groups;
@@ -134,7 +134,7 @@ final class EditHistory {
         String sql="SELECT id FROM edit_history h WHERE batch=? AND "+CAN_UNDO+" ORDER BY id";
         // 先固定待处理 ID。写 undone 时会改变查询集合，不能一边写一边让游标重新填窗导致跳项。
         List<String> rows=new ArrayList<>();
-        try(Cursor c=d.rawQuery(sql,new String[]{batch,COPY,STILL_COPY})){while(c.moveToNext())rows.add(c.getString(0));}
+        try(Cursor c=d.rawQuery(sql,new String[]{batch,COPY,STILL_COPY,REBUILD})){while(c.moveToNext())rows.add(c.getString(0));}
         for(String id:rows)try{
             Media m;JSONObject applied,prior;
             try(Cursor c=d.rawQuery("SELECT k,stamp,name,prior,applied FROM edit_history WHERE id=? AND undone=0",new String[]{id})){
@@ -146,14 +146,19 @@ final class EditHistory {
             if(!same(Metadata.localChanges(m),applied)||!m.matchesRecord(a,m.size))continue;
             // 必须从文件重建底稿，不能从已叠加的快照中简单移除 overrides，否则旧标签会残留。
             boolean full=a.has("ACCESS_MEDIA_LOCATION");
-            JSONObject restored=Metadata.withLocal(Metadata.readFile(a,m,full),prior);
+            JSONObject base=Metadata.readFile(a,m,full);
+            if(!full){
+                if(!base.has("gps")&&m.meta.has("gps"))put(base,"gps",m.meta.opt("gps"));
+                if(!base.has("motion")&&m.meta.has("motion"))put(base,"motion",m.meta.opt("motion"));
+            }
+            JSONObject restored=Metadata.withLocal(base,prior);
             put(restored,"stamp",Metadata.stamp(m,full));
             if(!m.matchesRecord(a,m.size))continue;
             synchronized(a.db){
                 d.beginTransaction();
                 try{
                     try(Cursor saved=d.rawQuery("SELECT v FROM info WHERE k=?",new String[]{m.key})){
-                        if(!saved.moveToFirst()||!same(applied,new JSONObject(saved.getString(0)).getJSONObject("overrides")))continue;
+                        if(!saved.moveToFirst()||!same(applied,Metadata.localChanges(m,json(saved.getString(0)))))continue;
                     }
                     android.content.ContentValues v=new android.content.ContentValues();v.put("undone",1);
                     if(d.update("edit_history",v,"id=? AND undone=0",new String[]{id})!=1)continue;

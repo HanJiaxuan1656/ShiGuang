@@ -189,4 +189,18 @@ public class PhotoDateTest {
         assertEquals(result.taken,refreshed.taken);assertEquals(result.added,refreshed.added);
         assertArrayEquals(saved,Files.readAllBytes(f.toPath()));
     }
+    @Test public void xmpDatesStayInSyncAndSafeRelativePathFiltersUnsafeFolders()throws Exception{
+        String xmp="<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"+
+                "<rdf:Description xmp:CreateDate=\"2020-01-02T03:04:05\" photoshop:DateCreated=\"2020-01-02T03:04:05+08:00\">"+
+                "<exif:DateTimeOriginal>2020-01-02T03:04:05Z</exif:DateTimeOriginal></rdf:Description></rdf:RDF></x:xmpmeta>";
+        String updated=new String(Metadata.syncXmpDates(xmp.getBytes(java.nio.charset.StandardCharsets.UTF_8),TARGET),java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(updated.contains("xmp:CreateDate=\"2026-12-26T09:52:42.773+08:00\""));
+        assertTrue(updated.contains("photoshop:DateCreated=\"2026-12-26T09:52:42.773+08:00\""));
+        assertTrue(updated.contains("<exif:DateTimeOriginal>2026-12-26T09:52:42.773+08:00</exif:DateTimeOriginal>"));
+        Media m=image();m.relativePath="DCIM/Camera/";assertEquals("DCIM/Camera/",Metadata.safeRelativePath(m));
+        m.relativePath="Pictures/Screenshots/";assertEquals("Pictures/Screenshots/",Metadata.safeRelativePath(m));
+        m.relativePath="DCIM/.hidden/";assertEquals("DCIM/拾光/",Metadata.safeRelativePath(m));
+        m.relativePath="Download/Photos/";assertEquals("DCIM/拾光/",Metadata.safeRelativePath(m));
+        m.video=true;m.relativePath="Movies/Camera/";assertEquals("Movies/Camera/",Metadata.safeRelativePath(m));
+    }
 }

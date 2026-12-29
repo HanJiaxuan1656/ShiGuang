@@ -44,7 +44,12 @@ final class LibraryBackup {
                 if(bytes.length>LIMIT)throw new IOException("备份超过 16 MB，请减少本次授权的媒体范围");
                 parse(new ByteArrayInputStream(bytes));
                 try(OutputStream out=a.getContentResolver().openOutputStream(uri,"wt")){
-                    if(out==null)throw new IOException("无法写入选中的备份文件");out.write(bytes);
+                    if(out==null)throw new IOException("无法写入选中的备份文件");out.write(bytes);out.flush();
+                }
+                try(InputStream check=a.getContentResolver().openInputStream(uri)){
+                    if(check==null)throw new IOException("备份保存后无法回读校验");
+                    String expected=MoveTransfer.digest(bytes),actual=Metadata.hash(check,bytes.length);
+                    if(!expected.equals(actual))throw new IOException("备份回读校验不一致，请换个位置重新导出");
                 }
             },()->a.showText("备份已保存","已备份 "+saved[0].count+" 项媒体的整理记录。\n不可见或无法读取而跳过："+
                     saved[0].skipped+" 项。\n请另外保留照片和视频原件。"));
@@ -81,6 +86,7 @@ final class LibraryBackup {
         Map<String,?> prefs=a.p.getAll();
         Set<String> want=new HashSet<>();Set<String> albumNames=new LinkedHashSet<>();
         Map<String,Set<String>> membership=new HashMap<>();JSONObject settings=new JSONObject();
+        int skippedSettings=0;
         for(Map.Entry<String,?> e:prefs.entrySet()){
             String key=e.getKey();Object value=e.getValue();
             if(key.startsWith("album:")&&value instanceof Set){
@@ -90,6 +96,7 @@ final class LibraryBackup {
                 }
             }else if(key.startsWith("fav:")&&Boolean.TRUE.equals(value))want.add(key.substring(4));
             else if(setting(key,value))put(settings,key,value);
+            else if(key.startsWith("tagGroup:")||key.startsWith("tagColor:")||key.startsWith(SmartAlbums.PREFIX))skippedSettings++;
             if(albumNames.size()>MAX_LIST||settings.length()>MAX_LIST)throw new IOException("相册或标签设置超过备份上限");
         }
         // 遍历缓存但只保留有本机修改的键，不复制整个图库的 EXIF JSON。
@@ -100,6 +107,8 @@ final class LibraryBackup {
             }
         }
         JSONArray albumsJson=new JSONArray(albumNames),rows=new JSONArray();int skipped=0;Set<String> found=new HashSet<>();
+        boolean needLocation=!a.has("ACCESS_MEDIA_LOCATION")&&library.stream().anyMatch(m->!m.video);
+        if(needLocation)throw new IOException("请先授予「读取照片原件位置」权限，再导出完整整理记录备份");
         // 预留封套、时间戳字段及分隔符空间，每累计一条即核算 UTF-8 体积，避免做出过大的内存备份。
         long total=256L+encodedLength(settings)+encodedLength(albumsJson);
         for(Media m:library){
@@ -122,7 +131,7 @@ final class LibraryBackup {
         want.removeAll(found);
         JSONObject out=new JSONObject();put(out,"format",FORMAT);put(out,"version",1);put(out,"created",System.currentTimeMillis());
         put(out,"albums",albumsJson);put(out,"settings",settings);put(out,"items",rows);
-        return new Export(out,rows.length(),skipped+want.size());
+        return new Export(out,rows.length(),skipped+want.size()+skippedSettings);
     }
     private static int encodedLength(Object json){return json.toString().getBytes(StandardCharsets.UTF_8).length;}
     private String verifiedHash(Media m)throws Exception{
@@ -248,6 +257,8 @@ final class LibraryBackup {
         void conflict(String label){conflicts++;if(conflictExamples.size()<8)conflictExamples.add(label);}
     }
     Plan plan(Data data,List<Media> library)throws Exception{
+        if(!a.has("ACCESS_MEDIA_LOCATION")&&library.stream().anyMatch(m->!m.video))
+            throw new IOException("请先授予「读取照片原件位置」权限，再核对并恢复备份");
         Plan plan=new Plan(data);
         Set<Long> sizes=new HashSet<>(),unreadable=new HashSet<>();Map<String,Integer> seen=new HashMap<>();
         for(Record r:data.records){sizes.add(r.size);seen.put(r.identity(),seen.getOrDefault(r.identity(),0)+1);}

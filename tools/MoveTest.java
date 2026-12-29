@@ -90,7 +90,7 @@ public class MoveTest {
     MoveBook.Result restore(byte[] data)throws Exception{return new MoveTransfer(a,silent).receive(read(data),null,text->{});}
     void switchPhone(){
         store.entries.clear();a.p.edit().clear().commit();Updates.prefs(a).edit().clear().commit();
-        for(String t:new String[]{"info","edit_history","feedback","done","features","move_dates","move_files","move_targets","move_seen"})a.db.getWritableDatabase().delete(t,null,null);
+        for(String t:new String[]{"info","edit_history","feedback","done","features","move_dates","move_files","move_targets","move_merged","move_seen"})a.db.getWritableDatabase().delete(t,null,null);
         a.db.recheckIndexes();
     }
     @Test public void allEditsIndexesHistoryAndDatesFollowNewIdsAndRemainUndoable()throws Exception{
@@ -313,7 +313,7 @@ public class MoveTest {
         Media dst=Media.forMove(a).get(0);assertEquals(1,EditHistory.undo(a,h.batch,Media.forMove(a)));
         android.database.sqlite.SQLiteDatabase db=a.db.getWritableDatabase();db.execSQL("DROP TABLE move_targets");db.execSQL("DROP TABLE move_seen");
         db.execSQL("INSERT INTO move_files VALUES(?,?,?)",new Object[]{id,MoveTransfer.digest(photo),dst.key});db.setVersion(5);
-        a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);assertEquals(6,a.db.getReadableDatabase().getVersion());
+        a.db.close();Media.Store.instance=null;a.db=Media.Store.get(a);assertEquals(7,a.db.getReadableDatabase().getVersion());
         assertEquals(0,restore(data).copied);assertEquals(0,Metadata.localChanges(Media.forMove(a).get(0)).length());
     }
     @Test public void subnetMatchingAlsoWorksBeforeAndroidThirteen()throws Exception{
@@ -361,5 +361,38 @@ public class MoveTest {
         }
         assertTrue("必须从已收偏移量继续",firstProgress[0]>400000);assertEquals(4,store.entries.size());
         try(Cursor cur=a.db.getReadableDatabase().rawQuery("SELECT COUNT(*) FROM edit_history",null)){cur.moveToFirst();assertEquals(2,cur.getInt(0));}
+    }
+    @Test public void retryAfterUndoAndOldPhoneNewEditDoesNotOverwriteUndoneTarget()throws Exception{
+        Media x=add(1,"u.jpg",photo);EditHistory h1=new EditHistory(a,"旧机 E1");h1.local(x,new JSONObject().put("tags","旧1"));
+        a.db.vote("门票",x,-1);byte[] b1=archive(false);String oldOrigin=a.p.getString("moveOrigin",null);
+        switchPhone();restore(b1);
+        Media dst1=Media.forMove(a).get(0);assertEquals(1,EditHistory.undo(a,h1.batch,Media.forMove(a)));
+        a.db.resetVotes("门票");
+        assertEquals(0,Metadata.localChanges(Media.forMove(a).get(0)).length());
+        // 模拟同一旧机在 E1 基础上改出 E2 后再次发送：不能覆盖已撤销的 dst1。
+        byte[] b2;
+        {
+            store.entries.clear();a.p.edit().putString("moveOrigin",oldOrigin).commit();
+            a.db.getWritableDatabase().delete("info",null,null);
+            a.db.getWritableDatabase().delete("feedback",null,null);
+            Media x2=add(1,"u.jpg",photo);
+            new EditHistory(a,"旧机 E2").local(x2,new JSONObject().put("tags","旧2"));
+            a.db.vote("门票",x2,-1);
+            b2=archive(false);
+            store.entries.clear();
+            File f=new File(a.getFilesDir(),"entry-100");Files.write(f.toPath(),photo);
+            store.entries.put(100L,new Entry(100L,f,"u.jpg","image/jpeg","DCIM/Camera/"));
+            a.db.getWritableDatabase().delete("info",null,null);
+            a.db.getWritableDatabase().delete("feedback",null,null);
+        }
+        MoveBook.Result r=restore(b2);
+        assertEquals(1,r.separate);
+        assertEquals(2,store.entries.size());
+        for(Media m:Media.forMove(a)){
+            if(m.key.equals(dst1.key))assertEquals("",m.tags());
+            else assertEquals("旧2",m.tags());
+        }
+        // 新机已删除的搜索反馈也不应被旧机重试复活。
+        assertTrue(a.db.votes("门票",Collections.singletonMap(dst1.key,dst1)).isEmpty());
     }
 }

@@ -28,7 +28,7 @@ final class Engine implements AutoCloseable {
             try(InputStream in=c.getAssets().open(name); FileOutputStream out=new FileOutputStream(tmp)){
                 Metadata.copy(in,out);
             }
-            if(!tmp.renameTo(dst))throw new IOException("无法加载模型");
+            if(!tmp.renameTo(dst)){tmp.delete();throw new IOException("无法加载模型");}
         }
         return dst;
     }
@@ -122,8 +122,8 @@ final class Engine implements AutoCloseable {
     Object image(String model,Bitmap src,int w,int h,float[] mean,float[] sd,boolean bgr)throws Exception{
         OrtSession s=session(model);
         int n=w*h; int[] p=new int[n];
-        Bitmap scaled=Bitmap.createScaledBitmap(src,w,h,true);scaled.getPixels(p,0,w,0,0,w,h);
-        if(scaled!=src)scaled.recycle();
+        Bitmap scaled=Bitmap.createScaledBitmap(src,w,h,true);
+        try{scaled.getPixels(p,0,w,0,0,w,h);}finally{if(scaled!=src)scaled.recycle();}
         float[] input=new float[3*n];
         for(int ch=0;ch<3;ch++){
             int shift=(bgr?ch:2-ch)*8;
@@ -159,7 +159,7 @@ final class Engine implements AutoCloseable {
                 int pos=queue[head],cx=pos%w,cy=pos/w;
                 left=Math.min(cx,left);right=Math.max(cx,right);top=Math.min(cy,top);bottom=Math.max(cy,bottom);
                 for(int yy=Math.max(cy-1,0);yy<=Math.min(cy+1,h-1);yy++)
-                    for(int xx=Math.max(cx-1,0);xx<=Math.min(cx+1,w-1);xx++)if(prob[yy][xx]>.38f){
+                    for(int xx=Math.max(cx-1,0);xx<=Math.min(cx+1,w-1);xx++)if(prob[yy][xx]>=.38f){
                         prob[yy][xx]=0;queue[tail++]=yy*w+xx;
                     }
             }
@@ -167,14 +167,19 @@ final class Engine implements AutoCloseable {
             int pad=Math.max(2,(bottom-top)*3/4);
             Rect r=new Rect(Math.max(0,left-pad)*b.getWidth()/w,Math.max(0,top-pad)*b.getHeight()/h,
                 Math.min(w,right+pad+1)*b.getWidth()/w,Math.min(h,bottom+pad+1)*b.getHeight()/h);
+            if(r.width()<=0||r.height()<=0)continue;
             Bitmap part=Bitmap.createBitmap(b,r.left,r.top,r.width(),r.height());
-            float[][] scores=((float[][][])image("rec",part,Math.max(32,Math.min(960,48*r.width()/r.height())),48,HALF,HALF,true))[0];
-            if(part!=b)part.recycle();
+            float[][] scores;
+            try{scores=((float[][][])image("rec",part,Math.max(32,Math.min(960,48*r.width()/r.height())),48,HALF,HALF,true))[0];}
+            finally{if(part!=b)part.recycle();}
             int last=-1;StringBuilder word=new StringBuilder();
             for(float[] row:scores){
                 int best=0;for(int j=1;j<row.length;j++)if(row[j]>row[best])best=j;
-                if(best>0&&best!=last&&best<=keys.size()&&row[best]>.35f)word.append(keys.get(best-1));
-                last=best;
+                if(best==0)last=0;
+                else if(best<=keys.size()&&row[best]>.35f){
+                    if(best!=last)word.append(keys.get(best-1));
+                    last=best;
+                }
             }
             if(word.length()>0){
                 text.append(word).append(' ');
@@ -187,16 +192,22 @@ final class Engine implements AutoCloseable {
     }
     void faces(Bitmap b,Media m,long ms,Media.Store db)throws Exception{
         int w=b.getWidth()&~1,h=b.getHeight();if(w<32||h<32)return;
-        Bitmap rgb=Bitmap.createBitmap(w,h,Bitmap.Config.RGB_565);new Canvas(rgb).drawBitmap(b,0,0,null);
-        FaceDetector.Face[] list=new FaceDetector.Face[10];int found=new FaceDetector(w,h,list.length).findFaces(rgb,list);rgb.recycle();
+        Bitmap rgb=Bitmap.createBitmap(w,h,Bitmap.Config.RGB_565);
+        FaceDetector.Face[] list=new FaceDetector.Face[10];
+        int found;
+        try{new Canvas(rgb).drawBitmap(b,0,0,null);found=new FaceDetector(w,h,list.length).findFaces(rgb,list);}
+        finally{rgb.recycle();}
         for(int i=0;i<found;i++){
             FaceDetector.Face f=list[i];if(f.confidence()<.45||f.eyesDistance()<10)continue;
             PointF eye=new PointF();f.getMidPoint(eye);float scale=35.2f/f.eyesDistance();
             Bitmap aligned=Bitmap.createBitmap(112,112,Bitmap.Config.ARGB_8888);
-            Canvas cv=new Canvas(aligned);cv.translate(56,51.7f);cv.scale(scale,scale);cv.rotate(-f.pose(FaceDetector.Face.EULER_Z));cv.translate(-eye.x,-eye.y);
-            cv.drawBitmap(b,0,0,new Paint(Paint.FILTER_BITMAP_FLAG));
-            byte[] face=encode(((float[][])image("sface",aligned,112,112,null,null,false))[0]);
-            ByteArrayOutputStream o=new ByteArrayOutputStream();aligned.compress(Bitmap.CompressFormat.JPEG,80,o);aligned.recycle();
+            byte[] face;ByteArrayOutputStream o=new ByteArrayOutputStream();
+            try{
+                Canvas cv=new Canvas(aligned);cv.translate(56,51.7f);cv.scale(scale,scale);cv.rotate(-f.pose(FaceDetector.Face.EULER_Z));cv.translate(-eye.x,-eye.y);
+                cv.drawBitmap(b,0,0,new Paint(Paint.FILTER_BITMAP_FLAG));
+                face=encode(((float[][])image("sface",aligned,112,112,null,null,false))[0]);
+                aligned.compress(Bitmap.CompressFormat.JPEG,80,o);
+            }finally{aligned.recycle();}
             db.add(m,"face",ms+i,face,android.util.Base64.encodeToString(o.toByteArray(),android.util.Base64.NO_WRAP));
         }
     }

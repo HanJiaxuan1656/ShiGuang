@@ -14,7 +14,7 @@ final class Editor {
     final Map<String,EditText> fields=new LinkedHashMap<>();
     final Map<String,String> titles=new LinkedHashMap<>();
     final Map<String,String> initial=new LinkedHashMap<>();
-    static final String[] METHODS={"覆盖原件",EditHistory.COPY,"仅保存在拾光内"};
+    static final String[] METHODS={"覆盖原件",EditHistory.COPY,"仅保存在拾光内",EditHistory.REBUILD};
     int save,offset,step;
     // 1970 年以前的时间戳为负，只有 null 表示用户没改这个字段。
     Long day,hour;
@@ -35,6 +35,7 @@ final class Editor {
         initial.put(key,old.trim());fields.put(key,e);titles.put(key,label);s.box.addView(e);a.space(s.box,7);
     }
     Map<Media,String> plannedTags,previousTags;
+    String rememberTags;
     void open(){prepare(this::form);}
     void prepare(Runnable ready){
         boolean original=a.has("ACCESS_MEDIA_LOCATION");
@@ -80,8 +81,13 @@ final class Editor {
         add("people","人物，多个名字用空格分隔");add("title","标题");add("note","文字描述");add("model","拍摄设备型号");add("author","摄影者");add("stars","评分 1–5");
         s.box.addView(a.body("英文型号与摄影者同时写入 EXIF，中文及扩展信息写入 XMP。视频修改通过拾光读取。"));
         update();
-        if(Build.VERSION.SDK_INT<30)save=1;
-        saveButton=a.pill("",true,()->choose("保存方式",METHODS,i->{if(i==0&&Build.VERSION.SDK_INT<30){a.toast("Android 10 请使用另存");return;}save=i;labelSave();}));
+        save=a.p.getInt("saveMethod",0);
+        if(save<0||save>=METHODS.length)save=0;
+        if(Build.VERSION.SDK_INT<30&&(save==0||save==3))save=1;
+        saveButton=a.pill("",true,()->choose("保存方式",METHODS,i->{
+            if((i==0||i==3)&&Build.VERSION.SDK_INT<30){a.toast("Android 10 请使用另存新文件");return;}
+            save=i;a.p.edit().putInt("saveMethod",i).apply();labelSave();
+        }));
         labelSave();s.footer.addView(saveButton);a.space(s.footer,8);s.confirm("预览修改",this::preview);s.open();
     }
     void labelSave(){saveButton.setText(METHODS[save]+"   ▾");}
@@ -190,7 +196,12 @@ final class Editor {
         for(Map.Entry<String,EditText> entry:fields.entrySet()){
             String key=entry.getKey(),value=entry.getValue().getText().toString().trim();
             if(value.equals(initial.get(key)))continue;
-            edits.put(key,key.equals("tags")?join(split(value)):value);
+            if(key.equals("tags"))value=join(split(value));
+            else if(key.equals("gps")&&!value.isEmpty()){
+                double[] xy=Metadata.coords(value);
+                if(xy!=null)value=String.format(Locale.ROOT,"%.6f,%.6f",xy[0],xy[1]);
+            }
+            edits.put(key,value);
         }
         return edits;
     }
@@ -206,6 +217,8 @@ final class Editor {
         StringBuilder text=new StringBuilder(saveButton.getText().toString().replace("▾","")+"\n共 "+eligible.size()+" 项，跳过 "+(items.size()-eligible.size())+" 项\n");
         if(save==0)text.append("将直接覆盖原文件，保存后无法撤销。\n");
         if(save==2)text.append("仅在拾光内显示，系统图库不会改变。\n");
+        if(save==1)text.append("仅复制并写入本次修改，未写入原件的其他仅本机字段仍保留在原件记录中。\n");
+        if(save==3)text.append("将先另存并校验新副本（优先原目录，必要时退回 DCIM/拾光/），迁移收藏、虚拟相册、未改动的仅本机信息与索引，再弹出系统确认将原件移入回收站（30 天内可恢复）。\n");
         CheckBox syncModified=new CheckBox(a);
         boolean photoDate=dateChange&&save!=2&&eligible.stream().anyMatch(item->!item.video);
         if(photoDate){
@@ -218,6 +231,7 @@ final class Editor {
         if(dateChange){
             if(save!=2){
                 if(photoDate)text.append("写入照片拍摄时间并刷新系统媒体库。取消下方勾选，文件修改时间将由系统决定。\n");
+                if(save==0&&photoDate)text.append("提示：荣耀等部分系统图库不会刷新原地覆盖后的旧记录时间线；如需立即更新，可切换为「另存并回收原件」。\n");
                 if(eligible.stream().anyMatch(item->item.video))text.append("视频日期写入拾光扩展信息，系统图库可能仍显示原日期。\n");
             }
             text.append("首项  "+fmt(targets[0],"yyyy-MM-dd HH:mm:ss")+"\n");
@@ -225,10 +239,11 @@ final class Editor {
         }
         for(String k:edits.keySet())text.append(title(k)).append("    ").append(edits.get(k).isEmpty()?"清空":edits.get(k)).append("\n");
         if(edits.containsKey("place")&&!edits.containsKey("gps"))text.append("保留原始 GPS 坐标。\n");
+        if(save==0&&eligible.size()>400)text.append("提示：单批项目较多，若系统拒绝写入授权，请分批处理。\n");
         AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle("确认修改").setMessage(text);
         if(photoDate)dialog.setView(syncModified);
         dialog.setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
-            if(save!=2&&!a.original())return;
+            if(save!=2&&!a.original()){s.d.dismiss();return;}
             Runnable go=new Batch(eligible,edits,targets,syncModified.isChecked())::start;
             if(save==0)a.authorize(eligible,go);else go.run();
         }).show();
@@ -256,6 +271,7 @@ final class Editor {
         final StringBuilder warnings=new StringBuilder();
         int unconfirmed;
         final Set<Integer> localFailures=new LinkedHashSet<>();
+        final List<Media> trashCandidates=new ArrayList<>();
         final EditHistory history=new EditHistory(a,"编辑信息");
         Timeline.Position position;
         Batch(List<Media> list,Map<String,String> changes,boolean dates,boolean syncModified){
@@ -306,7 +322,7 @@ final class Editor {
                     Metadata.DateWrite mode=!dates?Metadata.DateWrite.KEEP:
                             fields.isEmpty()?Metadata.DateWrite.ONLY:Metadata.DateWrite.WITH_FIELDS;
                     Uri written;
-                    try{written=still?Metadata.staticCopy(a,m,q,mode):Metadata.edit(a,m,q,save==1,mode,fields.keySet());}
+                    try{written=still?Metadata.staticCopy(a,m,q,mode):Metadata.edit(a,m,q,save==1||save==3,mode,fields.keySet(),save==3);}
                     catch(Metadata.LocalSaveFailed failure){
                         // 原件已通过回读，继续核对系统日期。不能再基于未更新的本机记录合并兼容字段。
                         written=m.uri;localFailures.add(i);
@@ -315,11 +331,13 @@ final class Editor {
                         // 兼容保存已明确征得同意：若连时间都无法安全替换，就把这项全部保存在本机。
                         confirmed.put(i,Alternative.LOCAL);local(i,true);errors.remove(i);return;
                     }
+                    boolean dateVerified=true;
                     if(!m.video)try{
                         Long expected=q.has("date")?q.getLong("date"):null;
                         Long modified=dates&&syncModified?expected:null;
                         if(!dates&&!still&&save==0&&m.version>0)modified=m.version*1000L;
                         PhotoDates system=PhotoDates.afterWrite(a,written,q.optString("imageMime",m.mime),expected,modified,dates);
+                        if(expected!=null&&!PhotoDates.sameSecond(system.taken,expected))dateVerified=false;
                         String warning=system.warning(expected,modified);
                         if(!warning.isEmpty()){
                             unconfirmed++;
@@ -327,8 +345,29 @@ final class Editor {
                         }
                     }catch(Exception systemFailure){
                         // 已发布的文件不能因系统图库查询失败而计作未保存。
-                        unconfirmed++;
+                        dateVerified=false;unconfirmed++;
                         if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · 请在详情中核对系统时间");
+                    }
+                    if(save==3&&!still&&written!=null&&!written.equals(m.uri)){
+                        Media created=null;
+                        for(int delay:new int[]{0,150,350,700}){
+                            if(delay>0)Thread.sleep(delay);
+                            created=Media.published(a,written);
+                            if(created!=null&&created.size>0)break;
+                        }
+                        if(created!=null){
+                            boolean localMigrated=migrateAssociations(m,created,fields.keySet(),dates);
+                            if(!localMigrated){
+                                unconfirmed++;
+                                if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · 新副本仅本机信息未迁移，已保留原件");
+                            }else if(!dates||m.video||dateVerified)synchronized(trashCandidates){trashCandidates.add(m);}
+                            else{
+                                if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · 新副本日期尚未确认，已保留原件");
+                            }
+                        }else{
+                            unconfirmed++;
+                            if(warnings.length()<1000)warnings.append("\n").append(m.name).append(" · 暂未确认新副本入库，已保留原件");
+                        }
                     }
                     String method=still?EditHistory.STILL_COPY:split?"兼容保存":METHODS[save];
                     if(split&&!localFailures.contains(i))try{local(i,false);}
@@ -394,8 +433,33 @@ final class Editor {
             a.authorize(Collections.singletonList(list.get(i)),
                     ()->a.work("正在保存 "+list.get(i).name,()->write(i,false),this::retryNext),this::finish);
         }
+        boolean migrateAssociations(Media oldItem,Media newItem,Set<String> writtenFields,boolean wroteDate){
+            // 只向新副本追加收藏、虚拟相册、未覆盖的仅本机字段与已完成索引，保留原件记录供取消回收或恢复时使用。
+            android.content.SharedPreferences.Editor prefsEdit=a.p.edit();
+            boolean changed=false;
+            if(a.fav(oldItem)){prefsEdit.putBoolean("fav:"+newItem.key,true);changed=true;}
+            for(String key:a.p.getAll().keySet())if(key.startsWith("album:")){
+                Set<String> members=a.p.getStringSet(key,Collections.emptySet());
+                if(members.contains(oldItem.key)&&!members.contains(newItem.key)){
+                    Set<String> next=new LinkedHashSet<>(members);next.add(newItem.key);
+                    prefsEdit.putStringSet(key,next);changed=true;
+                }
+            }
+            if(changed)prefsEdit.apply();
+            try{a.db.copyAnalysis(oldItem,newItem);}catch(RuntimeException ignored){}
+            JSONObject carry=Metadata.localChanges(oldItem);
+            for(String key:writtenFields)carry.remove(key);
+            if(wroteDate)carry.remove("date");
+            if(carry.length()==0)return true;
+            try{
+                JSONObject base=Metadata.readFile(a,newItem,true);
+                a.db.saveFileEdit(newItem,Metadata.withLocal(base,carry));
+                return true;
+            }catch(Exception failed){return false;}
+        }
         void finish(){
-            for(int i=0;i<list.size();i++)if(!errors.containsKey(i)&&!localFailures.contains(i)){
+            if(rememberTags!=null&&!rememberTags.isEmpty())Tags.remember(a,rememberTags);
+            else for(int i=0;i<list.size();i++)if(!errors.containsKey(i)&&!localFailures.contains(i)){
                 String tags=editsFor(list.get(i)).get("tags");
                 if(tags!=null&&!tags.isEmpty()){Tags.remember(a,tags);break;}
             }
@@ -436,7 +500,15 @@ final class Editor {
                 }
             }
             if(unconfirmed>0)details.append("\n已写入但未确认时间同步 ").append(unconfirmed).append(" 项").append(warnings);
-            if(details.length()>0)a.showText(title,details.toString().trim());
+            if(!trashCandidates.isEmpty()&&Build.VERSION.SDK_INT>=30){
+                List<Media> toTrash=new ArrayList<>(trashCandidates);
+                StringBuilder prompt=new StringBuilder();
+                if(details.length()>0)prompt.append(details.toString().trim()).append("\n\n");
+                prompt.append("新副本已通过校验并迁移收藏、虚拟相册与索引。现在将对应的 ").append(toTrash.size()).append(" 项原件移入系统回收站（30 天内可恢复）？");
+                new AlertDialog.Builder(a).setTitle(title).setMessage(prompt)
+                        .setNegativeButton("暂保留原件",null)
+                        .setPositiveButton("移入回收站",(d,i)->a.trash(toTrash)).show();
+            }else if(details.length()>0)a.showText(title,details.toString().trim());
             else if(dates&&save!=2&&items.size()==1&&!list.get(0).video)
                 a.toast(syncModified?"已核对系统拍摄时间和文件修改时间":"已核对系统拍摄时间");
             else a.toast(title);

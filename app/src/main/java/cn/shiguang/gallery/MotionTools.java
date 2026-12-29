@@ -53,7 +53,7 @@ final class MotionTools {
         Spinner[] options=new Spinner[3];
         String[][] labels={{"不限时长","不到 2 秒","2 至 4 秒","超过 4 秒"},{"不限短边分辨率","低于 720p","720p 至 1079p","1080p 及以上"},{"不限编码","H.264 / AVC","H.265 / HEVC"}};
         for(int i=0;i<3;i++){
-            options[i]=new Spinner(a);options[i].setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_spinner_dropdown_item,labels[i]));
+            options[i]=new Spinner(a);options[i].setAdapter(a.spinnerAdapter(labels[i]));
             s.box.addView(options[i]);
         }
         s.box.addView(a.body("按附加视频轨道的参数筛选。无法读取片段信息的照片将跳过。"));
@@ -136,20 +136,29 @@ final class MotionTools {
         LinearLayout row=a.row();s.box.addView(row);
         row.addView(a.pill("上一帧",false,()->slider.setProgress(slider.getProgress()-1)),a.weight());
         a.space(row,8);row.addView(a.pill("下一帧",false,()->slider.setProgress(slider.getProgress()+1)),a.weight());
-        int[] shown={-1},revision={0};
+        java.util.concurrent.atomic.AtomicInteger shown=new java.util.concurrent.atomic.AtomicInteger(-1),revision=new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.ExecutorService loader=java.util.concurrent.Executors.newSingleThreadExecutor();
+        Runnable[] pending={null};
         Runnable refresh=()->{
-            int id=++revision[0],i=slider.getProgress();shown[0]=-1;
+            int id=revision.incrementAndGet(),i=slider.getProgress();shown.set(-1);
             position.setText("第 "+(i+1)+" / "+count+" 帧 · 加载中");
-            a.io.execute(()->{
-                if(id!=revision[0])return;
-                try(MediaMetadataRetriever r=reader()){
-                    Bitmap bitmap=frame(r,i);
-                    a.ui.post(()->{
-                        if(!s.d.isShowing()||id!=revision[0]){bitmap.recycle();return;}
-                        picture.setImageBitmap(bitmap);shown[0]=i;position.setText("第 "+(i+1)+" / "+count+" 帧");
+            if(pending[0]!=null)a.ui.removeCallbacks(pending[0]);
+            pending[0]=()->{
+                if(loader.isShutdown()||id!=revision.get())return;
+                try{
+                    loader.execute(()->{
+                        if(id!=revision.get())return;
+                        try(MediaMetadataRetriever r=reader()){
+                            Bitmap bitmap=frame(r,i);
+                            a.ui.post(()->{
+                                if(!s.d.isShowing()||id!=revision.get()){bitmap.recycle();return;}
+                                picture.setImageBitmap(bitmap);shown.set(i);position.setText("第 "+(i+1)+" / "+count+" 帧");
+                            });
+                        }catch(Throwable failure){a.ui.post(()->{if(id==revision.get())position.setText("此帧无法读取，请选择其他帧");});}
                     });
-                }catch(Throwable failure){a.ui.post(()->{if(id==revision[0])position.setText("此帧无法读取，请选择其他帧");});}
-            });
+                }catch(java.util.concurrent.RejectedExecutionException ignored){}
+            };
+            a.ui.postDelayed(pending[0],80);
         };
         slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             public void onStartTrackingTouch(SeekBar s){}
@@ -157,27 +166,32 @@ final class MotionTools {
             public void onProgressChanged(SeekBar s,int i,boolean user){refresh.run();}
         });
         s.confirm("保存这一帧",()->{
-            if(shown[0]<0||shown[0]!=slider.getProgress()){a.toast("请等待这一帧加载");return;}
-            int chosen=shown[0];s.d.dismiss();save(chosen);
+            if(shown.get()<0||shown.get()!=slider.getProgress()){a.toast("请等待这一帧加载");return;}
+            int chosen=shown.get();s.d.dismiss();save(chosen);
         });
-        s.d.setOnDismissListener(d->revision[0]++);s.open();refresh.run();
+        s.d.setOnDismissListener(d->{revision.incrementAndGet();if(pending[0]!=null)a.ui.removeCallbacks(pending[0]);loader.shutdownNow();});
+        s.open();refresh.run();
     }
     void save(int index){
         a.work("正在保存静态图…",()->{
             Bitmap bitmap;
             if(index<0)bitmap=Engine.photo(a,photo,6144,16000000);
-            else try(MediaMetadataRetriever r=reader()){bitmap=frame(r,index);}
-            File f=File.createTempFile("still-",".jpg",a.getCacheDir());
+            else{ensure();try(MediaMetadataRetriever r=reader()){bitmap=frame(r,index);}}
+            File f=null;
             try{
+                f=File.createTempFile("still-",".jpg",a.getCacheDir());
                 try(FileOutputStream out=new FileOutputStream(f)){
+                    if(android.os.Build.VERSION.SDK_INT>=34&&bitmap.hasGainmap())bitmap.setGainmap(null);
                     if(!bitmap.compress(Bitmap.CompressFormat.JPEG,97,out))throw new IOException("无法编码图片");
                 }
                 Metadata.duplicate(a,photo,f,"拾光","选图_"+System.currentTimeMillis()+".jpg");
-            }finally{bitmap.recycle();f.delete();}
+            }finally{bitmap.recycle();if(f!=null)f.delete();}
         },()->a.toast("已另存到 DCIM/拾光"));
     }
     static void gif(MediaMetadataRetriever r,OutputStream out)throws Exception{
-        long ms=Math.min(6000,Long.parseLong(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)));
+        String duration=r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+        if(duration==null)throw new IOException("无法读取动态时长");
+        long ms=Math.min(6000,Long.parseLong(duration));
         if(ms<=0)throw new IOException("无法读取动态时长");
         GifEncoder encoder=null;
         ImageOptions options=new ImageOptions().setDelay(125,TimeUnit.MILLISECONDS);
@@ -193,6 +207,7 @@ final class MotionTools {
                 encoder.addImage(rgb,w,options);
             }finally{b.recycle();}
         }
+        if(encoder==null)throw new IOException("无法读取动态帧");
         encoder.finishEncoding();
     }
     void share(boolean gif){

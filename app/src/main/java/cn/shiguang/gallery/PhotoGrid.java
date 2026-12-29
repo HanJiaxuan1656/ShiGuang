@@ -96,9 +96,10 @@ final class PhotoGrid extends ListView {
         View child=getChildAt(row-getFirstVisiblePosition());
         if(!(child instanceof LinearLayout))return;
         LinearLayout tiles=(LinearLayout)child;
+        float lx=x-tiles.getLeft();
         for(int i=0;i<tiles.getChildCount();i++){
             View tile=tiles.getChildAt(i);
-            if(tile.getTag() instanceof Integer&&x>=tile.getLeft()&&x<tile.getRight()){
+            if(tile.getTag() instanceof Integer&&lx>=tile.getLeft()&&lx<tile.getRight()){
                 selectThrough((Integer)tile.getTag());return;
             }
         }

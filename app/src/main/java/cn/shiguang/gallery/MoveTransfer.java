@@ -60,7 +60,7 @@ final class MoveTransfer {
     }
     private MoveBook receiveBook(DataInputStream in,File file)throws Exception{
         if(in.readLong()!=MAGIC)throw new IOException("不是拾光完整备份，请检查版本或改用整理记录恢复");
-        long size=in.readLong();check(size>0&&size<=MAX_BOOK);space(size);
+        long size=in.readLong();check(size>0&&size<=MAX_BOOK);space(file.getParentFile(),size);
         MessageDigest digest=MessageDigest.getInstance("SHA-256");
         try(OutputStream out=new FileOutputStream(file)){pump(in,out,size,"核对整理清单…",0,size,digest);}
         byte[] expected=new byte[32];in.readFully(expected);check(MessageDigest.isEqual(expected,digest.digest()));
@@ -68,8 +68,9 @@ final class MoveTransfer {
         verifiedArchive=expected;
         return MoveBook.read(file);
     }
-    private void space(long needed)throws IOException{
-        long free=c.getNoBackupFilesDir().getUsableSpace();
+    private void space(long needed)throws IOException{space(c.getNoBackupFilesDir(),needed);}
+    private void space(File dir,long needed)throws IOException{
+        long free=(dir==null?c.getNoBackupFilesDir():dir).getUsableSpace();
         if(free>0&&free<needed+(64L<<20))throw new IOException("空间不足，至少还需要 "+Media.size(needed+(64L<<20)-free)+" 可用空间");
     }
     private static void unchanged(List<Media> before,List<Media> after)throws IOException{
@@ -84,10 +85,15 @@ final class MoveTransfer {
     // 用同一个非截断描述符检查和写入，禁止文件选择器把旧备份或现有原件当作空目标。
     MoveBook export(Uri uri,boolean ai)throws Exception{
         ready();ContentResolver resolver=c.getContentResolver();MoveBook book;
-        ParcelFileDescriptor fd=resolver.openFileDescriptor(uri,"rw");
+        ParcelFileDescriptor fd;
+        try{fd=resolver.openFileDescriptor(uri,"rw");}
+        catch(UnsupportedOperationException|IllegalArgumentException unsupported){
+            throw new IOException("所选存储位置不支持安全写入，请选择手机本地存储中的新文件",unsupported);
+        }
         if(fd==null)throw new IOException("无法打开备份位置");
         try(ParcelFileDescriptor owned=fd){
-            if(owned.getStatSize()!=0)throw new IOException("不能覆盖已有文件或无法确认文件为空，请选择新的本地文件");
+            long stat=owned.getStatSize();
+            if(stat!=0)throw new IOException(stat<0?"无法确认目标文件为空，请选择手机本地存储中的新文件":"不能覆盖已有文件，请选择新的本地文件");
             try(DataOutputStream out=MoveLink.output(new ParcelFileDescriptor.AutoCloseOutputStream(owned))){
                 book=send(out,null,ai);out.flush();owned.getFileDescriptor().sync();
             }
@@ -106,6 +112,7 @@ final class MoveTransfer {
     }
     MoveBook send(DataOutputStream out,DataInputStream requests,boolean ai)throws Exception{
         ready();File meta=File.createTempFile("sg-send-",".tmp",c.getCacheDir());
+        space(c.getCacheDir(),0);
         try{
             List<Media> originals=Media.forMove(c);
             MoveBook book=MoveBook.write(c,meta,originals,ai,status);sendBook(out,meta);
@@ -147,14 +154,15 @@ final class MoveTransfer {
         Set<Long> sizes=new HashSet<>();for(Item item:book.items)sizes.add(item.size);
         Map<Long,List<Media>> candidates=new HashMap<>();Set<String> used=new HashSet<>();
         Map<String,String> hashes=new HashMap<>();
+        Set<Long> unreadableSizes=new HashSet<>();
         for(Media m:Media.forMove(c))if(sizes.contains(m.size)){
             current.put(m.key,m);candidates.computeIfAbsent(m.size,k->new ArrayList<>()).add(m);
         }
         for(Item item:book.items){
             active();journal.lookup(item);Media m=current.get(item.previous);
-            if(m!=null&&m.video==item.video&&m.size==item.size&&!used.contains(m.key)&&matches(m,item,hashes)){
+            if(m!=null&&m.video==item.video&&m.size==item.size&&!used.contains(m.key)&&matches(m,item,hashes,unreadableSizes)){
                 item.dst=m;used.add(m.key);
-            }else item.merged=false;
+            }else{item.merged=false;item.everMerged=false;}
         }
         // 先为整批保留精确位置，再处理改名或换目录的文件，不能让排序靠前的同内容副本抢走精确匹配。
         for(int pass=0;pass<3;pass++){
@@ -166,17 +174,20 @@ final class MoveTransfer {
                 Media best=null;boolean tie=false;
                 for(Media m:candidates.getOrDefault(item.size,Collections.emptyList())){
                     if(used.contains(m.key)||m.video!=item.video||pass<2&&!item.name.equals(m.name)||pass==0&&!item.path.equals(m.relativePath))continue;
-                    if(!matches(m,item,hashes))continue;
+                    if(!matches(m,item,hashes,unreadableSizes))continue;
                     if(best!=null){tie=true;break;}best=m;
                 }
                 if(best!=null&&!tie){item.dst=best;used.add(best.key);}
             }
         }
-        // 新机已经单独编辑过的同一原件不能覆盖。另建一份，使两套标签、日期和撤销链都能保留。
+        // 核对是否存在同大小但暂不可读的候选，避免盲目另存出重复文件。
+        for(Item item:book.items)if(item.dst==null&&unreadableSizes.contains(item.size))
+            throw new IOException("新机存在同大小但暂不可读的文件，请检查权限后再重试："+item.name);
+        // 新机已经单独编辑过（或曾合并后已撤销）的同一原件不能覆盖。另建一份保留两边状态。
         for(Item item:book.items)if(item.dst!=null){
             org.json.JSONObject local=Metadata.localChanges(item.dst);
-            if(!item.merged&&local.length()!=0&&(item.overrides==null||!EditHistory.same(local,item.overrides))){
-                item.dst=null;result.separate++;
+            if(!item.merged&&(local.length()!=0||item.everMerged)&&(item.overrides==null||!EditHistory.same(local,item.overrides))){
+                item.dst=null;item.everMerged=false;item.merged=false;result.separate++;
             }
         }
         long need=0,largest=0,stored=0;
@@ -186,8 +197,8 @@ final class MoveTransfer {
         }
         space(Math.addExact(need-stored,largest));return need;
     }
-    private boolean matches(Media m,Item item,Map<String,String> hashes)throws Exception{
-        if(!hashes.containsKey(m.key))try{hashes.put(m.key,original(c,m));}catch(IOException unavailable){hashes.put(m.key,"");}
+    private boolean matches(Media m,Item item,Map<String,String> hashes,Set<Long> unreadableSizes)throws Exception{
+        if(!hashes.containsKey(m.key))try{hashes.put(m.key,original(c,m));}catch(IOException unavailable){hashes.put(m.key,"");unreadableSizes.add(m.size);}
         return item.hash.equals(hashes.get(m.key));
     }
     static String directory(Item f){
@@ -206,8 +217,10 @@ final class MoveTransfer {
         return c.getContentResolver().insert(collection,values);
     }
     private Media publish(Item item,File part)throws Exception{
-        ContentResolver resolver=c.getContentResolver();Uri uri;
-        try{uri=insert(item,directory(item));}catch(IllegalArgumentException path){uri=insert(item,"DCIM/拾光迁移/");}
+        ContentResolver resolver=c.getContentResolver();Uri uri=null;
+        String targetDir=directory(item);
+        try{uri=insert(item,targetDir);}catch(IllegalArgumentException path){uri=null;}
+        if(uri==null&&!"DCIM/拾光迁移/".equals(targetDir))uri=insert(item,"DCIM/拾光迁移/");
         if(uri==null)throw new IOException("无法新建："+item.name);
         boolean publishRequested=false;
         String pendingKey=MoveJournal.pendingKey(c,uri);

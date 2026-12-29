@@ -20,9 +20,11 @@ final class Media {
     Long movedTime;
     String movedPath;
     boolean movedInferred;
-    int w,h;
+    int w,h,orientation;
     boolean video,trashed,inferredDate;
     volatile JSONObject meta=new JSONObject();
+    int displayWidth(){return !video&&(orientation==90||orientation==270)?h:w;}
+    int displayHeight(){return !video&&(orientation==90||orientation==270)?w:h;}
     String str(String field){return meta.optString(field,"");}
     String tags(){return str("tags");}
     long baseTime(){return movedTime==null?time:movedTime;}
@@ -64,7 +66,7 @@ final class Media {
     }
     private static boolean sameRecord(Media a,Media b){
         return a.key.equals(b.key)&&a.time==b.time&&a.version==b.version&&a.size==b.size&&
-               a.expires==b.expires&&a.w==b.w&&a.h==b.h&&a.duration==b.duration&&
+               a.expires==b.expires&&a.w==b.w&&a.h==b.h&&a.orientation==b.orientation&&a.duration==b.duration&&
                Objects.equals(a.name,b.name)&&Objects.equals(a.dir,b.dir)&&Objects.equals(a.relativePath,b.relativePath)&&
                Objects.equals(a.mime,b.mime)&&a.inferredDate==b.inferredDate;
     }
@@ -188,7 +190,7 @@ final class Media {
                 args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,(where==null?"":where+" AND ")+"_id IN ("+placeholders(ids.length)+")");
                 args.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,ids);
             }
-            try(Cursor c=ctx.getContentResolver().query(collection,fields,args,null)){
+            try(Cursor c=queryCompat(ctx.getContentResolver(),collection,fields,args)){
                 if(c==null){if(strict)throw new IllegalStateException("系统未返回完整媒体清单");continue;}
                 while(c.moveToNext()){
                     int type=files?c.getInt(14):source==1?3:1;
@@ -210,7 +212,7 @@ final class Media {
                     m.name=c.isNull(1)?"未命名":c.getString(1);m.dir=c.isNull(2)?"其他":c.getString(2);m.mime=c.isNull(3)?"":c.getString(3);
                     m.size=c.getLong(4);m.added=c.getLong(6)*1000L; m.time=c.getLong(5); m.inferredDate=c.isNull(5)||m.time==0;
                     if(m.inferredDate)m.time=c.getLong(6)*1000;
-                    m.version=c.getLong(7);m.w=c.getInt(8);m.h=c.getInt(9);m.duration=video?c.getLong(10):0;
+                    m.version=c.getLong(7);m.w=c.getInt(8);m.h=c.getInt(9);m.orientation=video?0:c.getInt(10);m.duration=video?c.getLong(10):0;
                     result.add(m);
                 }
                 readable++;
@@ -222,7 +224,15 @@ final class Media {
         if(trashed&&readable==0)throw new IllegalStateException("无法读取回收站");
         return metadata?hydrate(ctx,result,null,trashed):result;
     }
+    // Android 10 (API 29) 会忽略 Bundle 中的 QUERY_ARG_SQL_SELECTION，需退回传统 selection 参数。
+    private static Cursor queryCompat(ContentResolver cr,Uri uri,String[] fields,Bundle args){
+        if(Build.VERSION.SDK_INT>=30)return cr.query(uri,fields,args,null);
+        String sel=args.getString(ContentResolver.QUERY_ARG_SQL_SELECTION);
+        String[] selArgs=args.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS);
+        return cr.query(uri,fields,sel,selArgs,null);
+    }
     // 外部批量移除时按卷和类型分组。集合查询必须完整读完才提交该批；失败或权限不明时宁可保留。
+    // 部分 ROM 在分类集合隐藏回收站项，分类集合缺失时再查 MediaStore.Files 复核。
     static Set<String> confirmMissing(Context context,Set<String> requested){
         if(requested.size()<2)return confirmDeleted(context,requested);
         Map<Uri,List<String>> groups=new HashMap<>();
@@ -236,6 +246,8 @@ final class Media {
         Set<String> gone=new HashSet<>();
         for(Map.Entry<Uri,List<String>> group:groups.entrySet()){
             List<String> keys=group.getValue();Uri collection=group.getKey();
+            String volume=collection.getPathSegments().get(0);
+            boolean video="video".equals(collection.getPathSegments().get(1));
             for(int start=0;start<keys.size();start+=300){
                 List<String> batch=keys.subList(start,Math.min(start+300,keys.size()));
                 String[] ids=new String[batch.size()];
@@ -245,15 +257,39 @@ final class Media {
                 args.putInt(MediaStore.QUERY_ARG_MATCH_PENDING,MediaStore.MATCH_INCLUDE);
                 args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_id IN ("+placeholders(ids.length)+")");
                 args.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,ids);
-                try(Cursor c=context.getContentResolver().query(collection,new String[]{"_id","date_added"},args,null)){
+                Set<String> absent=null;
+                try(Cursor c=queryCompat(context.getContentResolver(),collection,new String[]{"_id","date_added"},args)){
                     if(c==null)continue;
-                    Set<String> absent=new HashSet<>(batch);boolean valid=true;
+                    absent=new HashSet<>(batch);boolean valid=true;
                     while(c.moveToNext()){
                         if(c.isNull(0)||c.isNull(1)){valid=false;break;}
                         absent.remove(ContentUris.withAppendedId(collection,c.getLong(0))+"#"+c.getLong(1));
                     }
-                    if(valid)gone.addAll(absent);
-                }catch(RuntimeException unavailable){/* 不把无法访问当作已删除。 */}
+                    if(!valid)continue;
+                }catch(RuntimeException unavailable){continue;}
+                if(absent.isEmpty())continue;
+                if(Build.VERSION.SDK_INT>=30){
+                    // 对分类集合未查到的 ID 再通过 Files 集合复核，防止部分 ROM 隐藏已删除项。
+                    String[] missIds=new String[absent.size()];int idx=0;
+                    for(String k:absent)missIds[idx++]=Uri.parse(k).getLastPathSegment();
+                    Bundle fArgs=new Bundle();
+                    fArgs.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED,MediaStore.MATCH_INCLUDE);
+                    fArgs.putInt(MediaStore.QUERY_ARG_MATCH_PENDING,MediaStore.MATCH_INCLUDE);
+                    fArgs.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_id IN ("+placeholders(missIds.length)+") AND media_type=?");
+                    String[] fSelArgs=Arrays.copyOf(missIds,missIds.length+1);
+                    fSelArgs[missIds.length]=video?"3":"1";
+                    fArgs.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,fSelArgs);
+                    try(Cursor fc=context.getContentResolver().query(MediaStore.Files.getContentUri(volume),new String[]{"_id","date_added"},fArgs,null)){
+                        if(fc==null)continue;
+                        boolean valid=true;
+                        while(fc.moveToNext()){
+                            if(fc.isNull(0)||fc.isNull(1)){valid=false;break;}
+                            absent.remove(ContentUris.withAppendedId(collection,fc.getLong(0))+"#"+fc.getLong(1));
+                        }
+                        if(!valid)continue;
+                    }catch(RuntimeException unavailable){continue;}
+                }
+                gone.addAll(absent);
             }
         }
         return gone;
@@ -272,7 +308,21 @@ final class Media {
             Uri uri=Uri.parse(key.substring(0,cut));
             if(!MediaStore.AUTHORITY.equals(uri.getAuthority()))continue;
             try(Cursor c=context.getContentResolver().query(uri,new String[]{MediaStore.MediaColumns.DATE_ADDED},args,null)){
-                if(c!=null&&(!c.moveToFirst()||!c.isNull(0)&&!key.equals(uri+"#"+c.getLong(0))))gone.add(key);
+                if(c==null)continue;
+                if(c.moveToFirst()&&!c.isNull(0)&&key.equals(uri+"#"+c.getLong(0)))continue;
+                // 分类集合未命中时再查 MediaStore.Files，避免把仍在回收站中的项判为永久删除。
+                List<String> path=uri.getPathSegments();
+                if(path.size()!=4||!"media".equals(path.get(2)))continue;
+                String volume=path.get(0);
+                boolean video="video".equals(path.get(1));
+                Bundle fArgs=new Bundle();
+                fArgs.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED,MediaStore.MATCH_INCLUDE);
+                fArgs.putInt(MediaStore.QUERY_ARG_MATCH_PENDING,MediaStore.MATCH_INCLUDE);
+                fArgs.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_id=? AND media_type=?");
+                fArgs.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,new String[]{path.get(3),video?"3":"1"});
+                try(Cursor fc=context.getContentResolver().query(MediaStore.Files.getContentUri(volume),new String[]{MediaStore.MediaColumns.DATE_ADDED},fArgs,null)){
+                    if(fc!=null&&(!fc.moveToFirst()||!fc.isNull(0)&&!key.equals(uri+"#"+fc.getLong(0))))gone.add(key);
+                }
             }catch(RuntimeException unavailable){/* Keep local data if the provider cannot be queried. */}
         }
         return gone;
@@ -323,7 +373,7 @@ final class Media {
     static final class Store extends SQLiteOpenHelper {
         static Store instance;
         static synchronized Store get(Context c){if(instance==null)instance=new Store(c.getApplicationContext());return instance;}
-        Store(Context c){super(c,"gallery.sqlite",null,6);setWriteAheadLoggingEnabled(true);}
+        Store(Context c){super(c,"gallery.sqlite",null,7);setWriteAheadLoggingEnabled(true);}
         public void onCreate(SQLiteDatabase d){
             d.execSQL("CREATE TABLE info (k TEXT PRIMARY KEY, v TEXT)");
             d.execSQL("CREATE TABLE features (k TEXT,kind TEXT,ms INTEGER,v BLOB,words TEXT, PRIMARY KEY(k,kind,ms))");
@@ -344,7 +394,7 @@ final class Media {
             if(old<3)createIndexes(d);
             if(old<4)EditHistory.create(d);
             if(old<5)MoveBook.createTables(d);
-            else if(old<6)MoveJournal.create(d);
+            else if(old<7)MoveJournal.create(d);
         }
         synchronized void vote(String query,Media m,int vote){
             // removed 仅用于拦截旧索引任务的迟到结果。恢复后用户可立即对当前媒体反馈，
@@ -517,6 +567,11 @@ final class Media {
             return features("SELECT f.k,f.ms,f.v,f.words,d.stamp FROM features f "+
                 "JOIN done d ON d.k=f.k AND d.kind=f.kind WHERE f.kind=?",kind,keys,false);
         }
+        // 人脸匹配不需要拉取 f.words 中 112x112 头像 Base64，避免爆 CursorWindow。
+        Cursor faceRows(Collection<String> keys){
+            return features("SELECT f.k,f.ms,f.v,NULL,d.stamp FROM features f "+
+                "JOIN done d ON d.k=f.k AND d.kind=f.kind WHERE f.kind=?", "face", keys, false);
+        }
         Cursor visualRows(){return visualRows(null);}
         Cursor visualRows(Collection<String> keys){
             return features("SELECT f.k,f.ms,f.v,d.stamp,f.kind FROM features f "+
@@ -528,6 +583,30 @@ final class Media {
                     "WHERE f.k=? AND f.kind=? AND d.stamp=? ORDER BY f.ms LIMIT 1",new String[]{m.key,kind,m.stamp()})){
                 return c.moveToFirst()?c.getBlob(0):null;
             }
+        }
+        synchronized void copyAnalysis(Media from,Media to){
+            if(from==null||to==null||from.trashed||to.trashed||hidden.contains(from.key)||Objects.equals(from.key,to.key))return;
+            String oldStamp=from.stamp(),newStamp=to.stamp();
+            SQLiteDatabase d=getWritableDatabase();
+            d.beginTransaction();
+            try{
+                List<String> kinds=new ArrayList<>();
+                try(Cursor c=d.rawQuery("SELECT kind FROM done WHERE k=? AND stamp=?",new String[]{from.key,oldStamp})){
+                    while(c.moveToNext())kinds.add(c.getString(0));
+                }
+                if(kinds.isEmpty())return;
+                for(String kind:kinds){
+                    // 仅补充新副本尚未分析过的通道，同时保留原件记录供取消回收或恢复时继续使用。
+                    try(Cursor exists=d.rawQuery("SELECT 1 FROM done WHERE k=? AND kind=?",new String[]{to.key,kind})){
+                        if(exists.moveToFirst())continue;
+                    }
+                    d.execSQL("INSERT INTO features(k,kind,ms,v,words) SELECT ?,kind,ms,v,words FROM features WHERE k=? AND kind=?",
+                            new Object[]{to.key,from.key,kind});
+                    d.execSQL("INSERT INTO done(k,kind,stamp) VALUES(?,?,?)",new Object[]{to.key,kind,newStamp});
+                }
+                d.setTransactionSuccessful();
+                track(to.key);
+            }finally{d.endTransaction();}
         }
         synchronized void clearAnalysis(){
             SQLiteDatabase d=getWritableDatabase();
@@ -553,7 +632,7 @@ final class Media {
                     d.delete("features",where,batch);d.delete("done",where,batch);d.delete("feedback",where,batch);
                     if(permanent){d.delete("info",where,batch);d.delete("edit_history",where,batch);
                         d.delete("move_dates",where,batch);d.delete("move_files",where,batch);
-                        d.delete("move_targets",where,batch);d.delete("move_seen",where,batch);}
+                        d.delete("move_targets",where,batch);d.delete("move_merged",where,batch);d.delete("move_seen",where,batch);}
                 }
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}

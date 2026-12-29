@@ -77,13 +77,16 @@ final class Cleanup {
             try{
                 scan(d);
                 a.ui.post(()->{
-                    if(a.isDestroyed())return;
-                    d.dismiss();if(cancelled)return;
+                    try{if(d.isShowing())d.dismiss();}catch(IllegalArgumentException ignored){}
+                    if(a.isFinishing()||a.isDestroyed()||cancelled)return;
                     if(!valid(a.library)){a.toast("图库已有变化，请重新检查");return;}
                     a.cleanup=this;summary();
                 });
             }catch(Throwable failure){
-                a.ui.post(()->{if(!a.isDestroyed()){d.dismiss();a.toast("未能完成检查，请缩小范围后重试");}});
+                a.ui.post(()->{
+                    try{if(d.isShowing())d.dismiss();}catch(IllegalArgumentException ignored){}
+                    if(!a.isFinishing()&&!a.isDestroyed())a.toast("未能完成检查，请缩小范围后重试");
+                });
             }
         });
     }
@@ -122,7 +125,10 @@ final class Cleanup {
         }
         for(List<Media> group:byHash.values())if(group.size()>1){
             Print f=prints.get(group.get(0));
-            if(f!=null)for(Media m:group)prints.put(m,f);
+            if(f!=null)for(Media m:group){
+                prints.put(m,f);
+                if(!m.video&&f.sharp<5.5&&Math.min(m.w,m.h)>=256&&!blurry.contains(m))blurry.add(m);
+            }
             exact.add(group);
         }
         big.sort((x,y)->Long.compare(y.size,x.size));

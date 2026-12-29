@@ -88,23 +88,25 @@ final class Metadata {
             if(!tags.isEmpty())put(q,"tags",join(tags));
         }catch(Exception ignored){}
     }
-    static Long captureTime(ExifInterface e){
-        String date=e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL);
-        String offset=e.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL);
-        String fraction=e.getAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL);
-        if(date==null){
-            date=e.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED);
-            offset=e.getAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED);
-            fraction=e.getAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED);
-        }
+    static Long parseExifTime(String date,String offset,String fraction){
         if(date==null)return null;
         try{
             SimpleDateFormat parser=new SimpleDateFormat("yyyy:MM:dd HH:mm:ss",Locale.ROOT);
             parser.setLenient(false);
-            if(offset!=null&&offset.matches("[+-]\\d\\d:\\d\\d"))parser.setTimeZone(TimeZone.getTimeZone("GMT"+offset));
+            if("Z".equals(offset))parser.setTimeZone(TimeZone.getTimeZone("GMT+00:00"));
+            else if(offset!=null&&offset.matches("[+-]\\d\\d:\\d\\d"))parser.setTimeZone(TimeZone.getTimeZone("GMT"+offset));
             int ms=fraction!=null&&fraction.matches("[0-9]+")?Integer.parseInt((fraction+"000").substring(0,3)):0;
             return parser.parse(date).getTime()+ms;
         }catch(Exception e1){return null;}
+    }
+    static Long captureTime(ExifInterface e){
+        Long original=parseExifTime(e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
+            e.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL),
+            e.getAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL));
+        if(original!=null)return original;
+        return parseExifTime(e.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED),
+            e.getAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED),
+            e.getAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED));
     }
     static void readPhoto(JSONObject q,ExifInterface e){
         byte[] xmp=e.getAttributeBytes(ExifInterface.TAG_XMP);
@@ -143,7 +145,12 @@ final class Metadata {
         }else{
             try(InputStream s=m.open(ctx,original)){
                 if(m.size>65536)skip(s,m.size-65536);
-                ByteArrayOutputStream buf=new ByteArrayOutputStream();copy(s,buf);
+                ByteArrayOutputStream buf=new ByteArrayOutputStream();
+                byte[] block=new byte[8192];int read;
+                while((read=s.read(block))!=-1){
+                    if(buf.size()+read>131072)throw new IOException("视频信息段异常");
+                    buf.write(block,0,read);
+                }
                 decode(q,buf.toByteArray());
             }
             if(!q.has("gps")&&original){
@@ -233,11 +240,15 @@ final class Metadata {
     static void mp4(File f,JSONObject meta)throws Exception{
         byte[] payload=xml(meta,null).getBytes(StandardCharsets.US_ASCII);
         try(RandomAccessFile r=new RandomAccessFile(f,"rw")){
-            long len=r.length(),p=0;
+            long len=r.length(),p=0,openEndBox=-1;
             while(p<len){
                 r.seek(p);long sz=r.readInt()&0xffffffffL;int type=r.readInt();
-                if(sz==1)sz=r.readLong();
-                if(sz<8||sz>len-p)throw new IOException("不支持此视频封装");
+                if(sz==0){sz=len-p;openEndBox=p;}
+                else if(sz==1){
+                    if(len-p<16)throw new IOException("不支持此视频封装");
+                    sz=r.readLong();
+                    if(sz<16||sz>len-p)throw new IOException("不支持此视频封装");
+                }else if(sz<8||sz>len-p)throw new IOException("不支持此视频封装");
                 if(type==0x75756964&&sz>=24&&sz<65536&&p+sz==len){
                     byte[] uuid=new byte[16];r.readFully(uuid);
                     if(Arrays.equals(XMP_ID,uuid)){
@@ -248,6 +259,12 @@ final class Metadata {
                 }
                 p+=sz;
             }
+            // 若末尾原有 box 长度字段为 0（延伸至 EOF），追加 uuid 前必须先补齐其准确长度。
+            if(openEndBox>=0){
+                long boxSize=len-openEndBox;
+                if(boxSize<8||boxSize>0xffffffffL)throw new IOException("不支持此视频封装");
+                r.seek(openEndBox);r.writeInt((int)boxSize);
+            }
             r.setLength(len);r.seek(len);r.writeInt(payload.length+24);r.writeBytes("uuid");r.write(XMP_ID);r.write(payload);
         }
         verifyMovie(f);
@@ -257,6 +274,28 @@ final class Metadata {
     static final class UnsupportedPhoto extends IOException {
         final boolean canSplit;
         UnsupportedPhoto(String message,boolean canSplit){super(message);this.canSplit=canSplit;}
+    }
+    // 仅在主动修改普通图片日期时，同步原 XMP 中已有的标准 ISO 日期字段，避免其他图库读到旧值。
+    static byte[] syncXmpDates(byte[] old,long date){
+        if(old==null||old.length==0)return old;
+        String x=new String(old,StandardCharsets.UTF_8);
+        String offset=fmt(date,"XXX");
+        if("Z".equals(offset))offset="+00:00";
+        String iso=fmt(date,"yyyy-MM-dd'T'HH:mm:ss.SSS")+offset;
+        String value="\\d{4}-\\d{2}-\\d{2}(?:[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})?)?";
+        String tags="(?:xmp:CreateDate|xmp:ModifyDate|xmp:MetadataDate|photoshop:DateCreated|exif:DateTimeOriginal|exif:DateTimeDigitized)";
+        String updated=x.replaceAll("(\\b"+tags+"\\s*=\\s*\")"+value+"(\")","$1"+iso+"$2")
+                        .replaceAll("(<"+tags+"\\b[^>]*>)"+value+"(</"+tags+">)","$1"+iso+"$2");
+        return updated.equals(x)?old:updated.getBytes(StandardCharsets.UTF_8);
+    }
+    static String safeRelativePath(Media m){
+        String path=m.relativePath;
+        if(path!=null&&path.length()<768&&path.endsWith("/")&&!path.contains("\\")&&!path.contains("//")&&
+                (path.startsWith("DCIM/")||path.startsWith("Pictures/")||m.video&&path.startsWith("Movies/"))){
+            for(String part:path.split("/"))if(part.startsWith(".")||part.trim().isEmpty()||part.indexOf(0)>=0)return "DCIM/拾光/";
+            return path;
+        }
+        return "DCIM/拾光/";
     }
     static void prepare(File original,File staged,Media m,JSONObject q)throws Exception{
         prepare(original,staged,m,q,DateWrite.KEEP);
@@ -318,7 +357,7 @@ final class Metadata {
                     e.setAttribute(tag,offset);
                 for(String tag:new String[]{ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,ExifInterface.TAG_SUBSEC_TIME})
                     e.setAttribute(tag,fmt(date,"SSS"));
-            }else if(originalTime!=null&&e.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)==null){
+            }else if(dates!=DateWrite.KEEP&&originalTime!=null&&e.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)==null){
                 String offset=fmt(originalTime,"XXX");
                 e.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL,"Z".equals(offset)?"+00:00":offset);
             }
@@ -330,9 +369,13 @@ final class Metadata {
                         ExifInterface.TAG_GPS_LONGITUDE,ExifInterface.TAG_GPS_LONGITUDE_REF,
                         ExifInterface.TAG_GPS_ALTITUDE,ExifInterface.TAG_GPS_ALTITUDE_REF})
                     e.setAttribute(tag,null);
-            for(String k:new String[]{"model","author"})if(q.has(k)&&q.getString(k).matches("[ -~]*"))
-                e.setAttribute(k.equals("model")?ExifInterface.TAG_MODEL:ExifInterface.TAG_ARTIST,q.getString(k).isEmpty()?null:q.getString(k));
-            e.setAttribute(ExifInterface.TAG_XMP,xml(q,old));e.saveAttributes();
+            for(String k:new String[]{"model","author"})if(q.has(k)){
+                String val=q.getString(k);
+                e.setAttribute(k.equals("model")?ExifInterface.TAG_MODEL:ExifInterface.TAG_ARTIST,
+                    val.isEmpty()||!val.matches("[ -~]*")?null:val);
+            }
+            byte[] xmpForWrite=dates!=DateWrite.KEEP&&q.has("date")?syncXmpDates(old,q.getLong("date")):old;
+            e.setAttribute(ExifInterface.TAG_XMP,xml(q,xmpForWrite));e.saveAttributes();
             if(format!=PhotoFormat.JPEG)format.checkStatic(staged);
             if(off>0){
                 long now;try(InputStream in=new FileInputStream(staged)){now=movieOffset(in,staged.length());}
@@ -384,6 +427,9 @@ final class Metadata {
         return duplicate(c,m,file,folder,newName,null);
     }
     static Uri duplicate(Context c,Media m,File file,String folder,String newName,String expected)throws Exception{
+        return duplicateAt(c,m,file,"DCIM/"+folder+"/",newName,expected,null);
+    }
+    static Uri duplicateAt(Context c,Media m,File file,String relativePath,String newName,String expected,Long dateTaken)throws Exception{
         ContentResolver resolver=c.getContentResolver();ContentValues v=new ContentValues();
         String mime=m.mime;
         if(!m.video){
@@ -391,8 +437,17 @@ final class Metadata {
             if(format==PhotoFormat.UNKNOWN)throw new IOException("无法确认副本格式");
             mime=format.mime;newName=format.copyName(newName);
         }
-        v.put("_display_name",newName);v.put("mime_type",mime);v.put("relative_path","DCIM/"+folder+"/");v.put("is_pending",1);
-        Uri dst=resolver.insert(m.video?MediaStore.Video.Media.getContentUri("external_primary"):MediaStore.Images.Media.getContentUri("external_primary"),v);
+        Uri collection=m.video?MediaStore.Video.Media.getContentUri("external_primary"):MediaStore.Images.Media.getContentUri("external_primary");
+        v.put("_display_name",newName);v.put("mime_type",mime);v.put("relative_path",relativePath);v.put("is_pending",1);
+        if(dateTaken!=null&&dateTaken>=0)v.put(MediaStore.MediaColumns.DATE_TAKEN,dateTaken);
+        Uri dst=null;
+        try{dst=resolver.insert(collection,v);}catch(IllegalArgumentException invalidPath){
+            if("DCIM/拾光/".equals(relativePath))throw invalidPath;
+        }
+        if(dst==null&&!"DCIM/拾光/".equals(relativePath)){
+            v.put("relative_path","DCIM/拾光/");
+            dst=resolver.insert(collection,v);
+        }
         if(dst==null)throw new IOException("无法新建");
         try{
             // 普通另存边写边计算源文件摘要；恢复副本仍以写入日志里的原件摘要为准。
@@ -452,6 +507,9 @@ final class Metadata {
         return edit(c,m,q,asCopy,dates,Collections.emptySet());
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates,Set<String> changed)throws Exception{
+        return edit(c,m,q,asCopy,dates,changed,false);
+    }
+    static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates,Set<String> changed,boolean preserveFolder)throws Exception{
         if(q.optBoolean("local")||q.has("overrides"))throw new IOException("请重新读取原件后再保存");
         if(!asCopy&&android.os.Build.VERSION.SDK_INT<30)throw new IOException("Android 10 请使用另存新图");
         if(!m.writable())throw new IOException("暂不支持此格式");
@@ -476,7 +534,9 @@ final class Metadata {
             prepare(source,tmp,m,q,dates);
             if(asCopy){
                 requireSource(c,m,source.length());
-                return duplicate(c,m,tmp,"拾光","SG_"+m.name);
+                String relativePath=preserveFolder?safeRelativePath(m):"DCIM/拾光/";
+                Long dateTaken=q.has("date")?q.getLong("date"):null;
+                return duplicateAt(c,m,tmp,relativePath,"SG_"+m.name,null,dateTaken);
             }
             String savedHash=hash(new FileInputStream(tmp)),originalHash=hash(new FileInputStream(source));
             if(!originalHash.equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");

@@ -11,8 +11,7 @@ import static cn.shiguang.gallery.Media.*;
 final class SearchFilters {
     private static final Pattern FIELD=Pattern.compile("(?:^|\\s)(标签|人物|地点|类型|时间|日期)[:：]([^\\s]+)");
     private static final String SAVED="(?:保存|下载|收到|导入)的?",SHOT="(?:拍摄|拍|录制|录)的";
-    private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:"+SearchIntent.DATE_PREFIX+"(?:"+SAVED+"\\s*)?)?"+
-            "(?:收藏的\\s*)?(?:"+SHOT+"\\s*)?(?="+SearchIntent.CHANNEL_PREFIX+")");
+    private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:"+SearchIntent.DATE_PREFIX+"|"+SAVED+"\\s*|收藏的\\s*|"+SHOT+"\\s*)*(?="+SearchIntent.CHANNEL_PREFIX+")");
     private static final Pattern REQUEST=Pattern.compile("^(?:请)?(?:(?:帮我|给我)(?:找|查找|搜索)(?:一下)?|找一下|找一找|找找|查找一下|搜索一下)\\s*(?=.+)");
     final Set<String> tags=new LinkedHashSet<>(),people=new LinkedHashSet<>(),places=new LinkedHashSet<>();
     final List<String> types=new ArrayList<>();
@@ -43,15 +42,25 @@ final class SearchFilters {
             fields.appendReplacement(rest," ");
         }
         fields.appendTail(rest);head=(when+rest.toString().trim()).trim();
-        // 只在日期之后识别动词，不在标题、人名或对白中做全局替换。
-        String prefix=SearchIntent.datePrefix(head);String body=head.substring(prefix.length()).trim();
-        if(!prefix.isEmpty()&&body.matches("^"+SAVED+".*")){
-            saved=true;body=body.replaceFirst("^"+SAVED+"\\s*","");
+        // 依次剥离可重复出现的修饰语（日期、保存/拍摄、收藏），避免固定语序导致漏识别。
+        String prefix="",body=head;
+        for(int step=0;step<4;step++){
+            String next=body.trim();
+            if(prefix.isEmpty()){
+                String dp=SearchIntent.datePrefix(next);
+                if(!dp.isEmpty()){prefix=dp;body=next.substring(dp.length());continue;}
+            }
+            if(!prefix.isEmpty()&&next.matches("^"+SAVED+".*")){
+                saved=true;body=next.replaceFirst("^"+SAVED+"\\s*","");continue;
+            }
+            if(next.startsWith("收藏的")||next.equals("收藏")){
+                types.add("收藏");body=next.replaceFirst("^收藏的?\\s*","");continue;
+            }
+            String shotRemoved=next.replaceFirst("^"+SHOT+"\\s*","");
+            if(!shotRemoved.equals(next)){body=shotRemoved;continue;}
+            break;
         }
-        if(body.startsWith("收藏的")||body.equals("收藏")){
-            types.add("收藏");body=body.replaceFirst("^收藏的?\\s*","");
-        }
-        body=body.replaceFirst("^"+SHOT+"\\s*","");
+        body=body.trim();
         body=natural.parse(body,saved);
         invalid|=natural.invalid;
         if(body.matches("(?:屏幕)?截[图屏](?:照片|图片)?")){types.add("截图");body="";}
@@ -69,7 +78,8 @@ final class SearchFilters {
     }
     static boolean screenshot(Media m){
         if(m.video)return false;
-        String source=Search.norm(m.movedPath==null?m.dir:m.movedPath)+" "+Search.norm(m.name);
+        String path=m.movedPath==null?(m.relativePath==null||m.relativePath.isEmpty()?m.dir:m.relativePath):m.movedPath;
+        String source=Search.norm(path)+" "+Search.norm(m.name);
         return source.contains("screenshot")||source.contains("屏幕快照")||source.contains("屏幕截图")||
                source.contains("截屏")||source.contains("截图")||includes(m.tags(),"截图")||includes(m.tags(),"截屏");
     }
@@ -107,7 +117,7 @@ final class SearchFilters {
             }catch(IllegalArgumentException malformed){/* 旧数据损坏时仍可凭手动人物检索。 */}
         }
         Map<Media,Set<String>> matched=new HashMap<>();
-        if(!names.isEmpty())try(Cursor c=a.db.rows("face",pool.keySet())){
+        if(!names.isEmpty())try(Cursor c=a.db.faceRows(pool.keySet())){
             while(c.moveToNext()){
                 Media m=pool.get(c.getString(0));if(m==null||!m.stamp().equals(c.getString(4)))continue;
                 byte[] face=c.getBlob(2);
@@ -151,7 +161,7 @@ final class SearchFilters {
         sheet.confirm("搜索",()->{
             List<String> terms=new ArrayList<>();int choice=type.getSelectedItemPosition();
             if(choice>0)terms.add("类型："+kinds[choice]);
-            String date=fields[0].getText().toString().trim().replaceAll("\\s+","");
+            String date=java.text.Normalizer.normalize(fields[0].getText().toString().trim(),java.text.Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).replaceAll("\\s+","");
             if(!date.isEmpty()){
                 SearchIntent intent=new SearchIntent(date,Collections.emptyList(),java.time.LocalDate.now());
                 if(!intent.dated()||!intent.content.isEmpty()){fields[0].setError("请填写有效的日期或时间范围");return;}
@@ -160,7 +170,9 @@ final class SearchFilters {
             for(int i=1;i<=3;i++)for(String word:split(fields[i].getText().toString()))terms.add(labels[i]+"："+word);
             String body=fields[4].getText().toString().trim();if(!body.isEmpty())terms.add(body);
             if(terms.isEmpty()){a.toast("请至少选择一个条件");return;}
-            sheet.d.dismiss();new SearchShortcuts(a).submit(join(terms));a.input.setText(join(terms));a.input.setSelection(a.input.length());a.hideKeyboard();a.runSearch(true);
+            sheet.d.dismiss();new SearchShortcuts(a).submit(join(terms));
+            if(a.input==null){a.query=join(terms);a.navigate(2);return;}
+            a.input.setText(join(terms));a.input.setSelection(a.input.length());a.hideKeyboard();a.runSearch(true);
         });
         sheet.open();
     }

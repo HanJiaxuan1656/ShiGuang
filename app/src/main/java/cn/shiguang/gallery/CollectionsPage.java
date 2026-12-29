@@ -112,7 +112,10 @@ final class CollectionsPage {
         s.open();
     }
     void map(Media m){
-        String gps=m.str("gps"),place=m.place();String q=gps.isEmpty()?place:gps;
+        String raw=m.str("gps"),place=m.place();
+        double[] xy=raw.isEmpty()?null:Metadata.coords(raw);
+        String gps=xy==null?"":String.format(Locale.ROOT,"%.6f,%.6f",xy[0],xy[1]);
+        String q=gps.isEmpty()?place:gps;
         try{a.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("geo:"+(gps.isEmpty()?"0,0":gps)+"?q="+Uri.encode(q))));}
         catch(Exception e){a.toast("未找到支持的地图应用");}
     }

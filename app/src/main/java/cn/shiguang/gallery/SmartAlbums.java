@@ -101,7 +101,7 @@ final class SmartAlbums {
     private void option(Ui.Sheet s,String name,Rule rule){s.option("filter",name,rule.summary(),()->show(name,rule));}
     private void show(String name,Rule rule){a.smartRule=rule;a.album(name,Collections.emptyList(),Main.AlbumKind.SMART);}
     private Spinner pick(Ui.Sheet s,String label,String[] values,int selected){
-        a.section(s.box,label);Spinner p=new Spinner(a);p.setAdapter(new ArrayAdapter<>(a,android.R.layout.simple_spinner_dropdown_item,values));
+        a.section(s.box,label);Spinner p=new Spinner(a);p.setAdapter(a.spinnerAdapter(values));
         p.setSelection(selected);s.box.addView(p);return p;
     }
     private void form(String name,Rule before){
@@ -111,6 +111,7 @@ final class SmartAlbums {
         Spinner type=pick(s,"媒体类型",TYPES,old.type),source=pick(s,"按路径识别来源",SOURCES,old.source),
                 days=pick(s,"保存时间（系统添加日期）",DAYS,old.days),tags=pick(s,"标签",TAGS,old.tags),size=pick(s,"大小",SIZES,old.size);
         CheckBox missing=new CheckBox(a),favorite=new CheckBox(a);missing.setText("仅缺少拍摄时间的照片");favorite.setText("仅收藏");
+        missing.setTextColor(a.ink);favorite.setTextColor(a.ink);
         missing.setChecked(old.missing);favorite.setChecked(old.favorite);s.box.addView(missing);s.box.addView(favorite);
         s.confirm("保存规则",()->{
             String next=title.getText().toString().trim();

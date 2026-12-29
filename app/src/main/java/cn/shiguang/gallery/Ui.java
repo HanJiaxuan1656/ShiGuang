@@ -19,7 +19,7 @@ abstract class Ui extends Activity {
     LinearLayout root;
     final Handler ui=new Handler(Looper.getMainLooper());
     final ExecutorService io=Executors.newSingleThreadExecutor(),searchThread=Executors.newSingleThreadExecutor();
-    final ExecutorService thumbs=new ThreadPoolExecutor(3,3,15L,TimeUnit.SECONDS,new ArrayBlockingQueue<>(96),new ThreadPoolExecutor.DiscardOldestPolicy());
+    final ExecutorService thumbs=new ThreadPoolExecutor(3,3,15L,TimeUnit.SECONDS,new ArrayBlockingQueue<>(192),new ThreadPoolExecutor.DiscardOldestPolicy());
     final LruCache<String,Bitmap> images=new LruCache<String,Bitmap>((int)Math.min(Runtime.getRuntime().maxMemory()/8,72<<20)){
         protected int sizeOf(String k,Bitmap b){return b.getAllocationByteCount();}
     };
@@ -136,12 +136,31 @@ abstract class Ui extends Activity {
         TextView t=txt(label,12,color,false);t.setGravity(Gravity.CENTER);item.addView(t);click(item,r);return item;
     }
     void toast(String msg){ui.post(()->{if(!isFinishing()&&!isDestroyed())Toast.makeText(this,msg,Toast.LENGTH_SHORT).show();});}
-    void showText(String title,String s){new AlertDialog.Builder(this).setTitle(title).setMessage(s).setPositiveButton("知道了",null).show();}
+    void showText(String title,String s){if(!isFinishing()&&!isDestroyed())new AlertDialog.Builder(this).setTitle(title).setMessage(s).setPositiveButton("知道了",null).show();}
+    ArrayAdapter<String> spinnerAdapter(String[] items){
+        return new ArrayAdapter<String>(this,android.R.layout.simple_spinner_item,items){
+            @Override public View getView(int i,View recycled,ViewGroup parent){
+                TextView label=txt(items[i]+"  ▾",15,ink,true);pad(label,10,10);return label;
+            }
+            @Override public View getDropDownView(int i,View recycled,ViewGroup parent){
+                TextView label=txt(items[i],15,ink,false);pad(label,16,12);label.setBackgroundColor(surface);return label;
+            }
+        };
+    }
     class Sheet {
         final Dialog d=new Dialog(Ui.this,android.R.style.Theme_Material_Light_NoActionBar);
-        final LinearLayout wrap=col(),box=col(),footer=col();
+        final LinearLayout wrap,box=col(),footer=col();
         Sheet(String title){
             d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            wrap=new LinearLayout(Ui.this){
+                @Override protected void onMeasure(int wSpec,int hSpec){
+                    int max=(int)(getResources().getDisplayMetrics().heightPixels*.86);
+                    int mode=MeasureSpec.getMode(hSpec);
+                    int cap=mode==MeasureSpec.UNSPECIFIED?max:Math.min(max,MeasureSpec.getSize(hSpec));
+                    super.onMeasure(wSpec,MeasureSpec.makeMeasureSpec(cap,MeasureSpec.AT_MOST));
+                }
+            };
+            wrap.setOrientation(LinearLayout.VERTICAL);
             wrap.setBackground(bg(surface,24));LinearLayout head=row();pad(head,12,5);space(head,8);
             head.addView(txt(title,20,ink,true),weight());head.addView(icon("close","关闭",muted,d::dismiss));wrap.addView(head);
             ScrollView sc=new ScrollView(Ui.this);sc.setVerticalScrollBarEnabled(false);
@@ -154,9 +173,8 @@ abstract class Ui extends Activity {
         void open(){
             Window w=d.getWindow();w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));w.setGravity(Gravity.BOTTOM);
             w.setDimAmount(.38f);w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            int sw=Math.min(width(),dp(570));int max=(int)(getResources().getDisplayMetrics().heightPixels*.86);
-            wrap.measure(View.MeasureSpec.makeMeasureSpec(sw,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(max,View.MeasureSpec.AT_MOST));
-            d.show();w.setLayout(sw,Math.min(max,wrap.getMeasuredHeight()));
+            int sw=Math.min(width(),dp(570));
+            d.show();w.setLayout(sw,WRAP);
         }
     }
     void thumb(Media m,ImageView v){

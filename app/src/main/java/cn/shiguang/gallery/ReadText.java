@@ -107,14 +107,22 @@ final class ReadText {
             }
             if(failed[0]==items.size())throw new IOException("识别未完成，请检查图片是否可读及模型是否完整");
         },()->{
-            if(!cancelled.get())show(page[0],all.toString().trim(),query);
+            if(!cancelled.get()&&!a.isDestroyed())show(page[0],all.toString().trim(),query);
+            else if(page[0]!=null&&page[0].preview!=null&&!page[0].preview.isRecycled())page[0].preview.recycle();
         },()->cancelled.set(true));
+    }
+    static String takePending(Context c){
+        File f=new File(c.getCacheDir(),"pending-ocr.txt");
+        if(!f.isFile())return null;
+        try(ByteArrayOutputStream buf=new ByteArrayOutputStream();InputStream in=new FileInputStream(f)){
+            Metadata.copy(in,buf);return new String(buf.toByteArray(),java.nio.charset.StandardCharsets.UTF_8);
+        }catch(IOException ignored){return null;}finally{f.delete();}
     }
     // 仅提供复制。识别到的网址与条形码绝不自动打开，也不会将内容传到网络。
     static List<String> entities(String text){
         Set<String> results=new LinkedHashSet<>();
         for(Pattern re:Arrays.asList(Patterns.EMAIL_ADDRESS,Patterns.WEB_URL,
-                Pattern.compile("(?<![0-9])(?:\\+?86[ -]?)?1[3-9]\\d{9}(?![0-9])|0\\d{2,3}[- ]?\\d{7,8}"),
+                Pattern.compile("(?<![0-9])(?:\\+?86[ -]?)?1[3-9]\\d{9}(?![0-9])|(?<![0-9])0\\d{2,3}[- ]?\\d{7,8}(?![0-9])"),
                 Pattern.compile("(?:取件码|提货码|快递单号|运单号|验证码)\\s*[:：]?\\s*([A-Za-z0-9-]{3,30})|\\b[A-Z]{0,3}\\d{12,20}\\b"))){
             Matcher m=re.matcher(text);
             while(m.find()&&results.size()<30)results.add(m.groupCount()>0&&re.pattern().contains("取件码")&&m.group(1)!=null?m.group(1):m.group());
@@ -133,6 +141,7 @@ final class ReadText {
             s.box.addView(preview,MATCH,WRAP);
         }
         TextView content=a.txt(text,16,a.ink,false);content.setTextIsSelectable(true);a.pad(content,0,12);
+        Bitmap[] currentMarked={null};
         Runnable mark=()->{
             String word=search.getText().toString().trim();
             SpannableString display=new SpannableString(text);
@@ -146,13 +155,22 @@ final class ReadText {
                 Canvas c=new Canvas(marked);c.scale(marked.getWidth()/(float)page.w,marked.getHeight()/(float)page.h);
                 Paint paint=new Paint();paint.setStyle(Paint.Style.FILL);
                 String key=Search.norm(word);
+                boolean emptyQuery=word.isEmpty();
                 for(Line line:page.lines){
-                    if(!key.isEmpty()&&!Search.norm(line.text).contains(key))continue;
-                    paint.setColor(key.isEmpty()?0x4408e7ae:0x99ffc928);c.drawRect(line.box,paint);
+                    if(!emptyQuery&&(key.isEmpty()||!Search.norm(line.text).contains(key)))continue;
+                    paint.setColor(emptyQuery?0x4408e7ae:0x99ffc928);c.drawRect(line.box,paint);
                 }
                 preview.setImageBitmap(marked);
+                Bitmap previous=currentMarked[0];currentMarked[0]=marked;
+                if(previous!=null&&previous!=page.preview&&!previous.isRecycled())previous.recycle();
             }
         };
+        s.d.setOnDismissListener(d->{
+            preview.setImageDrawable(null);
+            if(currentMarked[0]!=null&&currentMarked[0]!=page.preview&&!currentMarked[0].isRecycled())currentMarked[0].recycle();
+            currentMarked[0]=null;
+            if(page!=null&&page.preview!=null&&!page.preview.isRecycled())page.preview.recycle();
+        });
         s.box.addView(a.pill("在图中和文字中高亮",false,mark));mark.run();
         if(page!=null)for(String code:page.codes){
             String value=code.substring(code.indexOf("  ")+2);
@@ -166,9 +184,12 @@ final class ReadText {
         LinearLayout row=a.row();s.footer.addView(row);row.addView(a.pill("复制全部",true,()->copy(text)),a.weight());
         a.space(row,8);row.addView(a.pill("导出 TXT",true,()->{
             a.pendingText=text;
+            try(OutputStream out=new FileOutputStream(new File(a.getCacheDir(),"pending-ocr.txt"))){
+                out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }catch(IOException ignored){}
             try{a.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain").addCategory(Intent.CATEGORY_OPENABLE)
                     .putExtra(Intent.EXTRA_TITLE,"拾光文字_"+System.currentTimeMillis()+".txt"),SAVE);}
-            catch(ActivityNotFoundException e){a.pendingText=null;a.toast("没有可用的文档保存应用");}
+            catch(ActivityNotFoundException e){a.pendingText=null;new File(a.getCacheDir(),"pending-ocr.txt").delete();a.toast("没有可用的文档保存应用");}
         }),a.weight());s.open();
     }
     static void export(Main a,Uri uri,String text){

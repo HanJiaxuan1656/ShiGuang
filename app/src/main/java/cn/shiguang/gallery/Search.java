@@ -135,8 +135,10 @@ final class Search {
             String text=Normalizer.normalize(input,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).trim();
             filters=new SearchFilters(text);text=filters.remaining;
             // 媒体类型只从渠道前的条件中提取，类型和日期的先后顺序不影响正文。
+            boolean bothTypes=text.matches(".*(?:照片|图片)(?:和|与|及|或)视频.*|.*视频(?:和|与|及|或)(?:照片|图片).*");
+            if(bothTypes)text=text.replaceAll("(?:照片|图片)(?:和|与|及|或)视频|视频(?:和|与|及|或)(?:照片|图片)"," ");
             Set<String> words=split(text);
-            boolean p=words.contains("照片")||words.contains("图片"),v=words.contains("视频");
+            boolean p=bothTypes||words.contains("照片")||words.contains("图片"),v=bothTypes||words.contains("视频");
             words.removeAll(Arrays.asList("照片","图片","视频"));
             text=join(words);
             if(text.endsWith("照片")||text.endsWith("图片")||text.endsWith("视频")){
@@ -145,7 +147,7 @@ final class Search {
             }
             if((p||v)&&text.endsWith("的"))text=text.substring(0,text.length()-1).trim();
             photos=p;videos=v;
-            intent=new SearchIntent((text+" "+filters.channelText).trim(),library,today);
+            intent=new SearchIntent(text.trim(),filters.channelText,library,today);
             phrase=intent.content;compact=norm(phrase);aliases=SearchIntent.aliases(compact);
             numeric=compact.matches("[0-9]+");
             text=intent.place.isEmpty()?phrase:intent.place+" "+intent.scene;
@@ -225,7 +227,7 @@ final class Search {
         List<String> keys=null;
         if(found.size()<=400){keys=new ArrayList<>();for(Media m:found.keySet())keys.add(m.key);}
         for(String kind:new String[]{"ocr",Indexer.STRIPS,"voice"}){
-            if(!q.intent.channel.isEmpty()&&q.intent.channel.equals("voice")!=kind.equals("voice"))continue;
+            if(!q.intent.channel.isEmpty()&&!"text".equals(q.intent.channel)&&q.intent.channel.equals("voice")!=kind.equals("voice"))continue;
             try(Cursor c=a.db.rows(kind,keys)){
                 while(c.moveToNext()){
                     if(superseded())return;
@@ -261,23 +263,27 @@ final class Search {
         }
     }
     private void namedFaces(Query q,Map<Media,Evidence> found){
-        Map<String,byte[]> persons=new LinkedHashMap<>();
+        Map<String,List<byte[]>> persons=new LinkedHashMap<>();
         for(Map.Entry<String,?> entry:a.p.getAll().entrySet())if(entry.getKey().startsWith("person:")){
             String name=norm(String.valueOf(entry.getValue()));
-            if(!name.isEmpty()&&!q.found(name).isEmpty())
-                persons.put(name,android.util.Base64.decode(entry.getKey().substring(7),2));
+            if(!name.isEmpty()&&!q.found(name).isEmpty())try{
+                persons.computeIfAbsent(name,k->new ArrayList<>()).add(android.util.Base64.decode(entry.getKey().substring(7),2));
+            }catch(IllegalArgumentException malformed){/* 忽略损坏的人脸键，避免中断其余文本检索。 */}
         }
         if(persons.isEmpty())return;
-        try(Cursor c=a.db.rows("face")){
+        List<String> keys=found.size()<=400?new ArrayList<>():null;
+        if(keys!=null)for(Media m:found.keySet())keys.add(m.key);
+        try(Cursor c=a.db.faceRows(keys)){
             while(c.moveToNext()){
                 if(superseded())return;
                 Media m=media.get(c.getString(0));Evidence e=found.get(m);
                 if(e==null||!m.stamp().equals(c.getString(4)))continue;
                 byte[] vector=c.getBlob(2);
-                for(Map.Entry<String,byte[]> person:persons.entrySet())if(Engine.sim(vector,person.getValue())>.47){
+                for(Map.Entry<String,List<byte[]>> person:persons.entrySet())for(byte[] ref:person.getValue())if(Engine.sim(vector,ref)>.47){
                     BitSet names=q.found(person.getKey());e.fields.or(names);
                     e.add(names,"人物",c.getLong(1));
                     if(e.fields.cardinality()==q.terms.size())hit(m,4.2,"人物",c.getLong(1));
+                    break;
                 }
             }
         }
@@ -315,7 +321,7 @@ final class Search {
             }
         }
         try{
-            if(example==null&&(q.terms.isEmpty()||q.numeric||!q.intent.channel.isEmpty()||!q.intent.place.isEmpty()&&q.intent.scene.isEmpty()))return;
+            if(example==null&&(q.terms.isEmpty()||q.numeric||!q.intent.channel.isEmpty()||q.intent.knownPlace&&q.intent.scene.isEmpty()))return;
             List<String> candidates=new ArrayList<>();
             for(Media m:media.values())if(q.accepts(m)){
                 candidates.add(m.key);if(candidates.size()>400)break;
