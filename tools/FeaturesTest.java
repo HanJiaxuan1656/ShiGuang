@@ -85,6 +85,21 @@ public class FeaturesTest {
         only("评分五星以上的照片");only("大于1GB的视频");
         video.duration=600000;only("超过十分钟的视频");
     }
+    @Test public void weekdayAndHourCanReferToSaveTime()throws Exception{
+        Media camera=make(false),download=make(false);
+        long weekend=LocalDate.of(2025,5,17).atTime(20,15).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        download.added=weekend;camera.added=camera.time;camera.time=weekend;
+        only("周末保存的照片",download);only("星期五收到的照片",camera);
+        only("晚上八点以后下载的照片",download);only("周末拍摄的照片",camera);
+        only("2025年 周末导入的照片",download);
+        download.added=0;only("周末保存的照片");
+    }
+    @Test public void explicitDurationInMinutesDoesNotFilterByStarRating()throws Exception{
+        Media shortFilm=make(true),longFilm=make(true);shortFilm.duration=60000;longFilm.duration=11*60000;
+        shortFilm.meta.put("stars","5");longFilm.meta.put("stars","1");
+        only("时长超过10分的视频",longFilm);only("时长1分的视频",shortFilm);
+        only("评分5分的视频",shortFilm);only("评分1分的视频",longFilm);
+    }
     @Test public void orNotModelAndIndexState()throws Exception{
         Media bj=make(false),ly=make(false),other=make(false);bj.meta.put("place","北京 · 西城");ly.meta.put("place","洛阳");
         other.meta.put("model","HONOR WIN");ly.dir="Screenshots";
@@ -135,6 +150,33 @@ public class FeaturesTest {
         assertEquals("同学 猫",Tags.apply("猫咪 同学 猫猫",2,"猫咪,猫猫","猫"));
         assertEquals("猫咪",Tags.apply("猫咪",2,"猫","猫猫"));
         assertEquals("新",Tags.apply("旧",3,"","新"));
+    }
+    private void renameOneTag(boolean stale)throws Exception{
+        Media x=make(false),y=make(false);
+        x.meta.put("tags","旧");y.meta.put("tags","旧");
+        a.p.edit().putString("tagGroup:旧","城市").putInt("tagColor:旧",Tags.shades[1])
+                .putString("tagRecent","旧").apply();
+        Ui.Sheet sheet=a.new Sheet("管理标签");sheet.open();
+        new Tags(a).preview(sheet,Collections.singletonMap(x,"新"),2,"新","旧","新");
+        if(stale)x.meta.put("tags","后来修改");
+        org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        for(int i=0;i<3;i++){a.io.submit(()->{}).get();Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();}
+        assertEquals(stale?"后来修改":"新",x.tags());assertEquals("旧",y.tags());
+        assertEquals("城市",a.p.getString("tagGroup:旧",null));assertEquals(Tags.shades[1],a.p.getInt("tagColor:旧",0));
+    }
+    @Test public void partialRenameCopiesStyleAndKeepsOtherTagsIntact()throws Exception{
+        renameOneTag(false);
+        assertEquals("城市",a.p.getString("tagGroup:新",null));assertEquals(Tags.shades[1],a.p.getInt("tagColor:新",0));
+    }
+    @Test public void rejectedRenameDoesNotChangeStyleOrRecentTags()throws Exception{
+        renameOneTag(true);
+        assertFalse(a.p.contains("tagGroup:新"));assertFalse(a.p.contains("tagColor:新"));
+        assertEquals("旧",a.p.getString("tagRecent",null));
+    }
+    @Test public void mergingTagsNeverOverwritesDestinationStyle()throws Exception{
+        a.p.edit().putString("tagGroup:新","景点").putInt("tagColor:新",Tags.shades[2]).apply();
+        renameOneTag(false);
+        assertEquals("景点",a.p.getString("tagGroup:新",null));assertEquals(Tags.shades[2],a.p.getInt("tagColor:新",0));
     }
     @Test public void perFileLocalPlanPreservesOtherFields()throws Exception{
         Media x=make(false),y=make(false);x.meta.put("tags","家人").put("note","保留");y.meta.put("tags","同学");

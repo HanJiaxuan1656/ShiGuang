@@ -292,6 +292,19 @@ public class OrganizerTest {
         assertEquals(1,EditHistory.undo(a,first.batch,a.library));assertEquals(original,m.tags());assertEquals(0,Metadata.localChanges(m).length());
         assertEquals(0,EditHistory.undo(a,first.batch,a.library));assertEquals(0,p.writes);
     }
+    @Test public void undoWithoutOriginalPermissionCannotTurnALocalCoordinateIntoFileData()throws Exception{
+        Media m=add("地点.jpg",sample());
+        ExifInterface exif=new ExifInterface(bytes.get(m));
+        exif.setAttribute(ExifInterface.TAG_GPS_LATITUDE,null);exif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE,null);
+        exif.setAttribute(ExifInterface.TAG_XMP,null);exif.saveAttributes();m.size=bytes.get(m).length();
+        Shadows.shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(Manifest.permission.ACCESS_MEDIA_LOCATION);
+        assertFalse(a.has("ACCESS_MEDIA_LOCATION"));assertFalse(Metadata.readFile(a,m,false).has("gps"));
+        EditHistory first=new EditHistory(a,"添加坐标");first.local(m,edits("gps","31,121"));
+        EditHistory second=new EditHistory(a,"更改坐标");second.local(m,edits("gps","35,112"));
+        assertEquals(1,EditHistory.undo(a,second.batch,a.library));assertEquals("31,121",m.str("gps"));
+        assertEquals(1,EditHistory.undo(a,first.batch,a.library));assertFalse(m.meta.has("gps"));
+        assertFalse(Media.list(a).get(0).meta.has("gps"));assertEquals(0,p.writes);
+    }
     @Test public void undoSkipsChangedVersionAndDoesNotUndoFileEdits()throws Exception{
         Media m=add("m.jpg",sample());EditHistory l=new EditHistory(a,"本机");l.local(m,edits("tags","保留"));
         m.version++;assertEquals(0,EditHistory.undo(a,l.batch,a.library));m.version--;

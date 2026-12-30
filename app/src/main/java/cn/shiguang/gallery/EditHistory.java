@@ -180,10 +180,8 @@ final class EditHistory {
             // 必须从文件重建底稿，不能从已叠加的快照中简单移除 overrides，否则旧标签会残留。
             boolean full=a.has("ACCESS_MEDIA_LOCATION");
             JSONObject base=Metadata.readFile(a,m,full);
-            if(!full){
-                if(!base.has("gps")&&m.meta.has("gps"))put(base,"gps",m.meta.opt("gps"));
-                if(!base.has("motion")&&m.meta.has("motion"))put(base,"motion",m.meta.opt("motion"));
-            }
+            // 缓存中的坐标可能正是要撤销的本机值。仅从可读文件和 prior 还原坐标。
+            if(!full&&!base.has("motion")&&m.meta.has("motion"))put(base,"motion",m.meta.opt("motion"));
             JSONObject restored=Metadata.withLocal(base,prior);
             put(restored,"stamp",Metadata.stamp(m,full));
             if(!m.matchesRecord(a,m.size))continue;

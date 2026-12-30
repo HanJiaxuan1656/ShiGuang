@@ -12,6 +12,8 @@ final class NaturalFilters {
     final List<String> exclusions=new ArrayList<>();
     boolean pending,invalid;
     static final String NUM="([0-9]+(?:\\.[0-9]+)?|[零一二两三四五六七八九十百]+)";
+    static final String WEEKDAY="(周末|工作日|周[一二三四五六日天]|星期[一二三四五六日天])";
+    static final String CLOCK="(凌晨|早上|上午|中午|下午|晚上)?"+NUM+"[点时](?:"+NUM+"分|(半))?(以前|之前|以后|之后|前|后)?";
     static final String CMP="(不超过|不少于|小于|少于|低于|超过|大于|高于|至少|最多|>=|<=|>|<|=)?";
     static double number(String text){
         if(Character.isDigit(text.charAt(0)))return Double.parseDouble(text);
@@ -95,7 +97,7 @@ final class NaturalFilters {
             char shape=m.group(1).charAt(0);
             tests.add((a,item)->{int w=item.displayWidth(),h=item.displayHeight();return w>0&&h>0&&(shape=='横'?w>h:shape=='竖'?w<h:w==h);});
         });
-        body=consume(body,"(?:^|\\s)(周末|工作日|周[一二三四五六日天]|星期[一二三四五六日天])(?:拍摄|拍|录制)?的?",m->{
+        body=consume(body,"(?:^|\\s)"+WEEKDAY+"(?:拍摄|拍|录制)?的?",m->{
             String weekday=m.group(1);int day="一二三四五六日".indexOf(weekday.replace('天','日').charAt(weekday.length()-1))+1;
             tests.add((a,item)->{
                 if(saved?item.added<=0:(!item.meta.has("date")&&(item.missingTime()||item.baseTime()==0)))return false;
@@ -103,7 +105,7 @@ final class NaturalFilters {
                 return weekday.equals("周末")?actual>=6:weekday.equals("工作日")?actual<=5:actual==day;
             });
         });
-        body=consume(body,"(?:^|\\s)(凌晨|早上|上午|中午|下午|晚上)?"+NUM+"[点时](?:("+NUM.substring(1,NUM.length()-1)+")分|(半))?(以前|之前|以后|之后|前|后)?(?:拍摄|拍|录制)?的?",m->{
+        body=consume(body,"(?:^|\\s)"+CLOCK+"(?:拍摄|拍|录制)?的?",m->{
             double value=number(m.group(2));String period=m.group(1),minText=m.group(3),half=m.group(4),when=m.group(5);
             if(value<0||value>23||value!=Math.floor(value)){invalid=true;return;}
             int minute=0;
@@ -131,15 +133,17 @@ final class NaturalFilters {
         });
         body=consumeIf(body,"(?:^|\\s)(?:(?:文件大小|大小|时长|评分)[:：]?)?"+CMP+"\\s*"+NUM+"\\s*(kb|mb|gb|分钟|小时|秒钟|秒|星|分)(以上|以下|以内)?的?",m->{
             String prefixOp=m.group(1),suffixOp=m.group(4);
-            // 裸写“100分”通常是试卷分数而非评分；仅在有明确“评分/比较词”时按评分过滤。
-            if("分".equals(m.group(3))&&prefixOp==null&&suffixOp==null&&!m.group(0).contains("评分"))return false;
+            // “时长5分”按分钟，“评分5分”按星级，裸写“100分”仍可搜索试卷文字。
+            String unit=m.group(3);
+            if(unit.equals("分")&&m.group().trim().startsWith("时长"))unit="分钟";
+            if(unit.equals("分")&&prefixOp==null&&suffixOp==null&&!m.group().contains("评分"))return false;
             if(prefixOp!=null&&suffixOp!=null){
                 boolean prefixHigh=prefixOp.matches("超过|大于|高于|至少|不少于|>=|>");
                 boolean suffixHigh=suffixOp.equals("以上");
                 if(prefixHigh!=suffixHigh){invalid=true;return true;}
             }
             String op=prefixOp!=null?prefixOp:suffixOp!=null?suffixOp:"=";
-            double n=number(m.group(2));String unit=m.group(3);
+            double n=number(m.group(2));
             if(!Double.isFinite(n))invalid=true;
             if(unit.endsWith("b")){
                 double bytes=n*(unit.equals("gb")?1073741824:unit.equals("mb")?1048576:1024);

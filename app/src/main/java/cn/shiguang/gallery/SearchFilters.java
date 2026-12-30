@@ -11,6 +11,7 @@ import static cn.shiguang.gallery.Media.*;
 final class SearchFilters {
     private static final Pattern FIELD=Pattern.compile("(?:^|\\s)(标签|人物|地点|类型|时间|日期)[:：]([^\\s]+)");
     private static final String SAVED="(?:保存|下载|收到|导入)的?",SHOT="(?:拍摄|拍|录制|录)的";
+    private static final Pattern SAVED_AT=Pattern.compile("^((?:(?:"+NaturalFilters.WEEKDAY+"|"+NaturalFilters.CLOCK+")\\s*){1,2})"+SAVED);
     private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:"+SearchIntent.DATE_PREFIX+"|"+SAVED+"\\s*|收藏的\\s*|"+SHOT+"\\s*)*(?="+SearchIntent.CHANNEL_PREFIX+")");
     private static final Pattern REQUEST=Pattern.compile("^(?:请)?(?:(?:帮我|给我)(?:找|查找|搜索)(?:一下)?|找一下|找一找|找找|查找一下|搜索一下)\\s*(?=.+)");
     final Set<String> tags=new LinkedHashSet<>(),people=new LinkedHashSet<>(),places=new LinkedHashSet<>();
@@ -74,6 +75,12 @@ final class SearchFilters {
             break;
         }
         body=body.trim();
+        // “周末保存”“晚上八点以后收到”没有具体年月，也要用系统添加时间。
+        Matcher savedAt=SAVED_AT.matcher(body);
+        if(savedAt.find()){
+            saved=true;
+            body=savedAt.group(1).trim()+" "+body.substring(savedAt.end());
+        }
         body=natural.parse(body,saved);
         invalid|=natural.invalid;
         if(body.matches("(?:屏幕)?截[图屏](?:照片|图片)?")){types.add("截图");body="";}

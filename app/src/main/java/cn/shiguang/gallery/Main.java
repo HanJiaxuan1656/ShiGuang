@@ -26,18 +26,15 @@ public class Main extends Ui {
     static final int DELETE_FOREVER=48;
     static final String DELETE_KEYS="pendingPermanentDelete";
     static volatile boolean visible,changingFiles;
-    private static int fileOps;
+    // 分享入口可以创建第二个 Main 实例。文件操作与换机、分析都要在同一把锁下互斥。
     static boolean beginFileOp(boolean allowDuringMove){
         synchronized(Indexer.class){
-            if(!allowDuringMove&&(MoveActivity.running||Indexer.active))return false;
-            fileOps++;changingFiles=true;return true;
+            if(changingFiles||Indexer.active||!allowDuringMove&&MoveActivity.running)return false;
+            changingFiles=true;return true;
         }
     }
     static void endFileOp(){
-        synchronized(Indexer.class){
-            if(fileOps>0)fileOps--;
-            changingFiles=fileOps>0;
-        }
+        synchronized(Indexer.class){changingFiles=false;}
     }
     boolean searchPending;
     SharedPreferences p;
@@ -851,6 +848,7 @@ public class Main extends Ui {
         trigger=primary("",()->{
             if(Indexer.active)Indexer.pause(this);
             else{
+                if(changingFiles){toast("请等待文件操作完成后再开始分析");return;}
                 boolean any=false;for(CheckBox box:indexButtons)if(box!=null&&box.isChecked())any=true;
                 if(!any){toast("请先选择要分析的内容");return;}
                 try{startForegroundService(new Intent(this,Indexer.class));}
@@ -874,8 +872,8 @@ public class Main extends Ui {
         new AlertDialog.Builder(this).setTitle("清除本机分析结果？").setMessage(text)
             .setNegativeButton("取消",null).setPositiveButton("清除",(d,i)->{
                 if(Indexer.active){toast("请先暂停分析");return;}
-                AutoIndexJob.set(this,false);
                 work("正在清除分析结果…",()->{
+                    AutoIndexJob.set(this,false);
                     db.clearAnalysis();Engine.clearTextCache();
                     SharedPreferences.Editor cleanup=p.edit();
                     for(String k:p.getAll().keySet())if(k.startsWith("person:"))cleanup.remove(k);
@@ -1109,7 +1107,20 @@ public class Main extends Ui {
         edit.apply();
     }
     void trash(List<Media> items){trash(items,null,()->{});}
+    void trashOriginals(List<Metadata.Replacement> pairs){
+        List<Media> originals=new ArrayList<>(),both=new ArrayList<>();
+        for(Metadata.Replacement pair:pairs){
+            originals.add(pair.original);both.add(pair.original);both.add(pair.copy);
+        }
+        trash(originals,both,()->{},()->{
+            for(Metadata.Replacement pair:pairs)try{pair.verifyBeforeTrash(this);}
+            catch(Exception unavailable){throw new IOException("无法确认「"+pair.original.name+"」的原件、副本和整理记录仍完整，已取消整批回收。",unavailable);}
+        });
+    }
     void trash(List<Media> items,List<Media> group,Runnable proceed){
+        trash(items,group,proceed,null);
+    }
+    private void trash(List<Media> items,List<Media> group,Runnable proceed,Job verifyCopies){
         if(items.isEmpty())return;
         if(Build.VERSION.SDK_INT<30){toast("回收站需要 Android 11 或更高版本");return;}
         boolean restore=inTrash;
@@ -1117,7 +1128,10 @@ public class Main extends Ui {
         // 清理和对比选片还要复核保留项，避免它已经被其他图库移走后再移除最后一份。
         List<Media> check=group==null?targets:new ArrayList<>(group);
         if(group!=null&&(restore||!new HashSet<>(check).containsAll(targets)))return;
-        work("正在核对所选文件…",()->Media.requireCurrent(this,check,restore),()->{
+        work(verifyCopies==null?"正在核对所选文件…":"正在核对原件和新副本…",()->{
+            if(verifyCopies!=null)verifyCopies.go();
+            Media.requireCurrent(this,check,restore);
+        },()->{
             if(restore!=inTrash)return;
             ArrayList<Uri> uris=new ArrayList<>();Set<String> keys=new HashSet<>();
             for(Media m:targets){uris.add(m.uri);keys.add(m.key);}

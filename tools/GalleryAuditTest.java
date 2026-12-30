@@ -169,6 +169,38 @@ public class GalleryAuditTest {
         t.getView(1,line,a.grid);assertEquals(1f,box.getChildAt(0).getAlpha(),0f);assertEquals(View.VISIBLE,box.getVisibility());
         View date=t.getView(0,null,a.grid);assertSame(date,t.getView(0,date,a.grid));
     }
+    @Test public void otherWindowsCannotStartAnotherFileJobOrMoveDuringSave(){
+        assertTrue(Main.beginFileOp(false));
+        boolean second=Main.beginFileOp(false);
+        try{assertFalse(second);}
+        finally{if(second)Main.endFileOp();Main.endFileOp();}
+        assertFalse(Main.changingFiles);
+    }
+    @Test public void manualAnalysisCannotRaceAnActiveFileOperation(){
+        assertTrue(Main.beginFileOp(false));
+        try{assertFalse(Indexer.claim(false));}
+        finally{Indexer.release();Main.endFileOp();}
+        assertTrue(Indexer.claim(false));
+        try{assertFalse(Main.beginFileOp(false));}finally{Indexer.release();}
+    }
+    public static class IncompleteRows extends GalleryTest.GalleryProvider {
+        boolean nullAdded,multiple;
+        @Override public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
+            MatrixCursor c=new MatrixCursor(fields);
+            if(uri.getPathSegments().contains("images")&&nullAdded)c.addRow(new Object[]{null});
+            if(uri.getPathSegments().contains("file")&&multiple){
+                c.addRow(new Object[]{2000});c.addRow(new Object[]{1000});
+            }
+            return c;
+        }
+    }
+    @Test public void deletionRequiresUnambiguousResultsFromBothCollections(){
+        IncompleteRows p=Robolectric.setupContentProvider(IncompleteRows.class,"media");
+        Set<String> key=Collections.singleton(media(false).key);
+        p.nullAdded=true;assertTrue(Media.confirmDeleted(a,key).isEmpty());
+        p.nullAdded=false;p.multiple=true;assertTrue(Media.confirmDeleted(a,key).isEmpty());
+        p.multiple=false;assertEquals(key,Media.confirmDeleted(a,key));
+    }
     @Test public void autoIndexIsOptInAndSharesOneWriter(){
         android.app.job.JobScheduler jobs=a.getSystemService(android.app.job.JobScheduler.class);
         assertFalse(AutoIndexJob.enabled(a));assertNull(jobs.getPendingJob(AutoIndexJob.ID));

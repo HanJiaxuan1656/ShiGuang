@@ -314,7 +314,7 @@ final class Media {
             if(!MediaStore.AUTHORITY.equals(uri.getAuthority()))continue;
             try(Cursor c=context.getContentResolver().query(uri,new String[]{MediaStore.MediaColumns.DATE_ADDED},args,null)){
                 if(c==null)continue;
-                if(c.moveToFirst()&&!c.isNull(0)&&key.equals(uri+"#"+c.getLong(0)))continue;
+                if(!absentOrReplaced(c,uri,key))continue;
                 // 分类集合未命中时再查 MediaStore.Files，避免把仍在回收站中的项判为永久删除。
                 List<String> path=uri.getPathSegments();
                 if(path.size()!=4||!"media".equals(path.get(2)))continue;
@@ -326,11 +326,16 @@ final class Media {
                 fArgs.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_id=? AND media_type=?");
                 fArgs.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,new String[]{path.get(3),video?"3":"1"});
                 try(Cursor fc=context.getContentResolver().query(MediaStore.Files.getContentUri(volume),new String[]{MediaStore.MediaColumns.DATE_ADDED},fArgs,null)){
-                    if(fc!=null&&(!fc.moveToFirst()||!fc.isNull(0)&&!key.equals(uri+"#"+fc.getLong(0))))gone.add(key);
+                    if(fc!=null&&absentOrReplaced(fc,uri,key))gone.add(key);
                 }
             }catch(RuntimeException unavailable){/* Keep local data if the provider cannot be queried. */}
         }
         return gone;
+    }
+    // 单项查询若缺少添加时间或返回多行，无法证明原记录已删除，保留其收藏和索引。
+    private static boolean absentOrReplaced(Cursor c,Uri uri,String key){
+        if(!c.moveToFirst())return true;
+        return !c.isNull(0)&&!key.equals(uri+"#"+c.getLong(0))&&!c.moveToNext();
     }
     String remaining(long now){
         if(expires<=0)return "到期时间未知";

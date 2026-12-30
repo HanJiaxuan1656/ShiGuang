@@ -34,7 +34,7 @@ public class BatchDateTest {
         int delayed;
         // 789 仅指本次另存的新行，和原片使用不同文件；发布失败只能清理该行。
         final Uri copyUri=Uri.parse("content://media/external_primary/images/media/789");
-        boolean rejectPublication,pending,cleaned,damageCopy;
+        boolean rejectPublication,pending,cleaned,damageCopy,showLibrary,hideCopy,failPublishedQuery;
         Runnable onOriginalWrite;
         String copyMime,copyName;
         @Override public Uri insert(Uri uri,ContentValues values){
@@ -80,6 +80,17 @@ public class BatchDateTest {
         }
         @Override public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
             if(fields.length==7)return query(uri,fields,null,null,null);
+            if(showLibrary&&fields.length==13&&uri.getPathSegments().contains("images")){
+                if(copyUri.equals(uri)&&failPublishedQuery)throw new IllegalStateException("入库查询暂时不可用");
+                MatrixCursor rows=new MatrixCursor(fields);
+                for(Map.Entry<Long,File> entry:photos.entrySet()){
+                    long id=entry.getKey();File f=entry.getValue();
+                    if(id==789&&(pending||hideCopy)||uri.getPathSegments().size()==4&&ContentUris.parseId(uri)!=id)continue;
+                    rows.addRow(new Object[]{id,id==789?copyName:"IMG_"+(id-7)+".jpg","Camera","image/jpeg",
+                            f.length(),date,1000,f.lastModified()/1000,1200,1600,0,"external_primary","DCIM/Camera/"});
+                }
+                return rows;
+            }
             return super.query(uri,fields,args,signal);
         }
         @Override public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
@@ -316,6 +327,54 @@ public class BatchDateTest {
     }
     private File newCopy()throws Exception{
         File file=File.createTempFile("sg-still-",".tmp");files.add(file);provider.photos.put(789L,file);return file;
+    }
+    private Editor.Batch rebuild()throws Exception{
+        select(1);newCopy();provider.showLibrary=true;
+        Editor.Batch result=write(3,Collections.singletonMap("tags","已改"),false);
+        assertFalse(provider.pending);assertEquals("已改",readDisk(files.get(1)).getString("tags"));
+        assertTrue(result.errors.toString(),result.errors.isEmpty());
+        return result;
+    }
+    private void confirmRebuild(Editor.Batch result)throws Exception{
+        result.position=new Timeline.Position(0,0);result.finish();
+        assertEquals("移入回收站",ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).getText().toString());
+        choose(AlertDialog.BUTTON_POSITIVE);
+    }
+    @Test public void rebuildCanTrashOnlyTheOriginal()throws Exception{
+        confirmRebuild(rebuild());
+        assertNotNull(provider.trashRequest);assertEquals(1,provider.trashRequest.getItemCount());
+        assertEquals(items.get(0).uri,provider.trashRequest.getItemAt(0).getUri());
+    }
+    @Test public void missingCopyCancelsRebuildTrash()throws Exception{
+        Editor.Batch result=rebuild();provider.hideCopy=true;
+        confirmRebuild(result);assertNull(provider.trashRequest);
+    }
+    @Test public void sameSizeDamageAfterPublishingCancelsRebuildTrash()throws Exception{
+        Editor.Batch result=rebuild();File copy=files.get(1);long modified=copy.lastModified();
+        try(RandomAccessFile out=new RandomAccessFile(copy,"rw")){
+            long at=copy.length()-1;out.seek(at);int last=out.readUnsignedByte();out.seek(at);out.writeByte(last^1);
+        }
+        assertTrue(copy.setLastModified(modified));
+        confirmRebuild(result);assertNull(provider.trashRequest);
+    }
+    @Test public void changedOriginalWithSameSizeAndDateCancelsRebuildTrash()throws Exception{
+        Editor.Batch result=rebuild();File original=files.get(0);long modified=original.lastModified();
+        try(RandomAccessFile out=new RandomAccessFile(original,"rw")){
+            int first=out.readUnsignedByte();out.seek(0);out.writeByte(first^1);
+        }
+        assertTrue(original.setLastModified(modified));
+        confirmRebuild(result);assertNull(provider.trashRequest);
+    }
+    @Test public void laterLocalEditsCancelRebuildTrash()throws Exception{
+        Editor.Batch result=rebuild();Media current=Media.list(main).stream().filter(m->m.key.equals(items.get(0).key)).findFirst().get();
+        new EditHistory(main,"另一个窗口").local(current,new JSONObject().put("note","新备注"));
+        confirmRebuild(result);assertNull(provider.trashRequest);
+    }
+    @Test public void failedLookupAfterPublishingDoesNotInviteDuplicateSave()throws Exception{
+        provider.failPublishedQuery=true;Editor.Batch result=rebuild();
+        assertTrue(result.trashCandidates.isEmpty());assertEquals(1,result.unconfirmed);
+        assertTrue(result.warnings.toString().contains("保留原件"));
+        assertEquals(1,EditHistory.groups(main).size());
     }
     private void disguised(String base64,PhotoFormat format)throws Exception{
         select(1);replace(0,Base64.getDecoder().decode(base64));File original=files.get(0),copy=newCopy();

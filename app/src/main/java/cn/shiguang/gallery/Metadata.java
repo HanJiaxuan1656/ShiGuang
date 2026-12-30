@@ -449,9 +449,28 @@ final class Metadata {
         return duplicate(c,m,file,folder,newName,null);
     }
     static Uri duplicate(Context c,Media m,File file,String folder,String newName,String expected)throws Exception{
-        return duplicateAt(c,m,file,"DCIM/"+folder+"/",newName,expected,null);
+        return duplicateAt(c,m,file,"DCIM/"+folder+"/",newName,expected,null,null);
     }
-    static Uri duplicateAt(Context c,Media m,File file,String relativePath,String newName,String expected,Long dateTaken)throws Exception{
+    // 另存和确认回收之间，用户可能切换到其他图库。用写入时的内容核对两份文件。
+    static final class Replacement {
+        final Media original;
+        Media copy;
+        private String originalHash,copyHash;
+        private long copyBytes;
+        Replacement(Media original){this.original=original;}
+        void verifyCopy(Context c)throws Exception{
+            if(copy==null||copy.size!=copyBytes||!copyHash.equals(hash(copy.open(c,true),copyBytes)))
+                throw new IOException("新副本已变化，已保留原件");
+        }
+        void verifyBeforeTrash(Context c)throws Exception{
+            verifyCopy(c);
+            if(!originalHash.equals(hash(original.open(c,true),original.size)))
+                throw new IOException("原件内容已变化，已取消回收");
+            Store.get(c).checkedSnapshot(original);
+            Store.get(c).checkedSnapshot(copy);
+        }
+    }
+    private static Uri duplicateAt(Context c,Media m,File file,String relativePath,String newName,String expected,Long dateTaken,Replacement replacement)throws Exception{
         ContentResolver resolver=c.getContentResolver();ContentValues v=new ContentValues();
         String mime=m.mime;
         if(!m.video){
@@ -482,6 +501,7 @@ final class Metadata {
             InputStream saved=resolver.openInputStream(dst);
             if(saved==null||!source.equals(hash(saved)))throw new IOException(expected==null?
                     "副本回读校验失败，未发布到系统图库":"恢复副本校验失败，临时原件已保留");
+            if(replacement!=null){replacement.copyHash=source;replacement.copyBytes=file.length();}
             v.clear();v.put("is_pending",0);
             // 写完流不等于副本已发布。更新 0 行也不会抛异常，不能把它计为成功。
             if(resolver.update(dst,v,null,null)!=1)throw new IOException("副本未能发布到系统图库");
@@ -529,9 +549,9 @@ final class Metadata {
         return edit(c,m,q,asCopy,dates,Collections.emptySet());
     }
     static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates,Set<String> changed)throws Exception{
-        return edit(c,m,q,asCopy,dates,changed,false);
+        return edit(c,m,q,asCopy,dates,changed,null);
     }
-    static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates,Set<String> changed,boolean preserveFolder)throws Exception{
+    static Uri edit(Context c,Media m,JSONObject q,boolean asCopy,DateWrite dates,Set<String> changed,Replacement replacement)throws Exception{
         if(q.optBoolean("local")||q.has("overrides"))throw new IOException("请重新读取原件后再保存");
         if(!asCopy&&android.os.Build.VERSION.SDK_INT<30)throw new IOException("Android 10 请使用另存新图");
         if(!m.writable())throw new IOException("暂不支持此格式");
@@ -542,7 +562,11 @@ final class Metadata {
         boolean incomplete=false;
         try{
             tmp=File.createTempFile("stage-", ".tmp",dir);
-            try(InputStream s=m.open(c,true);FileOutputStream out=new FileOutputStream(source)){copy(s,out);out.getFD().sync();}
+            MessageDigest digest=replacement==null?null:MessageDigest.getInstance("SHA-256");
+            try(InputStream s=m.open(c,true);FileOutputStream out=new FileOutputStream(source)){
+                copy(digest==null?s:new DigestInputStream(s,digest),out);out.getFD().sync();
+            }
+            if(replacement!=null)replacement.originalHash=Base64.encodeToString(digest.digest(),Base64.NO_WRAP);
             if(source.length()!=m.size){
                 if(dates!=DateWrite.ONLY||!m.matchesCompletedPhoto(c,source.length()))
                     throw new IOException("文件仍在变化或原件已更换，请刷新后重试");
@@ -556,9 +580,9 @@ final class Metadata {
             prepare(source,tmp,m,q,dates);
             if(asCopy){
                 requireSource(c,m,source.length());
-                String relativePath=preserveFolder?safeRelativePath(m):"DCIM/拾光/";
+                String relativePath=replacement!=null?safeRelativePath(m):"DCIM/拾光/";
                 Long dateTaken=q.has("date")?q.getLong("date"):null;
-                return duplicateAt(c,m,tmp,relativePath,"SG_"+m.name,null,dateTaken);
+                return duplicateAt(c,m,tmp,relativePath,"SG_"+m.name,null,dateTaken,replacement);
             }
             String savedHash=hash(new FileInputStream(tmp)),originalHash=hash(new FileInputStream(source));
             if(!originalHash.equals(hash(m.open(c,true))))throw new IOException("文件正在被其他应用修改");

@@ -154,26 +154,15 @@ final class Tags {
         });s.open();
 
     }
-    private void migrateStyle(String src,String dst){
+    // 原标签仍可能被未选中的照片、回收站、另存的原件或撤销记录使用。
+    static void copyStyle(Main a,String src,String dst){
         if(src==null||dst==null||src.equals(dst))return;
         android.content.SharedPreferences.Editor pe=a.p.edit();
-        boolean changed=false;
-        if(a.p.contains("tagGroup:"+src)){
-            if(!a.p.contains("tagGroup:"+dst))pe.putString("tagGroup:"+dst,a.p.getString("tagGroup:"+src,"未分组"));
-            pe.remove("tagGroup:"+src);changed=true;
-        }
-        if(a.p.contains("tagColor:"+src)){
-            if(!a.p.contains("tagColor:"+dst))pe.putInt("tagColor:"+dst,a.p.getInt("tagColor:"+src,0));
-            pe.remove("tagColor:"+src);changed=true;
-        }
-        String recent=a.p.getString("tagRecent","");
-        if(!recent.isEmpty()){
-            List<String> list=new ArrayList<>(split(recent));
-            boolean replaced=false;
-            for(int i=0;i<list.size();i++)if(list.get(i).equals(src)){list.set(i,dst);replaced=true;}
-            if(replaced){pe.putString("tagRecent",join(new LinkedHashSet<>(list)));changed=true;}
-        }
-        if(changed)pe.apply();
+        if(a.p.contains("tagGroup:"+src)&&!a.p.contains("tagGroup:"+dst))
+            pe.putString("tagGroup:"+dst,a.p.getString("tagGroup:"+src,"未分组"));
+        if(a.p.contains("tagColor:"+src)&&!a.p.contains("tagColor:"+dst))
+            pe.putInt("tagColor:"+dst,a.p.getInt("tagColor:"+src,0));
+        pe.apply();
     }
     void preview(Ui.Sheet sheet,Map<Media,String> plan,int save,String remember){
         preview(sheet,plan,save,remember,null,null);
@@ -193,10 +182,8 @@ final class Tags {
             .setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
                 if(save!=2&&!a.original()){a.toast("授权后请重新点击确认保存");return;}
                 Editor editor=new Editor(a,eligible);editor.s=sheet;editor.save=save;editor.plannedTags=plan;editor.previousTags=before;editor.rememberTags=remember;
-                Runnable run=()->{
-                    if(renameFrom!=null)migrateStyle(renameFrom,renameTo);
-                    editor.new Batch(eligible,Collections.emptyMap(),false,false).start();
-                };
+                editor.renameFrom=renameFrom;editor.renameTo=renameTo;
+                Runnable run=editor.new Batch(eligible,Collections.emptyMap(),false,false)::start;
                 if(save==0)a.authorize(eligible,run);else run.run();
             }).show();
     }
