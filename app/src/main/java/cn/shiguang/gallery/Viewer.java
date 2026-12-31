@@ -16,52 +16,36 @@ final class Viewer {
     Media m;
     VideoView video;
     MediaController controls;
-    volatile File temp;
-    private final Object tempLock=new Object();
-    private int tempUsers;
-    private boolean tempDeletePending;
-    File useTemp(){
-        synchronized(tempLock){
-            if(temp==null||!temp.isFile())return null;
-            tempUsers++;return temp;
-        }
+    private File temp;
+    // 切图时立即解绑旧视频；仍在解码的任务只持有自己的文件，最后一个读者负责清理。
+    private final Map<File,Integer> tempUsers=new HashMap<>();
+    synchronized File useTemp(int token){
+        if(token!=serial||temp==null||!temp.isFile())return null;
+        tempUsers.merge(temp,1,Integer::sum);return temp;
     }
-    void setTemp(File file){
-        File stale=null;
-        synchronized(tempLock){
-            if(temp!=null&&temp!=file){
-                if(tempUsers>0)tempDeletePending=true;
-                else stale=temp;
-            }
-            temp=file;tempDeletePending=false;
-        }
-        if(stale!=null)stale.delete();
+    synchronized void setTemp(int token,File file){
+        if(token!=serial){file.delete();return;}
+        replaceTemp(file);
     }
-    void releaseTemp(File file){
-        File stale=null;
-        synchronized(tempLock){
-            if(tempUsers>0)tempUsers--;
-            if(tempUsers==0&&tempDeletePending&&temp!=null){stale=temp;temp=null;tempDeletePending=false;}
-            else if(tempUsers==0&&file!=null&&file!=temp)stale=file;
-        }
-        if(stale!=null)stale.delete();
+    private void replaceTemp(File file){
+        if(temp!=null&&!temp.equals(file)&&!tempUsers.containsKey(temp))temp.delete();
+        temp=file;
+    }
+    synchronized void releaseTemp(File file){
+        Integer users=tempUsers.get(file);
+        if(users==null)return;
+        if(users>1){tempUsers.put(file,users-1);return;}
+        tempUsers.remove(file);
+        if(!file.equals(temp))file.delete();
     }
     FrameLayout stage;
     LinearLayout dock,top;
     boolean visible=true;
-    int serial;
+    volatile int serial;
     Viewer(Main a){this.a=a;}
     void stop(){
-        serial++;
+        synchronized(this){serial++;replaceTemp(null);}
         stopVideo();
-        File stale=null;
-        synchronized(tempLock){
-            if(temp!=null){
-                if(tempUsers>0)tempDeletePending=true;
-                else{stale=temp;temp=null;tempDeletePending=false;}
-            }
-        }
-        if(stale!=null)stale.delete();
     }
     // Keep the search field, adapter, hit offsets and scroll position while viewing a result.
     int retained;
@@ -141,11 +125,16 @@ final class Viewer {
                 mp.setLooping(a.p.getBoolean("motionLoop",false));
                 if(a.p.getBoolean("motionMute",false))mp.setVolume(0,0);
             }
-            if(offset>0)mp.seekTo(offset);mp.start();
+            if(offset>0)mp.seekTo(offset);
         });
         video.setOnCompletionListener(mp->{if(video==playing&&m.motion())stopVideo();});
         video.setOnErrorListener((mp,x,y)->{a.toast("此片段暂不支持播放");if(video==playing)stopVideo();return true;});
-        video.setVideoURI(u);
+        // 交给 VideoView 记录目标播放状态，准备期间打开编辑器或退到后台也能暂停。
+        playing.setVideoURI(u);playing.start();
+    }
+    private void pauseVideo(){
+        if(controls!=null)controls.hide();
+        if(video!=null)video.pause();
     }
     TextView stopPlayback;
     void stopVideo(){
@@ -156,14 +145,11 @@ final class Viewer {
         if(stopPlayback!=null){stage.removeView(stopPlayback);stopPlayback=null;}
     }
     void motion(Media source,int token){
-        if(video!=null)return;
-        a.work("读取动态片段…",()->{
-            File current=useTemp();
-            if(current!=null){releaseTemp(current);return;}
-            setTemp(MotionTools.extract(a,source));
-        },()->{
-            File current=temp;
-            if(token==serial&&current!=null&&current.isFile())play(Uri.fromFile(current),0);
+        if(video!=null||token!=serial||source!=m)return;
+        MotionTools tools=new MotionTools(this);
+        a.work("读取动态片段…",()->releaseTemp(tools.ensure()),()->{
+            File current=useTemp(token);
+            if(current!=null)try{play(Uri.fromFile(current),0);}finally{releaseTemp(current);}
         });
     }
     void gestures(FrameLayout host,ImageView img){
@@ -220,7 +206,7 @@ final class Viewer {
         LinearLayout r=a.row();dock.addView(r);int white=Color.WHITE;
         List<Media> one=Collections.singletonList(m);
         r.addView(a.action("share","分享",white,()->a.share(one)),a.weight());
-        r.addView(a.action("edit","编辑信息",white,()->new Editor(a,one).open()),a.weight());
+        r.addView(a.action("edit","编辑信息",white,()->{pauseVideo();new Editor(a,one).open();}),a.weight());
         r.addView(a.action(a.fav(m)?"heart":"favorite","收藏",a.fav(m)?0xffff866a:white,()->{
             a.p.edit().putBoolean("fav:"+m.key,!a.fav(m)).apply();favoritesChanged=true;actions();
         }),a.weight());
@@ -240,7 +226,7 @@ final class Viewer {
             s.option("select","提取文字与识码","识别文字、二维码或条形码",()->new ReadText(a).open(Collections.singletonList(m),a.lastSearch==null?"":a.lastSearch.highlight()));
         }
         if(m.motion())s.option("play","动态照片","逐帧选图、提取视频、循环与分享",()->{stopVideo();new MotionTools(this).open();});
-        s.option("select","管理标签","追加、删除或合并",()->new Tags(a).edit(Collections.singletonList(m)));
+        s.option("select","管理标签","追加、删除或合并",()->{pauseVideo();new Tags(a).edit(Collections.singletonList(m));});
         s.option("albums","加入相册","选择或新建虚拟相册",()->new CollectionsPage(a).add(Collections.singletonList(m)));
         s.option("edit","重命名","仅修改文件名",()->a.rename(Collections.singletonList(m)));
         s.option("search","查找相似画面","使用本机画面索引",()->{
@@ -274,7 +260,7 @@ final class Viewer {
         for(int i=0;i<keys.length;i++)if(!m.str(keys[i]).isEmpty())s.box.addView(a.body(labels[i]+"    "+m.str(keys[i])));
         if(m.meta.optBoolean("local"))s.box.addView(a.body("部分信息仅保存在拾光内，未写入原件"));
         if(!m.str("gps").isEmpty()||!m.place().isEmpty())s.option("pin","外部地图查看","主动打开时向地图应用传递地点",()->new CollectionsPage(a).map(m));
-        s.confirm("编辑信息",()->{s.d.dismiss();new Editor(a,Collections.singletonList(m)).open();});s.open();
+        s.confirm("编辑信息",()->{s.d.dismiss();pauseVideo();new Editor(a,Collections.singletonList(m)).open();});s.open();
     }
     void resync(Media item){
         long[] time={0};

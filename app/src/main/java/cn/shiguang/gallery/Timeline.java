@@ -27,17 +27,15 @@ final class Timeline {
         return Instant.ofEpochMilli(item.date()).atZone(zone).toLocalDate();
     }
 
-    // 日期改变后，原照片可能移动几百行。用未编辑的邻居和屏幕偏移恢复浏览位置，
-    // 而不是追踪这张照片。如果整屏都被编辑，退回原来的行号。
+    // 改日期、删除或恢复后，按仍留在列表里的邻居和屏幕偏移恢复位置。
+    // 若整屏都被移走，退回原来的行号。
     static final class Position {
         final int row,offset;
         String key;
         int distance;
         boolean header;
         Position(int row,int offset){this.row=row;this.offset=offset;}
-        void capture(List<int[]> rows,List<Media> shown,Collection<Media> moving,int visible){
-            Set<String> skip=new HashSet<>();
-            for(Media m:moving)skip.add(m.key);
+        void capture(List<int[]> rows,List<Media> shown,Set<String> skip,int visible){
             for(int r=row;r<Math.min(rows.size(),row+visible);r++){
                 int[] range=rows.get(r);
                 for(int i=range[0];i<range[1];i++){

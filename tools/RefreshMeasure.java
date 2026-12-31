@@ -30,6 +30,10 @@ public class RefreshMeasure {
                 return c;
             }
             if(fields.length==2){
+                String selection=args.getString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,"");
+                if(!selection.startsWith("_id IN (")){
+                    individualReads++;return super.query(uri,fields,args,signal);
+                }
                 batches++;if(failBatch)throw new SecurityException();
                 MatrixCursor c=new MatrixCursor(fields);
                 assertEquals(MediaStore.MATCH_INCLUDE,args.getInt(MediaStore.QUERY_ARG_MATCH_PENDING));
@@ -37,8 +41,7 @@ public class RefreshMeasure {
                     if(present.contains(id))c.addRow(new Object[]{Long.parseLong(id),1000});
                 return c;
             }
-            if(fields.length==1&&MediaStore.MediaColumns.DATE_ADDED.equals(fields[0]))individualReads++;
-            else if(args.containsKey(MediaStore.QUERY_ARG_MATCH_TRASHED))trashReads++;
+            if(args.containsKey(MediaStore.QUERY_ARG_MATCH_TRASHED))trashReads++;
             return super.query(uri,fields,args,signal);
         }
     }
@@ -56,6 +59,7 @@ public class RefreshMeasure {
             p.singleUnavailable=true;List<Media> reconciled=Media.refresh(a,after,uri);
             assertEquals(2,p.reads);assertEquals(1,reconciled.size());assertEquals(1,before.size());
         }finally{
+            if(a.foreground)a.onPause();
             for(ExecutorService pool:Arrays.asList(a.io,a.scan,a.thumbs,a.searchThread)){pool.shutdown();pool.awaitTermination(10,TimeUnit.SECONDS);}
             if(Media.Store.instance!=null){Media.Store.instance.close();Media.Store.instance=null;}
         }
@@ -100,6 +104,7 @@ public class RefreshMeasure {
             p.individualReads=0;p.trashReads=0;a.trashIndex.libraryChanged(after);
             System.out.println("Next unchanged refresh: trashCollectionQueries="+p.trashReads+", individualRecordQueries="+p.individualReads);
         }finally{
+            if(a.foreground)a.onPause();
             for(ExecutorService pool:Arrays.asList(a.io,a.scan,a.thumbs,a.searchThread)){pool.shutdown();pool.awaitTermination(10,TimeUnit.SECONDS);}
             if(Media.Store.instance!=null){Media.Store.instance.close();Media.Store.instance=null;}
         }

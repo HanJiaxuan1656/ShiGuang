@@ -169,6 +169,12 @@ public class Indexer extends Service {
         Media.Store db=Media.Store.get(ctx);db.newSession();
         try{analyze(ctx,db,enabled,reporter);}finally{db.endSession();}
     }
+    private static int failureCount(String record,Media item){
+        if(record==null||!record.startsWith(item.stamp()+"|"))return 0;
+        try{return Math.max(0,Integer.parseInt(record.substring(record.lastIndexOf('|')+1)));}
+        catch(NumberFormatException invalid){return 0;}
+    }
+    static void clearFailures(Context ctx){ctx.getSharedPreferences("index_fails",0).edit().clear().apply();}
     private static void analyze(Context ctx,Media.Store db,boolean[] enabled,Reporter reporter)throws Exception{
         PowerManager power=ctx.getSystemService(PowerManager.class);
         // 索引只需要系统清单和版本，不反序列化标签、备注或 EXIF。先处理较新的文件。
@@ -182,24 +188,30 @@ public class Indexer extends Service {
         int errors=0;
         for(int k=0;k<KINDS.length&&!stop;k++){
             if(!enabled[k]||progress.pending.get(k).isEmpty())continue;
+            List<Media> queue=progress.pending.get(k);
+            // 先做新文件和失败次数少的项目。连续坏图触发通道暂停时，下次仍能轮到其他照片。
+            Map<Media,Integer> retries=new HashMap<>();
+            for(Media m:queue){
+                if(stop)break;
+                String channel=k==0&&progress.extraOnly.contains(m.key)?"visualFull":KINDS[k];
+                int count=failureCount(fails.getString(channel+":"+m.key,null),m);
+                if(count>0)retries.put(m,count);
+            }
+            if(stop)break;
+            if(!retries.isEmpty())queue.sort(Comparator.comparingInt(m->retries.getOrDefault(m,0)));
             int consecutive=0;
             stage=k;status="正在分析 · "+LABELS[k];reporter.show(progress);
             try(Engine engine=new Engine(ctx);Speech voice=new Speech()){
-                for(Media m:progress.pending.get(k)){
+                for(Media m:queue){
                     if(stop)break;
                     if(db.removed(m))continue;
                     boolean extra=k==0&&progress.extraOnly.contains(m.key);
                     String kind=extra?"visualFull":KINDS[k];
                     boolean both=k==0&&!extra&&m.needsFullFrame();
                     String failKey=kind+":"+m.key;
-                    String failRecord=fails.getString(failKey,null);
-                    int failCount=0;
-                    if(failRecord!=null){
-                        int sep=failRecord.lastIndexOf('|');
-                        if(sep>0&&m.stamp().equals(failRecord.substring(0,sep)))try{failCount=Integer.parseInt(failRecord.substring(sep+1));}catch(NumberFormatException ignored){}
-                    }
-                    // 同一文件同一版本连续失败满 3 次后暂缓跳过，避免坏图永久饿死后续老照片和其他通道。
-                    if(failCount>=3){errors++;continue;}
+                    int failCount=retries.getOrDefault(m,0);
+                    // 仅自动补建暂缓反复失败的版本，手动点“继续”必须允许重试。
+                    if(automatic&&failCount>=3){errors++;continue;}
                     if(extra)status="正在补充完整画面";
                     if(power.getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE){status="温度较高，已暂停";return;}
                     if((automatic||p.getBoolean("charge",false))&&!ctx.getSystemService(BatteryManager.class).isCharging()){status="连接充电器后请继续分析";return;}
@@ -238,7 +250,7 @@ public class Indexer extends Service {
                         }
                         if(!stop&&!db.removed(m)){
                             db.mark(m,kind);if(both)db.mark(m,"visualFull");
-                            if(failRecord!=null)fails.edit().remove(failKey).apply();
+                            if(fails.contains(failKey))fails.edit().remove(failKey).apply();
                             if(extra)progress.finishExtra(m,true);else progress.finish(k,true);
                             reporter.show(progress);consecutive=0;
                         }

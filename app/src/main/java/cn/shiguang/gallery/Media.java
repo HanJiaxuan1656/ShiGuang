@@ -262,15 +262,9 @@ final class Media {
                 args.putInt(MediaStore.QUERY_ARG_MATCH_PENDING,MediaStore.MATCH_INCLUDE);
                 args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_id IN ("+placeholders(ids.length)+")");
                 args.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,ids);
-                Set<String> absent=null;
+                Set<String> absent=new HashSet<>(batch);
                 try(Cursor c=queryCompat(context.getContentResolver(),collection,new String[]{"_id","date_added"},args)){
-                    if(c==null)continue;
-                    absent=new HashSet<>(batch);boolean valid=true;
-                    while(c.moveToNext()){
-                        if(c.isNull(0)||c.isNull(1)){valid=false;break;}
-                        absent.remove(ContentUris.withAppendedId(collection,c.getLong(0))+"#"+c.getLong(1));
-                    }
-                    if(!valid)continue;
+                    if(!excludePresent(c,collection,ids,absent))continue;
                 }catch(RuntimeException unavailable){continue;}
                 if(absent.isEmpty())continue;
                 if(Build.VERSION.SDK_INT>=30){
@@ -285,19 +279,23 @@ final class Media {
                     fSelArgs[missIds.length]=video?"3":"1";
                     fArgs.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,fSelArgs);
                     try(Cursor fc=context.getContentResolver().query(MediaStore.Files.getContentUri(volume),new String[]{"_id","date_added"},fArgs,null)){
-                        if(fc==null)continue;
-                        boolean valid=true;
-                        while(fc.moveToNext()){
-                            if(fc.isNull(0)||fc.isNull(1)){valid=false;break;}
-                            absent.remove(ContentUris.withAppendedId(collection,fc.getLong(0))+"#"+fc.getLong(1));
-                        }
-                        if(!valid)continue;
+                        if(!excludePresent(fc,collection,missIds,absent))continue;
                     }catch(RuntimeException unavailable){continue;}
                 }
                 gone.addAll(absent);
             }
         }
         return gone;
+    }
+    // 同一卷内每个 ID 只能出现一次。若提供程序忽略过滤条件或返回重复行，整批留到下次复核。
+    private static boolean excludePresent(Cursor rows,Uri collection,String[] ids,Set<String> absent){
+        if(rows==null)return false;
+        Set<String> expected=new HashSet<>(Arrays.asList(ids));
+        while(rows.moveToNext()){
+            if(rows.isNull(0)||rows.isNull(1)||!expected.remove(rows.getString(0)))return false;
+            absent.remove(ContentUris.withAppendedId(collection,rows.getLong(0))+"#"+rows.getLong(1));
+        }
+        return true;
     }
     static String placeholders(int count){return String.join(",",Collections.nCopies(count,"?"));}
     /** A system approval can still leave individual items in the trash. Include restored items too. */
@@ -312,7 +310,8 @@ final class Media {
             if(cut<=0)continue;
             Uri uri=Uri.parse(key.substring(0,cut));
             if(!MediaStore.AUTHORITY.equals(uri.getAuthority()))continue;
-            try(Cursor c=context.getContentResolver().query(uri,new String[]{MediaStore.MediaColumns.DATE_ADDED},args,null)){
+            String[] fields={"_id","date_added"};
+            try(Cursor c=context.getContentResolver().query(uri,fields,args,null)){
                 if(c==null)continue;
                 if(!absentOrReplaced(c,uri,key))continue;
                 // 分类集合未命中时再查 MediaStore.Files，避免把仍在回收站中的项判为永久删除。
@@ -325,7 +324,7 @@ final class Media {
                 fArgs.putInt(MediaStore.QUERY_ARG_MATCH_PENDING,MediaStore.MATCH_INCLUDE);
                 fArgs.putString(ContentResolver.QUERY_ARG_SQL_SELECTION,"_id=? AND media_type=?");
                 fArgs.putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,new String[]{path.get(3),video?"3":"1"});
-                try(Cursor fc=context.getContentResolver().query(MediaStore.Files.getContentUri(volume),new String[]{MediaStore.MediaColumns.DATE_ADDED},fArgs,null)){
+                try(Cursor fc=context.getContentResolver().query(MediaStore.Files.getContentUri(volume),fields,fArgs,null)){
                     if(fc!=null&&absentOrReplaced(fc,uri,key))gone.add(key);
                 }
             }catch(RuntimeException unavailable){/* Keep local data if the provider cannot be queried. */}
@@ -335,7 +334,8 @@ final class Media {
     // 单项查询若缺少添加时间或返回多行，无法证明原记录已删除，保留其收藏和索引。
     private static boolean absentOrReplaced(Cursor c,Uri uri,String key){
         if(!c.moveToFirst())return true;
-        return !c.isNull(0)&&!key.equals(uri+"#"+c.getLong(0))&&!c.moveToNext();
+        return !c.isNull(0)&&!c.isNull(1)&&c.getLong(0)==ContentUris.parseId(uri)
+                &&!key.equals(uri+"#"+c.getLong(1))&&!c.moveToNext();
     }
     String remaining(long now){
         if(expires<=0)return "到期时间未知";
@@ -366,7 +366,7 @@ final class Media {
         for(int delay:new int[]{0,150,350,650}){
             if(delay>0)Thread.sleep(delay);
             try(Cursor c=ctx.getContentResolver().query(uri,fields,null,null,null)){
-                if(c==null||!c.moveToFirst()||c.isNull(1)||c.getLong(0)!=ContentUris.parseId(uri)
+                if(c==null||c.getCount()!=1||!c.moveToFirst()||c.isNull(0)||c.isNull(1)||c.getLong(0)!=ContentUris.parseId(uri)
                         ||!key.equals(uri+"#"+c.getLong(1))||!name.equals(c.getString(2))
                         ||!mime.equals(c.getString(3))||supportsTrash&&(c.isNull(6)||c.getInt(6)!=0))return false;
                 if(!c.isNull(5)&&c.getInt(5)==0&&(bytes<0||!c.isNull(4)&&c.getLong(4)==bytes))return true;
@@ -382,8 +382,16 @@ final class Media {
     }
     static final class Store extends SQLiteOpenHelper {
         static Store instance;
+        // 本机编辑不会触发 MediaStore 通知。供其他窗口判断是否还能复用原来的元数据快照。
+        private volatile long editRevision;
+        long editRevision(){return editRevision;}
+        synchronized void edited(){editRevision++;}
         static synchronized Store get(Context c){if(instance==null)instance=new Store(c.getApplicationContext());return instance;}
-        Store(Context c){super(c,"gallery.sqlite",null,7);setWriteAheadLoggingEnabled(true);}
+        private final Context context;
+        Store(Context c){super(c,"gallery.sqlite",null,7);context=c.getApplicationContext();setWriteAheadLoggingEnabled(true);}
+        private boolean locationAllowed(){
+            return context.checkSelfPermission(android.Manifest.permission.ACCESS_MEDIA_LOCATION)==android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
         public void onCreate(SQLiteDatabase d){
             d.execSQL("CREATE TABLE info (k TEXT PRIMARY KEY, v TEXT)");
             d.execSQL("CREATE TABLE features (k TEXT,kind TEXT,ms INTEGER,v BLOB,words TEXT, PRIMARY KEY(k,kind,ms))");
@@ -451,7 +459,7 @@ final class Media {
             }
             // 旧版本机快照在加载时修正过日期和 stamp，核对修正后的内容，SQL 仍比较磁盘原文。
             if(!raw.equals(before.toString())){
-                JSONObject current=cached(m,raw);
+                JSONObject current=cached(m,raw,locationAllowed());
                 if(!EditHistory.same(current,before)){
                     if(m.meta==before)m.meta=current;
                     return false;
@@ -461,12 +469,15 @@ final class Media {
             if(m.meta!=before)return false;
             m.meta=scan;return true;
         }
-        private static JSONObject cached(Media m,String raw){
+        private static JSONObject cached(Media m,String raw,boolean location){
             JSONObject cached=json(raw);
             if(cached.optBoolean("local")&&!cached.has("overrides")){
                 // 升级仅修正旧版将添加时间写入快照的问题，不改原件。
                 if(m.inferredDate&&cached.optLong("date")==m.time)cached.remove("date");
                 cached.remove("stamp");
+            }
+            if(!location&&cached.has("gps")&&!Metadata.localChanges(m,cached).has("gps")){
+                cached.remove("gps");cached.remove("stamp");
             }
             return cached;
         }
@@ -476,7 +487,7 @@ final class Media {
         synchronized JSONObject checkedSnapshot(Media m){
             try(Cursor c=getReadableDatabase().rawQuery("SELECT v FROM info WHERE k=?",new String[]{m.key})){
                 if(c.moveToFirst()){
-                    JSONObject saved=cached(m,c.getString(0));
+                    JSONObject saved=cached(m,c.getString(0),locationAllowed());
                     if(EditHistory.same(Metadata.localChanges(m,saved),Metadata.localChanges(m)))return saved;
                 }else if(!m.meta.has("overrides"))return m.meta; // 首次编辑，尚无缓存行。
             }
@@ -486,9 +497,10 @@ final class Media {
             // 原件回读和本机写入之间也可能出现新编辑；与其他写入共用 Store 锁，不跨文件 I/O 持锁。
             checkedSnapshot(m);
             getWritableDatabase().execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,next.toString()});
-            m.meta=next;
+            m.meta=next;edited();
         }
         void hydrate(List<Media> changed){
+            boolean location=locationAllowed();
             for(int start=0;start<changed.size();start+=400){
                 Map<String,Media> target=new HashMap<>();
                 for(Media m:changed.subList(start,Math.min(start+400,changed.size())))target.put(m.key,m);
@@ -496,7 +508,7 @@ final class Media {
                 String sql="SELECT k,v FROM info WHERE k IN ("+placeholders(target.size())+")";
                 try(Cursor c=getReadableDatabase().rawQuery(sql,target.keySet().toArray(new String[0]))){
                     while(c.moveToNext()){
-                        Media m=target.get(c.getString(0));m.meta=cached(m,c.getString(1));
+                        Media m=target.get(c.getString(0));m.meta=cached(m,c.getString(1),location);
                     }
                 }
             }
@@ -648,6 +660,7 @@ final class Media {
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}
             hidden.removeAll(keys);queued.removeAll(keys);if(indexed!=null)indexed.removeAll(keys);
+            if(permanent)edited();
         }
     }
 }

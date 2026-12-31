@@ -57,7 +57,7 @@ final class Tags {
         s.option("edit","批量重命名、合并或删除","按标签筛选，保存前逐项预览",()->editGlobal(2,""));
         Map<String,List<String>> groups=new TreeMap<>();
         for(String t:count.keySet())groups.computeIfAbsent(a.p.getString("tagGroup:"+t,"未分组"),k->new ArrayList<>()).add(t);
-        if(count.isEmpty())s.box.addView(a.body("打开照片或多选文件后，选择「管理标签」即可追加。"));
+        if(count.isEmpty())s.box.addView(a.body("打开照片、视频或多选文件后，选择「管理标签」即可追加。"));
         for(String group:groups.keySet()){
             a.section(s.box,group);
             List<String> tags=groups.get(group);tags.sort((x,y)->count.get(y)-count.get(x));
@@ -88,11 +88,15 @@ final class Tags {
              .putInt("tagColor:"+tag,shades[spinner.getSelectedItemPosition()]).apply();s.d.dismiss();center();
         });s.open();
     }
+    private boolean tagsKnown(Media m,boolean originals){
+        // 本机标签是整栏覆盖（包括主动清空）。没有覆盖值时，不能把原件读取失败当成空标签。
+        return m.str("stamp").equals(Metadata.stamp(m,originals))||m.video&&Metadata.localChanges(m).has("tags");
+    }
     void editGlobal(int start,String preset){
         List<Media> items=new ArrayList<>(a.library);
         new Editor(a,items).prepare(()->{
             boolean originals=a.has("ACCESS_MEDIA_LOCATION");
-            items.removeIf(m->!m.str("stamp").equals(Metadata.stamp(m,originals)));
+            items.removeIf(m->!tagsKnown(m,originals));
             if(items.isEmpty()){a.toast("无法读取原标签，请刷新后重试");return;}
             if(items.size()!=a.library.size())a.toast("已跳过 "+(a.library.size()-items.size())+" 项未读到原标签的文件");
             edit(items,start,preset,true);
@@ -101,10 +105,9 @@ final class Tags {
     void edit(List<Media> list){
         List<Media> items=new ArrayList<>(list);
         new Editor(a,items).prepare(()->{
-            // 追加或删除必须基于完整的旧值，否则误把读取失败当作“无标签”会覆盖已有标签。
             boolean originals=a.has("ACCESS_MEDIA_LOCATION");
-            items.removeIf(m->!m.str("stamp").equals(Metadata.stamp(m,originals)));
-            if(items.isEmpty()){a.toast("无法读取原标签，请刷新后重试");return;}
+            items.removeIf(m->!tagsKnown(m,originals));
+            if(items.isEmpty()){a.toast("无法读取原标签，可在「编辑信息」中手动设置本机标签");return;}
             if(items.size()!=list.size())a.toast("已跳过 "+(list.size()-items.size())+" 项未读到原标签的文件");
             edit(items,0,"",false);
         });
@@ -123,7 +126,7 @@ final class Tags {
                 old.setVisibility(mode==0||mode==3?8:0);value.setVisibility(mode==1?8:0);
             }
         });type.setSelection(start-(global?1:0));
-        s.box.addView(a.body("替换或合并时，只修改含任一旧标签的项目。统一设置会替换每张照片的全部标签。"));
+        s.box.addView(a.body("替换或合并时，只修改含任一旧标签的项目。统一设置会替换每项的全部标签。"));
         Spinner method=new Spinner(a);method.setAdapter(a.spinnerAdapter(Editor.METHODS));
         method.setSelection(2);s.box.addView(method);
         s.confirm("预览修改",()->{

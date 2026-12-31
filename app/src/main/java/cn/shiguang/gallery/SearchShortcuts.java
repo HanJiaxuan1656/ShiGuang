@@ -11,6 +11,7 @@ final class SearchShortcuts {
     static final String[] examples={"去年拍的照片，不要截图","北京或者洛阳拍的照片","晚上八点以后拍的照片","周末拍摄的照片","横屏拍摄的视频","超过十分钟的视频","大于100MB的照片","没有添加标签的照片","评分四星以上的照片","还没有分析过的照片","最近7天保存的截图"};
     List<String> history(){
         List<String> values=new ArrayList<>();
+        if(!a.p.getBoolean("historyOn",false))return values;
         try{
             JSONArray json=new JSONArray(a.p.getString("history","[]"));
             for(int i=0;i<json.length();i++)values.add(json.getString(i));
@@ -29,7 +30,8 @@ final class SearchShortcuts {
     }
     void add(LinearLayout l){
         l.addView(a.menu("search","常用搜索与历史记录",a.p.getBoolean("historyOn",false)?"本机保留最近 24 条":"历史记录已关闭",this::menu));
-        if(!history().isEmpty())row(l,history().subList(0,Math.min(5,history().size())));
+        List<String> recent=history();
+        if(!recent.isEmpty())row(l,recent.subList(0,Math.min(5,recent.size())));
     }
     void menu(){
         Ui.Sheet s=a.new Sheet("常用搜索");

@@ -35,6 +35,7 @@ public class BatchDateTest {
         // 789 仅指本次另存的新行，和原片使用不同文件；发布失败只能清理该行。
         final Uri copyUri=Uri.parse("content://media/external_primary/images/media/789");
         boolean rejectPublication,pending,cleaned,damageCopy,showLibrary,hideCopy,failPublishedQuery;
+        boolean latePublishError,duplicateSource;
         Runnable onOriginalWrite;
         String copyMime,copyName;
         @Override public Uri insert(Uri uri,ContentValues values){
@@ -46,7 +47,9 @@ public class BatchDateTest {
             if(!copyUri.equals(uri)||where!=null)return super.update(uri,values,where,args);
             assertTrue(pending);assertEquals(0,(int)values.getAsInteger("is_pending"));
             if(rejectPublication)return 0;
-            pending=false;return 1;
+            pending=false;
+            if(latePublishError)throw new IllegalStateException("已发布但系统回执丢失");
+            return 1;
         }
         @Override public int delete(Uri uri,String where,String[] args){
             assertEquals(copyUri,uri);assertTrue(pending);assertEquals("is_pending=1",where);
@@ -79,6 +82,8 @@ public class BatchDateTest {
             return ParcelFileDescriptor.open(at(uri),ParcelFileDescriptor.parseMode(mode));
         }
         @Override public Cursor query(Uri uri,String[] fields,Bundle args,CancellationSignal signal){
+            if(copyUri.equals(uri)&&Arrays.asList(fields).contains("is_pending")&&fields.length<7)
+                return query(uri,fields,null,null,null);
             if(fields.length==7)return query(uri,fields,null,null,null);
             if(showLibrary&&fields.length==13&&uri.getPathSegments().contains("images")){
                 if(copyUri.equals(uri)&&failPublishedQuery)throw new IllegalStateException("入库查询暂时不可用");
@@ -94,11 +99,24 @@ public class BatchDateTest {
             return super.query(uri,fields,args,signal);
         }
         @Override public Cursor query(Uri uri,String[] fields,String filter,String[] args,String order){
+            if(copyUri.equals(uri)&&Arrays.asList(fields).contains("is_pending")&&fields.length<7){
+                MatrixCursor rows=new MatrixCursor(fields);if(hideCopy&&!pending)return rows;
+                MatrixCursor.RowBuilder row=rows.newRow();
+                for(String field:fields)switch(field){
+                    case "_id":row.add(789);break;
+                    case "date_added":row.add(1000);break;
+                    case "is_pending":row.add(pending?1:0);break;
+                    case "_size":row.add(at(uri).length());break;
+                    default:throw new AssertionError(field);
+                }
+                return rows;
+            }
             if(fields.length==7){
                 long id=ContentUris.parseId(uri);
                 MatrixCursor row=new MatrixCursor(fields);
                 row.addRow(new Object[]{id,replaced.contains(id)?2000:1000,"IMG_"+(id-7)+".jpg",
                         "image/jpeg",at(uri).length(),delayed-->0?1:0,0});
+                if(duplicateSource)row.addRow(new Object[]{id,2000,"other.jpg","image/jpeg",at(uri).length(),0,0});
                 return row;
             }
             if(fields.length==4){
@@ -118,6 +136,7 @@ public class BatchDateTest {
         provider=Robolectric.setupContentProvider(Provider.class,"media");
     }
     @After public void close()throws Exception{
+        if(main.foreground)main.onPause();
         for(java.util.concurrent.ExecutorService pool:Arrays.asList(main.scan,main.io,main.thumbs,main.searchThread)){
             pool.shutdown();assertTrue(pool.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS));
         }
@@ -597,6 +616,25 @@ public class BatchDateTest {
         Editor.Batch batch=write(1,Collections.singletonMap("tags","新标签"),false);
         assertTrue(batch.errors.get(0).contains("更换"));assertNull(provider.copyName);
         assertTrue(provider.attempts.isEmpty());assertEquals(0,copy.length());
+    }
+    @Test public void ambiguousSourceNeverOpensTheWriteStream()throws Exception{
+        select(1);provider.duplicateSource=true;
+        Editor.Batch result=write(0,Collections.singletonMap("tags","勿改"),false);
+        assertTrue(result.errors.containsKey(0));assertTrue(provider.attempts.isEmpty());
+    }
+    @Test public void lostPublishReceiptNeverDeletesOrDuplicatesTheSuccessfulCopy()throws Exception{
+        select(1);File copy=newCopy();provider.latePublishError=true;provider.showLibrary=true;
+        Editor.Batch result=write(1,Collections.singletonMap("tags","留住副本"),false);
+        assertTrue(result.errors.toString(),result.errors.isEmpty());assertFalse(provider.cleaned);
+        assertEquals("留住副本",readDisk(copy).getString("tags"));
+        assertEquals(Collections.singletonMap(789L,1),provider.attempts);
+    }
+    @Test public void unknownPublicationStatusDoesNotDeleteEitherFileOrOfferTrash()throws Exception{
+        select(1);File copy=newCopy();provider.latePublishError=true;provider.hideCopy=true;
+        Editor.Batch result=write(3,Collections.singletonMap("tags","待核对"),false);
+        assertTrue(result.errors.get(0).contains("不要重复另存"));assertFalse(provider.cleaned);
+        assertTrue(result.trashCandidates.isEmpty());assertEquals("待核对",readDisk(copy).getString("tags"));
+        assertEquals(Collections.singletonMap(789L,1),provider.attempts);
     }
     @Test public void splitSaveReportsUnwrittenLocalFieldsWithoutRepeatingDate()throws Exception{
         select(1);protect(0,true);Editor e=new Editor(main,items);e.day=START-86400000;

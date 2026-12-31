@@ -311,10 +311,12 @@ final class Updates {
         });
         return true;
     }
-    private static boolean isTransient(Exception e){
+    static boolean isTransient(Exception e){
+        // SocketTimeoutException 也是 InterruptedIOException，先区分网络超时和主动暂停。
+        if(e instanceof SocketTimeoutException)return true;
         if(e instanceof InterruptedIOException)return false;
         if(e instanceof HttpError)return ((HttpError)e).code>=500;
-        if(e instanceof SocketTimeoutException||e instanceof UnknownHostException||e instanceof ConnectException)return true;
+        if(e instanceof UnknownHostException||e instanceof ConnectException)return true;
         String msg=e.getMessage();
         if(msg!=null&&(msg.contains("空闲")||msg.contains("不符合要求")||msg.contains("没有完整安装包")||msg.contains("正式版")||msg.contains("空间不足")))return false;
         return e instanceof IOException;

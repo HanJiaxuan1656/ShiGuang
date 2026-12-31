@@ -54,7 +54,15 @@ final class PhotoGrid extends ListView {
         updateEdges();
     }
     @Override protected void onLayout(boolean changed,int left,int top,int right,int bottom){
+        // 回收站进出多选时底栏改变网格高度，ListView 可能把半露的首行重新对齐。
+        int first=getFirstVisiblePosition();
+        boolean keepTop=changed&&a.inTrash&&getChildCount()>0;
+        int oldTop=keepTop?getChildAt(0).getTop():0;
         super.onLayout(changed,left,top,right,bottom);
+        if(keepTop){
+            View row=getChildAt(first-getFirstVisiblePosition());
+            if(row!=null&&row.getTop()!=oldTop)scrollListBy(row.getTop()-oldTop);
+        }
         // 首次绑定适配器时尚无子行；筛选重建和 setSelectionFromTop 也可能只触发布局。
         updateEdges();
     }

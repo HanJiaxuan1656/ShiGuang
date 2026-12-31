@@ -91,7 +91,7 @@ final class MoveJournal {
     static String pendingKey(Context c,Uri uri)throws IOException{
         String[] fields={"_id","date_added","_display_name","mime_type","_size","is_pending"};
         try(Cursor cur=c.getContentResolver().query(uri,fields,null,null,null)){
-            if(cur==null||!cur.moveToFirst()||cur.isNull(1)||cur.getInt(5)!=1||cur.getLong(0)!=android.content.ContentUris.parseId(uri))
+            if(cur==null||cur.getCount()!=1||!cur.moveToFirst()||cur.isNull(0)||cur.isNull(1)||cur.getInt(5)!=1||cur.getLong(0)!=android.content.ContentUris.parseId(uri))
                 throw new IOException("无法确认系统待发布项");
             return uri+"#"+cur.getLong(1);
         }

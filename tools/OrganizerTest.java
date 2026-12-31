@@ -67,6 +67,7 @@ public class OrganizerTest {
     }
     public static class Documents extends ContentProvider {
         File file;
+        boolean truncateOnRead;
         @Override public boolean onCreate(){return true;}
         @Override public String getType(Uri uri){return "application/json";}
         @Override public Cursor query(Uri uri,String[] projection,String filter,String[] args,String order){return null;}
@@ -74,6 +75,9 @@ public class OrganizerTest {
         @Override public int delete(Uri uri,String filter,String[] args){throw new UnsupportedOperationException();}
         @Override public int update(Uri uri,ContentValues values,String filter,String[] args){throw new UnsupportedOperationException();}
         @Override public ParcelFileDescriptor openFile(Uri uri,String mode)throws FileNotFoundException{
+            if(truncateOnRead&&mode.equals("r"))try(RandomAccessFile broken=new RandomAccessFile(file,"rw")){
+                broken.setLength(1);
+            }catch(IOException failure){throw new AssertionError(failure);}
             return ParcelFileDescriptor.open(file,ParcelFileDescriptor.parseMode(mode));
         }
     }
@@ -238,6 +242,47 @@ public class OrganizerTest {
         assertEquals("本机标签",result.tags());assertFalse(Metadata.localChanges(result).has("title"));
         assertEquals(1,EditHistory.groups(a).size());assertEquals(0,p.writes);
     }
+    @Test public void recordsExportCannotTruncateANonemptyDocument()throws Exception{
+        File file=File.createTempFile("existing-backup-",".json");files.add(file);
+        byte[] before="之前的备份".getBytes(StandardCharsets.UTF_8);Files.write(file.toPath(),before);
+        Robolectric.setupContentProvider(Documents.class,"sg.test.docs").file=file;
+        new LibraryBackup(a).result(LibraryBackup.EXPORT,Uri.parse("content://sg.test.docs/backup"));settle();
+        assertArrayEquals(before,Files.readAllBytes(file.toPath()));
+    }
+    @Test public void truncatedExportIsNotReportedAsSuccess()throws Exception{
+        File file=File.createTempFile("short-export-",".txt");files.add(file);
+        Documents docs=Robolectric.setupContentProvider(Documents.class,"sg.test.docs");docs.file=file;docs.truncateOnRead=true;
+        assertThrows(IOException.class,()->NewDocument.write(a,Uri.parse("content://sg.test.docs/text"),"识别文字".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(1,file.length());
+    }
+    @Test public void textExportOnlyWritesNewDocuments()throws Exception{
+        File file=File.createTempFile("existing-text-",".txt");files.add(file);
+        Robolectric.setupContentProvider(Documents.class,"sg.test.docs").file=file;
+        Uri uri=Uri.parse("content://sg.test.docs/text");
+        ReadText.export(a,uri,"识别的文字");settle();
+        assertEquals("识别的文字",Files.readString(file.toPath()));
+        ReadText.export(a,uri,"另一张图片");settle();
+        assertEquals("识别的文字",Files.readString(file.toPath()));
+    }
+    private void pickText(Main window,String text){
+        new ReadText(window).show(null,text,"");
+        Dialog sheet=org.robolectric.shadows.ShadowDialog.getLatestDialog();
+        GalleryAuditTest.label(sheet.getWindow().getDecorView(),"导出 TXT").performClick();sheet.dismiss();
+    }
+    @Test public void recreatedTextPickerNeverExportsAnotherWindowsOcr()throws Exception{
+        File file=File.createTempFile("window-ocr-",".txt");files.add(file);
+        Robolectric.setupContentProvider(Documents.class,"sg.test.docs").file=file;
+        org.robolectric.android.controller.ActivityController<Main> first=Robolectric.buildActivity(Main.class).create();
+        pickText(first.get(),"第一个窗口的文字");Bundle state=new Bundle();first.saveInstanceState(state).destroy();
+        org.robolectric.android.controller.ActivityController<Main> other=Robolectric.buildActivity(Main.class).create();
+        org.robolectric.android.controller.ActivityController<Main> restored=Robolectric.buildActivity(Main.class).create(state);
+        try{
+            pickText(other.get(),"另一个窗口的文字");
+            restored.get().onActivityResult(ReadText.SAVE,Activity.RESULT_OK,new Intent().setData(Uri.parse("content://sg.test.docs/text")));
+            restored.get().io.submit(()->{}).get();Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("第一个窗口的文字",Files.readString(file.toPath()));
+        }finally{other.get().onActivityResult(ReadText.SAVE,Activity.RESULT_CANCELED,null);restored.destroy();other.destroy();}
+    }
     @Test public void documentPickerRoundTripWaitsForExplicitConfirmation()throws Exception{
         Media m=add("saf.jpg",sample());a.p.edit().putBoolean("fav:"+m.key,true).apply();
         File file=File.createTempFile("sg-backup-",".json");files.add(file);
@@ -291,6 +336,26 @@ public class OrganizerTest {
         assertEquals(1,EditHistory.groups(a).get(1).available);
         assertEquals(1,EditHistory.undo(a,first.batch,a.library));assertEquals(original,m.tags());assertEquals(0,Metadata.localChanges(m).length());
         assertEquals(0,EditHistory.undo(a,first.batch,a.library));assertEquals(0,p.writes);
+    }
+    @Test public void noLocationPermissionHidesFileAndCachedGpsButNotManualCoordinates()throws Exception{
+        Media m=add("location.jpg",sample());File file=bytes.get(m);
+        ExifInterface exif=new ExifInterface(file);exif.setLatLong(34.5,112.5);
+        exif.setAttribute(ExifInterface.TAG_XMP,Metadata.xml(edits("gps","34.5,112.5"),null));exif.saveAttributes();
+        m.size=file.length();m.meta=Metadata.scan(a,m,true);a.db.save(m);assertTrue(m.meta.has("gps"));
+        Shadows.shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(Manifest.permission.ACCESS_MEDIA_LOCATION);
+        Media visible=Media.list(a).get(0);assertFalse(visible.meta.has("gps"));
+        assertFalse(Metadata.readFile(a,visible,false).has("gps"));
+        new EditHistory(a,"手填位置").local(visible,edits("gps","31,121"));
+        assertEquals("31,121",Media.list(a).get(0).str("gps"));
+        assertEquals("31,121",Metadata.scan(a,visible,false).getString("gps"));
+    }
+    @Test public void aTagPlanCannotDiscardNewFileTagsReadThroughAnotherList()throws Exception{
+        Media m=add("tagged.jpg",sample());m.meta.put("tags","旅行");a.db.save(m);
+        Editor editor=new Editor(a,Collections.singletonList(m));editor.save=2;
+        editor.previousTags=Collections.singletonMap(m,"旅行");editor.plannedTags=Collections.singletonMap(m,"旅行 家人");
+        Media fresh=Media.list(a).get(0);fresh.meta.put("tags","旅行 朋友");a.db.save(fresh);
+        Editor.Batch job=editor.new Batch(editor.items,Collections.emptyMap(),false,false);job.write(0,true);
+        assertTrue(job.errors.containsKey(0));assertEquals("旅行 朋友",Media.list(a).get(0).tags());assertTrue(EditHistory.groups(a).isEmpty());
     }
     @Test public void undoWithoutOriginalPermissionCannotTurnALocalCoordinateIntoFileData()throws Exception{
         Media m=add("地点.jpg",sample());

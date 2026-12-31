@@ -57,12 +57,16 @@ final class EditHistory {
         if(!started)d.execSQL("DELETE FROM edit_history WHERE batch NOT IN (SELECT batch FROM edit_history GROUP BY batch ORDER BY MAX(id) DESC LIMIT 30)");
     }
     void local(Media m,JSONObject next){local(m,next,null);}
-    void local(Media m,JSONObject next,JSONObject freshFile){
+    void local(Media m,JSONObject next,JSONObject freshFile){local(m,next,freshFile,null);}
+    void local(Media m,JSONObject next,JSONObject freshFile,String expectedTags){
         synchronized(a.db){
             JSONObject old=Metadata.localChanges(m),after;
             SQLiteDatabase d=a.db.getWritableDatabase();d.beginTransaction();
             try{
                 JSONObject saved=a.db.checkedSnapshot(m);
+                // 追加、删除和合并标签依赖预览时的整栏旧值，其他窗口的扫描也可能更新它。
+                if(expectedTags!=null&&!expectedTags.equals(saved.optString("tags","")))
+                    throw new IllegalStateException("标签在预览后发生变化，请重新选择");
                 if(same(old,next))return;
                 JSONObject base=freshFile==null?saved:freshFile;
                 JSONObject before=Metadata.withLocal(base,old);
@@ -72,7 +76,7 @@ final class EditHistory {
                 append(d,m,"仅本机",details(before,after),old.toString(),next.toString());
                 d.setTransactionSuccessful();
             }finally{d.endTransaction();}
-            m.meta=after;started=true;
+            m.meta=after;started=true;a.db.edited();
         }
     }
     void file(Media m,JSONObject before,JSONObject after,String method){
@@ -195,7 +199,7 @@ final class EditHistory {
                     if(d.update("edit_history",v,"id=? AND undone=0",new String[]{id})!=1)continue;
                     d.execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{m.key,restored.toString()});d.setTransactionSuccessful();
                 }finally{d.endTransaction();}
-                m.meta=restored;count++;
+                m.meta=restored;count++;a.db.edited();
             }
         }catch(InterruptedException stop){Thread.currentThread().interrupt();break;}
         catch(Exception unavailable){/* 单项读不到时保留其历史，其他项仍可撤销。 */}

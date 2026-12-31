@@ -3,7 +3,6 @@ package cn.shiguang.gallery;
 import android.Manifest;
 import android.content.*;
 import android.content.pm.PackageManager;
-import android.os.ParcelFileDescriptor;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
@@ -82,21 +81,10 @@ final class MoveTransfer {
                     !EditHistory.same(Metadata.localChanges(old),Metadata.localChanges(now)))throw new IOException("旧机文件或编辑已变化："+old.name+"，请重试");
         }
     }
-    // 用同一个非截断描述符检查和写入，禁止文件选择器把旧备份或现有原件当作空目标。
     MoveBook export(Uri uri,boolean ai)throws Exception{
-        ready();ContentResolver resolver=c.getContentResolver();MoveBook book;
-        ParcelFileDescriptor fd;
-        try{fd=resolver.openFileDescriptor(uri,"rw");}
-        catch(UnsupportedOperationException|IllegalArgumentException unsupported){
-            throw new IOException("所选存储位置不支持安全写入，请选择手机本地存储中的新文件",unsupported);
-        }
-        if(fd==null)throw new IOException("无法打开备份位置");
-        try(ParcelFileDescriptor owned=fd){
-            long stat=owned.getStatSize();
-            if(stat!=0)throw new IOException(stat<0?"无法确认目标文件为空，请选择手机本地存储中的新文件":"不能覆盖已有文件，请选择新的本地文件");
-            try(DataOutputStream out=MoveLink.output(new ParcelFileDescriptor.AutoCloseOutputStream(owned))){
-                book=send(out,null,ai);out.flush();owned.getFileDescriptor().sync();
-            }
+        ready();MoveBook book;
+        try(FileOutputStream file=NewDocument.open(c,uri);DataOutputStream out=MoveLink.output(file)){
+            book=send(out,null,ai);out.flush();file.getFD().sync();
         }
         try(DataInputStream in=read(uri)){verifyArchive(in);}
         return book;

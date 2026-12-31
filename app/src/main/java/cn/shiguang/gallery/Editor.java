@@ -56,6 +56,7 @@ final class Editor {
         },ready);
     }
     void form(){
+        boolean hasVideo=items.stream().anyMatch(m->m.video);
         s=a.new Sheet(items.size()==1?"编辑信息":"批量编辑  ·  "+items.size()+" 项");
         LinearLayout row=a.row();s.box.addView(row);
         for(int i=0;i<Math.min(5,items.size());i++){
@@ -63,6 +64,7 @@ final class Editor {
         }
         if(items.size()>5)row.addView(a.txt("+"+(items.size()-5),13,a.muted,false));
         s.box.addView(a.body(items.size()==1?"只保存改动的字段。清空标签后保存即可移除标签。":"只修改填过的字段。不同的原值会分别保留，输入新标签将统一替换。"));
+        if(hasVideo)s.box.addView(a.body("本次默认仅保存在拾光内，可搜索、可撤销，不改原文件。所有视频都可手填标签和地点，无需原件位置权限。"));
         if(items.size()>1)s.box.addView(a.menu("info","逐项查看原信息","",this::originals));
         s.box.addView(a.txt("标签",16,a.ink,true));a.space(s.box,6);
         add("tags","请添加标签，用空格分隔");
@@ -78,14 +80,18 @@ final class Editor {
         s.box.addView(a.body("地点名称用于检索。要在地图显示准确位置，请填写坐标或复制参考照片的位置。"));
         a.section(s.box,"更多信息");
         add("people","人物，多个名字用空格分隔");add("title","标题");add("note","文字描述");add("model","拍摄设备型号");add("author","摄影者");add("stars","评分 1–5");
-        s.box.addView(a.body("英文型号与摄影者同时写入 EXIF，中文及扩展信息写入 XMP。视频修改通过拾光读取。"));
+        s.box.addView(a.body(hasVideo?"常规 MP4 / MOV 可另存，Android 11 起也可选择覆盖。其他图库未必显示写入的信息。":"写入文件时，英文型号与摄影者同时写入 EXIF，中文及扩展信息写入 XMP。"));
         update();
-        save=a.p.getInt("saveMethod",0);
+        // 视频及混合批次不沿用也不改变照片的覆盖、另存偏好。
+        save=hasVideo?2:a.p.getInt("saveMethod",0);
         if(save<0||save>=METHODS.length)save=0;
         if(Build.VERSION.SDK_INT<30&&(save==0||save==3))save=1;
         saveButton=a.pill("",true,()->choose("保存方式",METHODS,i->{
             if((i==0||i==3)&&Build.VERSION.SDK_INT<30){a.toast("Android 10 请使用另存新文件");return;}
-            save=i;a.p.edit().putInt("saveMethod",i).apply();labelSave();
+            if(i!=2&&items.stream().noneMatch(Media::writable)){a.toast("所选格式仅支持保存在拾光内");return;}
+            save=i;
+            if(!hasVideo)a.p.edit().putInt("saveMethod",i).apply();
+            labelSave();
         }));
         labelSave();s.footer.addView(saveButton);a.space(s.footer,8);s.confirm("预览修改",this::preview);s.open();
     }
@@ -302,7 +308,7 @@ final class Editor {
             // 兼容保存中的原件日期已经被写入，不能把整次操作标为可撤销。
             if(confirmed.get(i)==Alternative.SPLIT){
                 a.db.saveFileEdit(m,Metadata.withLocal(m.meta,local));
-            }else history.local(m,local);
+            }else history.local(m,local,null,previousTags==null?null:previousTags.get(m));
         }
         void write(int i,boolean first){
             Media m=list.get(i);
@@ -503,7 +509,7 @@ final class Editor {
             }
             if(unsupported>0)details.append("格式不支持写入，跳过 ").append(unsupported).append(" 项。\n");
             if(!errors.isEmpty()){
-                details.append("未保存 ").append(errors.size()).append(" 项");
+                details.append("未确认保存成功 ").append(errors.size()).append(" 项");
                 for(Map.Entry<Integer,String> entry:errors.entrySet()){
                     if(details.length()>1600){details.append("\n…");break;}
                     details.append("\n").append(list.get(entry.getKey()).name).append(" · ").append(entry.getValue());

@@ -93,6 +93,13 @@ public class MoveTest {
         for(String t:new String[]{"info","edit_history","feedback","done","features","move_dates","move_files","move_targets","move_merged","move_seen"})a.db.getWritableDatabase().delete(t,null,null);
         a.db.recheckIndexes();
     }
+    @Test public void disabledSearchHistoryIsNotSentToAnotherPhone()throws Exception{
+        add(1,"image.jpg",photo);
+        a.p.edit().putBoolean("historyOn",false).putString("history","[\"不应迁移的查询\"]").commit();
+        byte[] data=archive(false);
+        assertFalse(new String(data,java.nio.charset.StandardCharsets.UTF_8).contains("不应迁移的查询"));
+        switchPhone();restore(data);assertFalse(a.p.contains("history"));
+    }
     @Test public void allEditsIndexesHistoryAndDatesFollowNewIdsAndRemainUndoable()throws Exception{
         Media m=add(1,"image.jpg",photo);byte[] video=new byte[290123];new Random(22).nextBytes(video);add(2,"trip.mp4",video);
         JSONObject local=new JSONObject().put("date",1577808000000L).put("tags","旅途 上海").put("place","上海").put("gps","31,121").put("title","外滩")

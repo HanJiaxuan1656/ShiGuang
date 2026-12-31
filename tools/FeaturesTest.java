@@ -32,6 +32,7 @@ public class FeaturesTest {
         a.loaded=true;
     }
     @After public void close()throws Exception{
+        if(a.foreground)a.onPause();
         for(ExecutorService pool:Arrays.asList(a.io,a.scan,a.thumbs,a.searchThread)){pool.shutdown();assertTrue(pool.awaitTermination(15,TimeUnit.SECONDS));}
         if(Media.Store.instance!=null){Media.Store.instance.close();Media.Store.instance=null;}
     }
@@ -138,6 +139,41 @@ public class FeaturesTest {
         only("类型：照片 2025年文字：教学视频",shot);only("标签：课程 2025年对白：请发照片",video);
         only("2025年保存的文字：教学视频",shot,video);only("2025年拍的文字：教学视频",shot,video);
     }
+    @Test public void weekdayAndClockBeforeChannelDoNotEatTheEndOfTheLiteral()throws Exception{
+        Media shot=make(false),shorter=make(false),movie=make(true),old=make(false);
+        long sat=LocalDate.of(2025,5,17).atTime(21,30).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        for(Media m:a.library){
+            m.added=m==old?m.time:sat;
+            a.db.add(m,"ocr",0,null,m==shorter?"教学":"教学视频");a.db.mark(m,"ocr");
+        }
+        a.db.add(movie,"voice",2500,null,"请发照片");a.db.mark(movie,"voice");
+        only("周末保存的文字：教学视频",shot,movie);
+        only("类型：照片 2025年周末晚上八点以后收到的文字：教学视频",shot);
+        only("晚上八点后下载的对白：请发照片",movie);
+        only("星期五拍的文字：教学视频",shot,movie,old);
+        assertEquals("周末保存的教学视频",new Search.Query("文字：周末保存的教学视频").phrase);
+    }
+    @Test public void disabledHistoryNeverOffersLeftoverQueries(){
+        a.p.edit().putBoolean("historyOn",false).putString("history","[\"上次搜索\"]").apply();
+        assertTrue(new SearchShortcuts(a).history().isEmpty());
+    }
+    @Test public void switchingMotionPhotosDetachesBusyClipAndReleasesEachClipSeparately()throws Exception{
+        Viewer viewer=new Viewer(a);
+        File old=File.createTempFile("motion-old-",".mp4",a.getCacheDir());
+        File next=File.createTempFile("motion-new-",".mp4",a.getCacheDir());
+        try{
+            int first=viewer.serial;
+            viewer.setTemp(first,old);assertSame(old,viewer.useTemp(first));assertSame(old,viewer.useTemp(first));
+            viewer.stop();assertTrue(old.exists());assertNull("不能把上一张的动态视频给下一张",viewer.useTemp(viewer.serial));
+            viewer.setTemp(viewer.serial,next);
+            File late=File.createTempFile("motion-late-",".mp4",a.getCacheDir());
+            viewer.setTemp(first,late);assertFalse(late.exists());assertNull(viewer.useTemp(first));
+            assertSame(next,viewer.useTemp(viewer.serial));
+            viewer.releaseTemp(old);assertTrue(old.exists());viewer.releaseTemp(old);
+            assertFalse(old.exists());assertTrue(next.exists());
+            viewer.stop();assertTrue(next.exists());viewer.releaseTemp(next);assertFalse(next.exists());
+        }finally{old.delete();next.delete();}
+    }
     @Test public void historyIsExplicitBoundedAndDeduplicated(){
         SearchShortcuts h=new SearchShortcuts(a);h.submit("私密");assertTrue(h.history().isEmpty());
         a.p.edit().putBoolean("historyOn",true).apply();
@@ -229,7 +265,7 @@ public class FeaturesTest {
     }
     @Test public void reviewCannotDiscardAnEntireGroup(){
         Media x=make(false),y=make(false);Cleanup scan=new Cleanup(a);
-        scan.request(Arrays.asList(x,y),a.library,()->fail("不应删除整组"));assertFalse(a.p.contains("trashRequest"));assertNull(ShadowDialog.getLatestDialog());
+        scan.request(Arrays.asList(x,y),a.library,()->fail("不应删除整组"));assertFalse(a.p.contains(a.trashKey()));assertNull(ShadowDialog.getLatestDialog());
     }
     @Test public void foldingDoesNotAffectOtherFiltersAndRejectsChangedFiles(){
         Media x=make(false),y=make(false);a.cleanup=new Cleanup(a);a.fold=true;

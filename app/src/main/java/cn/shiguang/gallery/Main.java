@@ -24,8 +24,23 @@ import static cn.shiguang.gallery.Media.*;
 
 public class Main extends Ui {
     static final int DELETE_FOREVER=48;
-    static final String DELETE_KEYS="pendingPermanentDelete";
+    // 系统选择器可能在另一个窗口也已打开。只把窗口编号写入实例状态，避免大批 URI 撑满 Bundle。
+    private String windowId;
+    String deleteKey(){return "pendingPermanentDelete:"+windowId;}
+    String trashKey(){return "trashRequest:"+windowId;}
+    File pendingTextFile(){return new File(getCacheDir(),"pending-ocr-"+windowId+".txt");}
     static volatile boolean visible,changingFiles;
+    private static int visibleWindows;
+    private long loadedRevision,requestedRevision;
+    private static final int GRANT_IMAGES=1,GRANT_VIDEOS=2,GRANT_LOCATION=4,ALL_MEDIA=GRANT_IMAGES|GRANT_VIDEOS;
+    private int loadedGrants;
+    private void setForeground(boolean on){
+        synchronized(Indexer.class){
+            if(foreground==on)return;
+            foreground=on;visibleWindows+=on?1:-1;visible=visibleWindows>0;
+            if(on&&Indexer.automatic)Indexer.stop=true;
+        }
+    }
     // 分享入口可以创建第二个 Main 实例。文件操作与换机、分析都要在同一把锁下互斥。
     static boolean beginFileOp(boolean allowDuringMove){
         synchronized(Indexer.class){
@@ -49,6 +64,7 @@ public class Main extends Ui {
     SmartAlbums.Rule smartRule;
     AlbumKind albumKind=AlbumKind.FIXED;
     int tab,filter,span,trashQuery,scrollY,scrollRow;
+    private Timeline.Position pendingPosition;
     volatile int epoch,queryId;
     Search similar,lastSearch;
     String category="",query="",exactTag;
@@ -130,7 +146,7 @@ public class Main extends Ui {
         }
     };
     private boolean deferRefresh(){
-        return busy||afterWrite!=null||showing||!selected.isEmpty()||grid!=null&&grid.selecting();
+        return busy||changingFiles||afterWrite!=null||showing||!selected.isEmpty()||grid!=null&&grid.selecting();
     }
     private final Runnable refreshMedia=()->{
         if(!foreground||isDestroyed()||!access())return;
@@ -150,8 +166,9 @@ public class Main extends Ui {
             if(foreground&&metadataDue&&!deferRefresh()&&!inTrash){
                 metadataDue=false;refreshMetadataView();
             }
+            if(foreground&&!inTrash&&loaded&&!reading&&requestedRevision!=db.editRevision())refreshDue=true;
             if(foreground&&refreshDue&&!deferRefresh())refreshMedia.run();
-            if(visible&&progress!=null&&tab==3&&!showing){
+            if(foreground&&progress!=null&&tab==3&&!showing){
                 updateIndexPanel();
             }
             ui.postDelayed(this,900);
@@ -159,10 +176,15 @@ public class Main extends Ui {
     };
     public void onCreate(Bundle b){
         super.onCreate(b);p=getSharedPreferences("sg",0);db=Media.Store.get(this);
+        windowId=b==null?null:b.getString("sg.window");
+        if(windowId==null)windowId=UUID.randomUUID().toString();
         if(b==null)pendingImage=ImageQuery.shared(getIntent());
         Updates.startup(this);AutoIndexJob.schedule(this);
         WriteRecovery.checkOnStart(this);
         span=p.getInt("span",3);ui.post(tick);ShareFiles.sweep(this);render();
+    }
+    @Override protected void onSaveInstanceState(Bundle state){
+        state.putString("sg.window",windowId);super.onSaveInstanceState(state);
     }
     @Override void finishSearch(){
         // 销毁时也先让正在扫描的任务结束再关闭 ONNX，不能直接丢弃队列中的 close。
@@ -171,6 +193,39 @@ public class Main extends Ui {
     void updateScreen(){startActivity(new Intent(this,UpdateActivity.class));}
     boolean has(String name){return checkSelfPermission("android.permission."+name)==PackageManager.PERMISSION_GRANTED;}
     boolean access(){return Build.VERSION.SDK_INT>=33?has("READ_MEDIA_IMAGES")||has("READ_MEDIA_VIDEO")||has("READ_MEDIA_VISUAL_USER_SELECTED"):has("READ_EXTERNAL_STORAGE");}
+    private int fullGrants(){
+        int media=Build.VERSION.SDK_INT<33?(has("READ_EXTERNAL_STORAGE")?ALL_MEDIA:0):
+                (has("READ_MEDIA_IMAGES")?GRANT_IMAGES:0)|(has("READ_MEDIA_VIDEO")?GRANT_VIDEOS:0);
+        return media|(has("ACCESS_MEDIA_LOCATION")?GRANT_LOCATION:0);
+    }
+    private void discardLibrary(){
+        libraryQuery++;reading=false;refreshDue=metadataDue=searchPending=false;
+        if(viewer!=null)viewer.stop();
+        viewer=null;epoch++;trashQuery++;showing=false;loaded=false;loadedGrants=0;inTrash=false;trashItems=null;similar=null;
+        subset=null;category="";albumKind=AlbumKind.FIXED;folderKey=null;smartRule=null;exactTag=null;
+        query="";moreResults=hideScreenshots=false;cleanup=null;fold=false;
+        library=new ArrayList<>();shown=new ArrayList<>();hits.clear();selected.clear();images.evictAll();render();
+    }
+    // Android 14 的“仅所选照片”可以在权限位不变时缩小范围。大图和多选通常推迟刷新，
+    // 但不能因此一直显示已撤销授权的项目。原有项目仍可读时保留用户的浏览位置与选择。
+    private void recheckPartialAccess(){
+        boolean trash=inTrash;int token=epoch;
+        List<Media> prior=trash?trashItems:library;
+        if(prior==null||prior.isEmpty())return;
+        List<Media> snapshot=new ArrayList<>(prior);
+        io.execute(()->{
+            try{
+                Set<String> missing=new HashSet<>();for(Media m:snapshot)missing.add(m.key);
+                if(trash)missing.removeAll(Media.trashKeys(this));
+                else for(Media m:Media.inventory(this))missing.remove(m.key);
+                if(missing.isEmpty())return;
+            }catch(RuntimeException unavailable){/* 无法确认旧清单仍可见时重新加载。 */}
+            ui.post(()->{
+                if(!foreground||isDestroyed()||token!=epoch||trash!=inTrash)return;
+                discardLibrary();refreshMedia.run();
+            });
+        });
+    }
     void grant(){
         ArrayList<String> req=new ArrayList<>();
         if(Build.VERSION.SDK_INT>=33){req.add(Manifest.permission.READ_MEDIA_IMAGES);req.add(Manifest.permission.READ_MEDIA_VIDEO);}
@@ -182,6 +237,7 @@ public class Main extends Ui {
     public void onRequestPermissionsResult(int code,String[] perms,int[] result){
         super.onRequestPermissionsResult(code,perms,result);
         if(code==6||code==7){
+            if(!access()||(loadedGrants&~fullGrants())!=0)discardLibrary();
             if(!access())toast("可在系统设置中授予照片与视频权限");
             if(code==7)toast(has("ACCESS_MEDIA_LOCATION")?"已获授权，请再次编辑":"未获原件权限，仍可使用仅本机编辑");
             load();
@@ -194,34 +250,34 @@ public class Main extends Ui {
         if(!showing)root.post(()->{if(!showing&&page==queryId)renderAt(saved);});
     }
     protected void onResume(){
-        super.onResume();visible=true;foreground=true;fullRefresh=true;retryMetadata=true;
-        if(Indexer.automatic)Indexer.stop=true;
-        if(!access()){
-            refreshDue=false;searchPending=false;
-            if(showing)viewer.stop();
-            viewer=null;epoch++;trashQuery++;showing=false;loaded=false;inTrash=false;trashItems=null;similar=null;
-            subset=null;category="";albumKind=AlbumKind.FIXED;folderKey=null;smartRule=null;exactTag=null;
-            query="";moreResults=hideScreenshots=false;
-            cleanup=null;fold=false;
-            library=new ArrayList<>();shown=new ArrayList<>();hits.clear();selected.clear();images.evictAll();render();
-        }
-        else{
+        super.onResume();setForeground(true);fullRefresh=true;retryMetadata=true;
+        int grants=fullGrants();
+        if(!access()||(loadedGrants&~grants)!=0)discardLibrary();
+        if(access()){
             if(!watching)try{
                 // 同时覆盖 external、external_primary 和可移除存储卷的图片、视频及文件通知。
                 getContentResolver().registerContentObserver(Uri.parse("content://media"),true,changes);
                 watching=true;
             }catch(RuntimeException ignored){/* 部分系统只支持返回应用时重读。 */}
             refreshMedia.run();
+            if((showing||!selected.isEmpty())&&Build.VERSION.SDK_INT>=34&&(grants&ALL_MEDIA)!=ALL_MEDIA
+                    &&has("READ_MEDIA_VISUAL_USER_SELECTED"))recheckPartialAccess();
             // 某些相机在切回拾光后才结束写入，且未发送第二次通知。
             if(loaded)ui.postDelayed(refreshMedia,2000);
         }
     }
     protected void onPause(){
-        visible=false;foreground=false;ui.removeCallbacks(refreshMedia);
+        setForeground(false);ui.removeCallbacks(refreshMedia);
         if(watching){getContentResolver().unregisterContentObserver(changes);watching=false;}
         super.onPause();if(viewer!=null&&viewer.video!=null)viewer.video.pause();
     }
-    protected void onDestroy(){epoch++;queryId++;scan.shutdownNow();if(viewer!=null)viewer.stop();super.onDestroy();}
+    protected void onDestroy(){
+        setForeground(false);epoch++;queryId++;scan.shutdownNow();if(viewer!=null)viewer.stop();
+        if(isFinishing()){
+            p.edit().remove(deleteKey()).remove(trashKey()).apply();pendingTextFile().delete();
+        }
+        super.onDestroy();
+    }
     void load(){load(false);}
     private void load(boolean automatic){
         if(!access()){render();return;}
@@ -229,11 +285,14 @@ public class Main extends Ui {
         // 用旧对象取代正在进行的数据库重读；把媒体通知留到新清单生效后再核对。
         if(automatic&&reading&&readingFromDb){refreshDue=true;fullRefresh=true;return;}
         // 较新的请求会作废前一个请求。两者有重叠时必须全量核对，否则可能漏掉前一次通知。
-        Uri single=automatic&&!fullRefresh&&!reading?changedItem:null;
-        reading=true;readingFromDb=!automatic;changedItem=null;fullRefresh=false;
+        long revision=db.editRevision();requestedRevision=revision;
+        int grants=fullGrants();
+        boolean reload=!automatic||revision!=loadedRevision||grants!=loadedGrants;
+        Uri single=!reload&&!fullRefresh&&!reading?changedItem:null;
+        reading=true;readingFromDb=reload;changedItem=null;fullRefresh=false;
         int request=++libraryQuery,started=epoch;
         // 手动重读（包括编辑后、授权变更后）始终以数据库为准；自动刷新只装载差量。
-        List<Media> previous=automatic&&loaded?new ArrayList<>(library):null;
+        List<Media> previous=!reload&&loaded?new ArrayList<>(library):null;
         io.execute(()->{
             if(request!=libraryQuery)return;
             List<Media> list;
@@ -249,7 +308,7 @@ public class Main extends Ui {
                 if(started!=epoch){fullRefresh=true;return;}
                 if(automatic){
                     if(!foreground||deferRefresh()||inTrash){fullRefresh=true;refreshDue=true;return;}
-                    if(list==previous||loaded&&Media.sameLibrary(library,list)){
+                    if(!reload&&(list==previous||loaded&&Media.sameLibrary(library,list))){
                         // 相机处理、授权或文件暂不可读时，清单可能不变。每次回前台只额外补扫一轮，
                         // 不替换 Media 对象、不打断原扫描，也不让密集的媒体通知触发反复重试。
                         if(retryMetadata){retryMetadata=false;scanMetadata(new ArrayList<>(library),epoch);}
@@ -261,7 +320,7 @@ public class Main extends Ui {
                 Timeline.Position position=capturePosition(Collections.emptyList());
                 // 媒体发生变化或授权缩小时，不再展示旧检查中的文件引用。
                 if(cleanup!=null&&!cleanup.valid(list)){cleanup=null;fold=false;}
-                loaded=true;library=list;selected.clear();
+                loaded=true;loadedGrants=grants;loadedRevision=revision;library=list;selected.clear();
                 if(pendingImage!=null){
                     Uri requestImage=pendingImage;pendingImage=null;
                     ui.post(()->{if(!isDestroyed())ImageQuery.receive(this,requestImage);});
@@ -304,7 +363,7 @@ public class Main extends Ui {
         metadataDue=false;
         Timeline.Position current=capturePosition(Collections.emptyList());sort(library);
         // 保留输入框、光标和键盘；搜索线程自己的序号会丢弃旧结果。
-        if(tab==2&&input!=null&&subset==null){scrollRow=current.row;scrollY=current.offset;runSearch(true);}
+        if(tab==2&&input!=null&&subset==null){pendingPosition=current;runSearch(true);}
         else if(tab!=3||subset!=null)renderAt(current);
     }
     void remember(){
@@ -314,22 +373,21 @@ public class Main extends Ui {
         }
     }
     Timeline.Position capturePosition(Collection<Media> moving){
+        Set<String> skip=new HashSet<>();for(Media m:moving)skip.add(m.key);
+        return positionExcept(skip);
+    }
+    private Timeline.Position positionExcept(Set<String> skip){
+        // 搜索结果异步返回。中途的媒体库复查不能把尚未应用的锚点覆盖成第 0 行。
+        if(grid==null&&pendingPosition!=null)return pendingPosition;
         remember();
         Timeline.Position result=new Timeline.Position(scrollRow,scrollY);
         // 本来就在最上方时继续显示最新照片，不能让自动刷新把新增的整天藏在屏幕上方。
         if(scrollRow==0&&scrollY==0)return result;
         if(grid!=null&&grid.getAdapter() instanceof Tiles){
             Tiles tiles=(Tiles)grid.getAdapter();
-            if(!tiles.days.isEmpty())result.capture(tiles.rows,shown,moving,Math.max(3,grid.getChildCount()));
+            result.capture(tiles.rows,shown,skip,Math.max(3,grid.getChildCount()));
         }
         return result;
-    }
-    private void renderAt(Timeline.Position position){
-        scrollRow=position.row;scrollY=position.offset;render();
-        if(grid==null||!(grid.getAdapter() instanceof Tiles))return;
-        Tiles tiles=(Tiles)grid.getAdapter();
-        scrollRow=position.restore(tiles.rows,shown);
-        grid.setSelectionFromTop(scrollRow,scrollY);
     }
     void afterEdit(Timeline.Position position){
         if(showing)viewer.stop();
@@ -357,8 +415,11 @@ public class Main extends Ui {
         else if(tab!=0)navigate(0);
         else super.onBackPressed();
     }
-    void render(){
+    void render(){renderAt(null);}
+    private void renderAt(Timeline.Position position){
         if(isDestroyed())return;
+        pendingPosition=position;
+        if(position!=null){scrollRow=position.row;scrollY=position.offset;}
         lastSearch=null;queryId++;if(delayed!=null)ui.removeCallbacks(delayed);
         folded.clear();root.removeAllViews();window(false);grid=null;input=null;progress=null;
         if(!access()){
@@ -527,9 +588,13 @@ public class Main extends Ui {
     void buildGrid(boolean groups){buildGrid(groups,null);}
     void buildGrid(boolean groups,FrameLayout host){
         grid=new PhotoGrid(this);grid.setDivider(null);grid.setSelector(new ColorDrawable(0));
-        grid.setPadding(dp(3),0,dp(3),dp(12));grid.setAdapter(new Tiles(groups));
+        Tiles tiles=new Tiles(groups);
+        grid.setPadding(dp(3),0,dp(3),dp(12));grid.setAdapter(tiles);
         if(host!=null)host.addView(grid,MATCH,MATCH);
         else fill(groups||inTrash?root:results,grid);
+        if(pendingPosition!=null){
+            scrollRow=pendingPosition.restore(tiles.rows,shown);scrollY=pendingPosition.offset;pendingPosition=null;
+        }else scrollRow=Math.min(scrollRow,Math.max(0,tiles.getCount()-1));
         grid.setSelectionFromTop(scrollRow,scrollY);
     }
     class Tiles extends BaseAdapter {
@@ -648,7 +713,7 @@ public class Main extends Ui {
             public void beforeTextChanged(CharSequence s,int a,int b,int c){}
             public void afterTextChanged(Editable e){}
             public void onTextChanged(CharSequence s,int start,int before,int count){
-                query=s.toString().trim();exactTag=null;moreResults=hideScreenshots=false;selected.clear();bars();scrollRow=scrollY=0;runSearch(false);
+                query=s.toString().trim();exactTag=null;moreResults=hideScreenshots=false;selected.clear();bars();pendingPosition=null;scrollRow=scrollY=0;runSearch(false);
             }
         });
         runSearch(!query.isEmpty());
@@ -874,7 +939,7 @@ public class Main extends Ui {
                 if(Indexer.active){toast("请先暂停分析");return;}
                 work("正在清除分析结果…",()->{
                     AutoIndexJob.set(this,false);
-                    db.clearAnalysis();Engine.clearTextCache();
+                    db.clearAnalysis();Indexer.clearFailures(this);Engine.clearTextCache();
                     SharedPreferences.Editor cleanup=p.edit();
                     for(String k:p.getAll().keySet())if(k.startsWith("person:"))cleanup.remove(k);
                     Indexer.counts=null;Indexer.status="索引已清除";cleanup.putString("lastIndex",Indexer.status).apply();
@@ -956,8 +1021,8 @@ public class Main extends Ui {
         }
         if(request==ReadText.SAVE){
             String export=pendingText;pendingText=null;
-            if(export==null)export=ReadText.takePending(this);
-            else new java.io.File(getCacheDir(),"pending-ocr.txt").delete();
+            if(export==null&&result==RESULT_OK)export=ReadText.takePending(this);
+            else pendingTextFile().delete();
             if(result==RESULT_OK&&export!=null&&data!=null)ReadText.export(this,data.getData(),export);
             else if(result==RESULT_OK&&export==null)toast("导出内容已失效，请重新提取文字");
             return;
@@ -968,13 +1033,11 @@ public class Main extends Ui {
             else if(cancel!=null)cancel.run();
             else toast("已取消本次写入授权");
         }else if(request==DELETE_FOREVER){
-            Set<String> keys=new HashSet<>(p.getStringSet(DELETE_KEYS,Collections.emptySet()));
-            p.edit().remove(DELETE_KEYS).apply();
+            Set<String> keys=new HashSet<>(p.getStringSet(deleteKey(),Collections.emptySet()));
+            p.edit().remove(deleteKey()).apply();
             if(result!=RESULT_OK)return;
-            epoch++;trashQuery++;
-            if(showing)viewer.stop();
-            viewer=null;showing=false;selected.clear();images.evictAll();
-            if(keys.isEmpty()){recentlyDeleted();return;}
+            images.evictAll();afterRemoval(keys,true);
+            if(keys.isEmpty()){readTrash();return;}
             work("正在核对删除结果…",()->{
                 Set<String> deleted;
                 try{deleted=trashIndex.confirmPermanent(keys);}
@@ -989,17 +1052,13 @@ public class Main extends Ui {
                 }
                 toast(deleted.size()==keys.size()?"已永久删除 "+deleted.size()+" 项":
                         "已确认删除 "+deleted.size()+" 项，其余项目请检查系统回收站");
-            },this::recentlyDeleted);
+            },this::readTrash);
         }else if(request==45||request==47){
-            Set<String> keys=new HashSet<>(p.getStringSet("trashRequest",Collections.emptySet()));
-            p.edit().remove("trashRequest").apply();
+            Set<String> keys=new HashSet<>(p.getStringSet(trashKey(),Collections.emptySet()));
+            p.edit().remove(trashKey()).apply();
             if(result!=RESULT_OK)return;
-            epoch++;
-            if(showing)viewer.stop();
-            viewer=null;showing=false;selected.clear();
+            afterRemoval(keys,request==47);
             if(request==45){
-                library.removeIf(m->keys.contains(m.key));
-                navigate(0);
                 if(!io.isShutdown())io.execute(()->{
                     try{
                         Set<String> confirmed=Media.trashKeys(this);
@@ -1012,9 +1071,24 @@ public class Main extends Ui {
                 load();
             }else{
                 toast("恢复后将自动复用已有索引");
-                navigate(1);load();
+                readTrash();load();
             }
         }
+    }
+    private void afterRemoval(Set<String> keys,boolean fromTrash){
+        // 在关闭大图、修改清单之前记住仍留在屏幕上的邻居。系统回查后再按实际清单校正。
+        Timeline.Position position=positionExcept(keys);
+        epoch++;trashQuery++;searchPending=false;
+        if(viewer!=null)viewer.stop();
+        viewer=null;showing=false;selected.clear();
+        if(fromTrash){
+            tab=1;inTrash=true;
+            if(trashItems!=null){trashItems=new ArrayList<>(trashItems);trashItems.removeIf(m->keys.contains(m.key));}
+        }else{
+            library.removeIf(m->keys.contains(m.key));
+            if(similar!=null){similar.refreshSimilar(library);syncSimilarKeys();}
+        }
+        renderAt(position);
     }
     void reset(){if(showing)viewer.stop();showing=false;selected.clear();navigate(0);load();}
     void fileActions(List<Media> items){
@@ -1089,10 +1163,10 @@ public class Main extends Ui {
             if(!inTrash)return;
             try{
                 PendingIntent action=MediaStore.createDeleteRequest(getContentResolver(),uris);
-                p.edit().putStringSet(DELETE_KEYS,keys).commit();
+                if(!p.edit().putStringSet(deleteKey(),keys).commit())throw new IllegalStateException("无法记录删除请求");
                 startIntentSenderForResult(action.getIntentSender(),DELETE_FOREVER,null,0,0,0);
             }catch(RuntimeException|IntentSender.SendIntentException e){
-                p.edit().remove(DELETE_KEYS).apply();
+                p.edit().remove(deleteKey()).apply();
                 toast("无法申请永久删除，请尝试分批选择或用系统图库操作");
             }
         });
@@ -1137,10 +1211,10 @@ public class Main extends Ui {
             for(Media m:targets){uris.add(m.uri);keys.add(m.key);}
             try{
                 PendingIntent action=MediaStore.createTrashRequest(getContentResolver(),uris,!restore);
-                p.edit().putStringSet("trashRequest",keys).commit();
+                if(!p.edit().putStringSet(trashKey(),keys).commit())throw new IllegalStateException("无法记录回收请求");
                 startIntentSenderForResult(action.getIntentSender(),restore?47:45,null,0,0,0);
             }catch(RuntimeException|IntentSender.SendIntentException ex){
-                p.edit().remove("trashRequest").apply();
+                p.edit().remove(trashKey()).apply();
                 toast("系统未能处理请求，请尝试分批选择或用系统图库操作");return;
             }
             proceed.run();
@@ -1160,7 +1234,8 @@ public class Main extends Ui {
                     if(!inTrash||id!=trashQuery||isDestroyed())return;
                     if(deferRefresh()){refreshDue=true;return;}
                     if(trashError==null&&trashItems!=null&&Media.sameLibrary(trashItems,list))return;
-                    remember();trashItems=list;trashError=null;render();
+                    Timeline.Position position=capturePosition(Collections.emptyList());
+                    trashItems=list;trashError=null;renderAt(position);
                 });
             }catch(RuntimeException ex){
                 ui.post(()->{

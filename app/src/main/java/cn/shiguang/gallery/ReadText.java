@@ -116,8 +116,8 @@ final class ReadText {
             else if(page[0]!=null&&page[0].preview!=null&&!page[0].preview.isRecycled())page[0].preview.recycle();
         },()->cancelled.set(true));
     }
-    static String takePending(Context c){
-        File f=new File(c.getCacheDir(),"pending-ocr.txt");
+    static String takePending(Main a){
+        File f=a.pendingTextFile();
         if(!f.isFile())return null;
         try(ByteArrayOutputStream buf=new ByteArrayOutputStream();InputStream in=new FileInputStream(f)){
             Metadata.copy(in,buf);return new String(buf.toByteArray(),java.nio.charset.StandardCharsets.UTF_8);
@@ -189,20 +189,17 @@ final class ReadText {
         LinearLayout row=a.row();s.footer.addView(row);row.addView(a.pill("复制全部",true,()->copy(text)),a.weight());
         a.space(row,8);row.addView(a.pill("导出 TXT",true,()->{
             a.pendingText=text;
-            try(OutputStream out=new FileOutputStream(new File(a.getCacheDir(),"pending-ocr.txt"))){
+            try(OutputStream out=new FileOutputStream(a.pendingTextFile())){
                 out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            }catch(IOException ignored){}
+            }catch(IOException failed){a.pendingTextFile().delete();}
             try{a.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain").addCategory(Intent.CATEGORY_OPENABLE)
                     .putExtra(Intent.EXTRA_TITLE,"拾光文字_"+System.currentTimeMillis()+".txt"),SAVE);}
-            catch(ActivityNotFoundException e){a.pendingText=null;new File(a.getCacheDir(),"pending-ocr.txt").delete();a.toast("没有可用的文档保存应用");}
+            catch(ActivityNotFoundException e){a.pendingText=null;a.pendingTextFile().delete();a.toast("没有可用的文档保存应用");}
         }),a.weight());s.open();
     }
     static void export(Main a,Uri uri,String text){
         if(uri==null||!"content".equals(uri.getScheme())){a.toast("保存位置无效");return;}
-        a.work("导出文字…",()->{
-            try(OutputStream out=a.getContentResolver().openOutputStream(uri,"wt")){
-                if(out==null)throw new IOException("无法创建文档");out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            }
-        },()->a.toast("文字已导出"));
+        a.work("导出文字…",()->NewDocument.write(a,uri,text.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                ()->a.toast("文字已导出"));
     }
 }

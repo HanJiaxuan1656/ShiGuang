@@ -11,8 +11,10 @@ import static cn.shiguang.gallery.Media.*;
 final class SearchFilters {
     private static final Pattern FIELD=Pattern.compile("(?:^|\\s)(标签|人物|地点|类型|时间|日期)[:：]([^\\s]+)");
     private static final String SAVED="(?:保存|下载|收到|导入)的?",SHOT="(?:拍摄|拍|录制|录)的";
-    private static final Pattern SAVED_AT=Pattern.compile("^((?:(?:"+NaturalFilters.WEEKDAY+"|"+NaturalFilters.CLOCK+")\\s*){1,2})"+SAVED);
-    private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:"+SearchIntent.DATE_PREFIX+"|"+SAVED+"\\s*|收藏的\\s*|"+SHOT+"\\s*)*(?="+SearchIntent.CHANNEL_PREFIX+")");
+    private static final String TIME_OF_WEEK="(?:"+NaturalFilters.WEEKDAY+"|"+NaturalFilters.CLOCK+")";
+    private static final Pattern SAVED_AT=Pattern.compile("^((?:"+TIME_OF_WEEK+"\\s*){1,2})"+SAVED);
+    // 先隔离“周末保存的文字：教学视频”中的正文，再识别类型，避免把末尾的“视频”当作筛选条件。
+    private static final Pattern CHANNEL=Pattern.compile("(?:^|\\s)(?:"+SearchIntent.DATE_PREFIX+"|"+TIME_OF_WEEK+"的?\\s*|"+SAVED+"\\s*|收藏的\\s*|"+SHOT+"\\s*)*(?="+SearchIntent.CHANNEL_PREFIX+")");
     private static final Pattern REQUEST=Pattern.compile("^(?:请)?(?:(?:帮我|给我)(?:找|查找|搜索)(?:一下)?|找一下|找一找|找找|查找一下|搜索一下)\\s*(?=.+)");
     final Set<String> tags=new LinkedHashSet<>(),people=new LinkedHashSet<>(),places=new LinkedHashSet<>();
     final List<String> types=new ArrayList<>();

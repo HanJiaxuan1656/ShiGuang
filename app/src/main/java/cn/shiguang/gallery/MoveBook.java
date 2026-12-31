@@ -126,6 +126,7 @@ final class MoveBook {
             row(out,"header",MODEL,ai,library.size(),MoveJournal.token(origin));
             for(Map.Entry<String,?> e:prefs.entrySet()){
                 String k=e.getKey();Object v=e.getValue();
+                if(k.equals("history")&&!Boolean.TRUE.equals(prefs.get("historyOn")))continue;
                 if(k.startsWith("album:")&&v instanceof Set){
                     String album=k.substring(6);row(out,"album",album);
                     for(Object key:(Set<?>)v){referenced.add((String)key);memberships.computeIfAbsent((String)key,x->new ArrayList<>()).add(album);}
@@ -296,7 +297,7 @@ final class MoveBook {
             if(existing.containsKey(key)&&!v.equals(existing.get(key))){
                 result.conflict(key.startsWith("person:")?"人物命名":"偏好或规则："+key);continue;
             }
-            if(key.equals("history")&&(Boolean.FALSE.equals(existing.get("historyOn"))||Boolean.FALSE.equals(settings.get("historyOn")))){result.conflict("搜索历史已关闭");continue;}
+            if(key.equals("history")&&(Boolean.FALSE.equals(existing.get("historyOn"))||!Boolean.TRUE.equals(settings.get("historyOn")))){result.conflict("搜索历史已关闭");continue;}
             if(!journal.firstPreference(null,key,v)||existing.containsKey(key))continue;
             if(v instanceof String)edit.putString(key,(String)v);
             else if(v instanceof Boolean)edit.putBoolean(key,(Boolean)v);
@@ -381,7 +382,7 @@ final class MoveBook {
                 }
                 rows(file,new Importer());active();db.setTransactionSuccessful();
             }finally{db.endTransaction();}
-            store.recheckIndexes();
+            store.recheckIndexes();store.edited();
         }
         for(Map.Entry<String,Set<String>> e:members.entrySet())edit.putStringSet("album:"+e.getKey(),e.getValue());
         if(!edit.commit())throw new IOException("整理设置未保存，请检查空间后重新迁移");

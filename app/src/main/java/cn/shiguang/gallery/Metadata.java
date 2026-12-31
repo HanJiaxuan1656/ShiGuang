@@ -1,6 +1,7 @@
 package cn.shiguang.gallery;
 
 import android.content.*;
+import android.database.Cursor;
 import android.graphics.*;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
@@ -168,6 +169,8 @@ final class Metadata {
                 }catch(Exception ignored){}finally{r.release();}
             }
         }
+        // 自定义 XMP 和部分系统返回的 EXIF 仍可能带坐标。仅本机的手填值由上层单独叠加。
+        if(!original)q.remove("gps");
         return q;
     }
     static JSONObject scan(Context ctx,Media m,boolean original)throws Exception{
@@ -490,6 +493,7 @@ final class Metadata {
             dst=resolver.insert(collection,v);
         }
         if(dst==null)throw new IOException("无法新建");
+        boolean discardPending=true;
         try{
             // 普通另存边写边计算源文件摘要；恢复副本仍以写入日志里的原件摘要为准。
             // 写入流正常关闭并不保证系统实际保存了全部字节，校验通过之前保持待发布状态。
@@ -503,12 +507,26 @@ final class Metadata {
                     "副本回读校验失败，未发布到系统图库":"恢复副本校验失败，临时原件已保留");
             if(replacement!=null){replacement.copyHash=source;replacement.copyBytes=file.length();}
             v.clear();v.put("is_pending",0);
-            // 写完流不等于副本已发布。更新 0 行也不会抛异常，不能把它计为成功。
-            if(resolver.update(dst,v,null,null)!=1)throw new IOException("副本未能发布到系统图库");
-            return dst;
+            // 系统可能已经发布成功却丢失回执。只有确认仍待发布时才清理，绝不盲删或再次写入。
+            discardPending=false;
+            Exception failure;
+            try{
+                if(resolver.update(dst,v,null,null)==1)return dst;
+                failure=new IOException("副本未能发布到系统图库");
+            }catch(RuntimeException lost){failure=lost;}
+            try(Cursor row=resolver.query(dst,new String[]{"_id","is_pending","_size"},null,null,null)){
+                if(row!=null&&row.getCount()==1&&row.moveToFirst()&&!row.isNull(0)&&!row.isNull(1)
+                        &&row.getLong(0)==ContentUris.parseId(dst)){
+                    discardPending=row.getInt(1)==1;
+                    if(row.getInt(1)==0&&row.getLong(2)==file.length()){
+                        InputStream confirmed=resolver.openInputStream(dst);
+                        if(confirmed!=null&&source.equals(hash(confirmed,file.length())))return dst;
+                    }
+                }
+            }catch(Exception unavailable){failure.addSuppressed(unavailable);}
+            throw new IOException(discardPending?"副本未能发布到系统图库":"副本发布状态未知，请先核对系统图库，不要重复另存",failure);
         }catch(Exception ex){
-            // 只清理本次新建且仍待发布的副本；保留原始失败原因。
-            try{resolver.delete(dst,"is_pending=1",null);}catch(RuntimeException cleanup){ex.addSuppressed(cleanup);}
+            if(discardPending)try{resolver.delete(dst,"is_pending=1",null);}catch(RuntimeException cleanup){ex.addSuppressed(cleanup);}
             throw ex;
         }
     }

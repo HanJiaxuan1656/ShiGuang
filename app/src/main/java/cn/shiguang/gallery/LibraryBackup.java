@@ -43,14 +43,7 @@ final class LibraryBackup {
                 byte[] bytes=saved[0].json.toString().getBytes(StandardCharsets.UTF_8);
                 if(bytes.length>LIMIT)throw new IOException("备份超过 16 MB，请减少本次授权的媒体范围");
                 parse(new ByteArrayInputStream(bytes));
-                try(OutputStream out=a.getContentResolver().openOutputStream(uri,"wt")){
-                    if(out==null)throw new IOException("无法写入选中的备份文件");out.write(bytes);out.flush();
-                }
-                try(InputStream check=a.getContentResolver().openInputStream(uri)){
-                    if(check==null)throw new IOException("备份保存后无法回读校验");
-                    String expected=MoveTransfer.digest(bytes),actual=Metadata.hash(check,bytes.length);
-                    if(!expected.equals(actual))throw new IOException("备份回读校验不一致，请换个位置重新导出");
-                }
+                NewDocument.write(a,uri,bytes);
             },()->a.showText("备份已保存","已备份 "+saved[0].count+" 项媒体的整理记录。\n不可见或无法读取而跳过："+
                     saved[0].skipped+" 项。\n请另外保留照片和视频原件。"));
         }else{
@@ -350,7 +343,7 @@ final class LibraryBackup {
                                 android.database.sqlite.SQLiteDatabase d=a.db.getWritableDatabase();
                                 d.execSQL("REPLACE INTO info VALUES (?,?)",new Object[]{item.key,oldMeta.toString()});
                                 d.execSQL("DELETE FROM edit_history WHERE batch=? AND k=?",new Object[]{history.batch,item.key});
-                                item.meta=oldMeta;
+                                item.meta=oldMeta;a.db.edited();
                             }
                         }catch(RuntimeException ignored){}
                     });

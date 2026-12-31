@@ -89,8 +89,7 @@ final class MotionTools {
         s.option("share","分享为视频","仅分享 MP4 片段",()->share(false));
         s.option("share","分享为 GIF","最长 6 秒，最多 48 帧，无声循环",()->share(true));s.open();
     }
-    static File extract(Main a,Media m)throws Exception{
-        if(!a.has("ACCESS_MEDIA_LOCATION"))throw new IOException("请先允许「读取照片原件位置」以提取动态片段");
+    private static File extract(Main a,Media m)throws Exception{
         long offset=m.meta.optLong("motion");
         if(offset<=0||offset>=m.size)throw new IOException("未找到可用的动态片段");
         File f=File.createTempFile("motion-",".mp4",a.getCacheDir());
@@ -102,12 +101,19 @@ final class MotionTools {
             Metadata.verifyMovie(f);ok=true;return f;
         }finally{if(!ok)f.delete();}
     }
+    private void checkPhoto()throws IOException{
+        if(viewer.serial!=token)throw new IOException("动态照片已切换，请重新选择");
+        Media.requireCurrent(a,Collections.singletonList(photo),false);
+    }
     File ensure()throws Exception{
-        File active=viewer.useTemp();
+        if(!a.has("ACCESS_MEDIA_LOCATION"))throw new IOException("请先允许「读取照片原件位置」以提取动态片段");
+        checkPhoto();
+        File active=viewer.useTemp(token);
         if(active!=null)return active;
         File created=extract(a,photo);
-        viewer.setTemp(created);
-        active=viewer.useTemp();
+        try{checkPhoto();}catch(Exception changed){created.delete();throw changed;}
+        viewer.setTemp(token,created);
+        active=viewer.useTemp(token);
         if(active==null)throw new IOException("动态片段已关闭");
         return active;
     }
@@ -158,7 +164,7 @@ final class MotionTools {
                 try{
                     loader.execute(()->{
                         if(id!=revision.get())return;
-                        File file=viewer.useTemp();
+                        File file=viewer.useTemp(token);
                         if(file==null){a.ui.post(()->{if(id==revision.get())position.setText("动态片段已关闭");});return;}
                         try(MediaMetadataRetriever r=reader(file)){
                             Bitmap bitmap=frame(r,i);
@@ -188,7 +194,7 @@ final class MotionTools {
     void save(int index){
         a.work("正在保存静态图…",()->{
             Bitmap bitmap;
-            if(index<0)bitmap=Engine.photo(a,photo,6144,16000000);
+            if(index<0){checkPhoto();bitmap=Engine.photo(a,photo,6144,16000000);}
             else{
                 File file=ensure();
                 try(MediaMetadataRetriever r=reader(file)){bitmap=frame(r,index);}
@@ -201,7 +207,7 @@ final class MotionTools {
                     if(android.os.Build.VERSION.SDK_INT>=34&&bitmap.hasGainmap())bitmap.setGainmap(null);
                     if(!bitmap.compress(Bitmap.CompressFormat.JPEG,97,out))throw new IOException("无法编码图片");
                 }
-                Metadata.duplicate(a,photo,f,"拾光","选图_"+System.currentTimeMillis()+".jpg");
+                checkPhoto();Metadata.duplicate(a,photo,f,"拾光","选图_"+System.currentTimeMillis()+".jpg");
             }finally{bitmap.recycle();if(f!=null)f.delete();}
         },()->a.toast("已另存到 DCIM/拾光"));
     }
@@ -237,7 +243,7 @@ final class MotionTools {
                     if(gif)try(MediaMetadataRetriever r=reader(file)){gif(r,stream);}
                     else try(FileInputStream in=new FileInputStream(file)){Metadata.copy(in,stream);}
                 }
-                ok=true;
+                checkPhoto();ok=true;
             }finally{viewer.releaseTemp(file);if(!ok)out.delete();}
         },()->a.send(new ArrayList<>(Collections.singletonList(Uri.parse("content://cn.shiguang.gallery.out/"+out.getName())))));
     }
