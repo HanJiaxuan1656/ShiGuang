@@ -17,40 +17,25 @@ final class CollectionsPage {
         for(Media m:a.library)if(keys.contains(m.key))list.add(m);return list;
     }
     void albums(LinearLayout l){
-        Map<String,List<Media>> tags=new LinkedHashMap<>();
-        List<Media> favs=new ArrayList<>(),videos=new ArrayList<>(),motion=new ArrayList<>();
-        for(Media m:a.library){
-            if(a.fav(m))favs.add(m);if(m.video)videos.add(m);if(m.motion())motion.add(m);
-            for(String tag:split(m.tags()))tags.computeIfAbsent(tag,k->new ArrayList<>()).add(m);
-        }
-        LinearLayout row=a.row();l.addView(row);a.pad(row,0,9);
-        row.addView(tile("heart","收藏",favs,Main.AlbumKind.FAVORITES),a.weight());a.space(row,8);
-        row.addView(tile("play","视频",videos,Main.AlbumKind.VIDEOS),a.weight());a.space(row,8);
-        row.addView(tile("photo","动态",motion,Main.AlbumKind.MOTION),a.weight());
-        if(android.os.Build.VERSION.SDK_INT>=30)
-            l.addView(a.menu("trash","最近删除","Android 回收站 · 通常保留 30 天",a::recentlyDeleted));
-        l.addView(a.menu("albums","系统文件夹","相机、微信、截图、下载等实际存储位置",()->new SmartAlbums(a).folders()));
-        l.addView(a.menu("filter","智能相册","按时间、来源、类型、大小和标签自动归类",()->new SmartAlbums(a).open()));
-        l.addView(a.menu("select","全部标签",tags.size()+" 个标签",()->{
-            Ui.Sheet s=a.new Sheet("全部标签");
-            if(tags.isEmpty())s.box.addView(a.body("在照片详情中添加标签后，这里就会出现对应相册。"));
-            for(String t:tags.keySet())s.option("photo",t,tags.get(t).size()+" 项",()->a.album(t,tags.get(t),Main.AlbumKind.TAG));s.open();
-        }));
-        l.addView(a.menu("edit","标签管理","合并、改名、分组和颜色",()->new Tags(a).center()));
-        a.section(l,"我的相册");
-        // 建一次成员位置表。避免对每个虚拟相册都遍历整座图库，长列表也只请求屏幕附近的封面。
-        Map<String,?> prefs=a.p.getAll();List<String> names=new ArrayList<>();
-        for(String k:prefs.keySet())if(k.startsWith("album:"))names.add(k.substring(6));
+        // 封面在最前面，多于一行时可展开同一张列表，仍然按可见行加载缩略图。
+        List<String> names=new ArrayList<>();
+        for(String k:a.p.getAll().keySet())if(k.startsWith("album:"))names.add(k.substring(6));
         Collections.sort(names);
+        LinearLayout header=a.row();l.addView(header);header.addView(a.heading("我的相册"),a.weight());
         if(names.isEmpty()){
-            l.addView(a.menu("plus","新建虚拟相册","保留原始文件位置",this::create));
-            ScrollView scroll=new ScrollView(a);scroll.addView(l);a.fill(a.root,scroll);return;
+            l.addView(a.menu("plus","新建虚拟相册","同一张照片可以加入多个相册",this::create));
+            categories(l);
+            ScrollView scroll=new ScrollView(a);scroll.setVerticalScrollBarEnabled(false);scroll.addView(l);a.fill(a.root,scroll);return;
         }
         Map<String,Integer> position=new HashMap<>();
         for(int i=0;i<a.library.size();i++)position.put(a.library.get(i).key,i);
-        ListView list=new ListView(a);list.setDivider(null);list.addHeaderView(l,null,false);
-        list.setAdapter(new BaseAdapter(){
-            public int getCount(){return (names.size()+1)/2;}
+        class Covers extends BaseAdapter {
+            boolean expanded;
+            TextView toggle;
+            void toggleAll(){
+                expanded=!expanded;toggle.setText(expanded?"收起":"全部 "+names.size());notifyDataSetChanged();
+            }
+            public int getCount(){return expanded?(names.size()+1)/2:1;}
             public Object getItem(int i){return names.get(i*2);}
             public long getItemId(int i){return i;}
             public View getView(int i,View recycled,ViewGroup parent){
@@ -67,19 +52,52 @@ final class CollectionsPage {
                 }
                 return line;
             }
-        });
+        }
+        Covers covers=new Covers();
+        if(names.size()>2){
+            covers.toggle=a.textAction("全部 "+names.size(),covers::toggleAll);header.addView(covers.toggle);
+        }
+        LinearLayout footer=a.col();a.pad(footer,18,0);categories(footer);
+        ListView list=new ListView(a);list.setDivider(null);list.setVerticalScrollBarEnabled(false);
+        list.addHeaderView(l,null,false);list.addFooterView(footer,null,false);list.setAdapter(covers);
         a.fill(a.root,list);
     }
+    private void categories(LinearLayout l){
+        Map<String,List<Media>> tags=new LinkedHashMap<>();
+        List<Media> favs=new ArrayList<>(),videos=new ArrayList<>(),motion=new ArrayList<>();
+        for(Media m:a.library){
+            if(a.fav(m))favs.add(m);if(m.video)videos.add(m);if(m.motion())motion.add(m);
+            for(String tag:split(m.tags()))tags.computeIfAbsent(tag,k->new ArrayList<>()).add(m);
+        }
+        LinearLayout row=a.row();l.addView(row);a.pad(row,0,6);
+        row.addView(tile("favorite","收藏",favs,Main.AlbumKind.FAVORITES),a.weight());a.space(row,8);
+        row.addView(tile("play","视频",videos,Main.AlbumKind.VIDEOS),a.weight());a.space(row,8);
+        row.addView(tile("live","动态",motion,Main.AlbumKind.MOTION),a.weight());
+        l.addView(a.heading("分类浏览"));
+        l.addView(a.menu("folder","系统文件夹","相机、微信、截图与下载",()->new SmartAlbums(a).folders()));a.rule(l,33);
+        l.addView(a.menu("spark","智能相册","按时间、来源和标签等自动归类",()->new SmartAlbums(a).open()));a.rule(l,33);
+        l.addView(a.menu("tag","全部标签",tags.size()+" 个标签",()->{
+            Ui.Sheet s=a.new Sheet("全部标签");
+            if(tags.isEmpty())s.box.addView(a.body("给照片或视频添加标签后，这里就会出现对应相册。"));
+            for(String t:tags.keySet())s.option("photo",t,tags.get(t).size()+" 项",()->a.album(t,tags.get(t),Main.AlbumKind.TAG));s.open();
+        }));a.rule(l,33);
+        l.addView(a.menu("edit","标签管理","合并、改名、分组和颜色",()->new Tags(a).center()));
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            a.rule(l,33);l.addView(a.menu("trash","最近删除","系统回收站 · 通常保留 30 天",a::recentlyDeleted));
+        }
+        a.space(l,12);
+    }
     View tile(String icon,String name,List<Media> list,Main.AlbumKind kind){
-        LinearLayout l=a.col();l.setBackground(a.bg(a.tint,18));a.pad(l,12,13);l.addView(a.glyph(icon,22,a.accent),a.dp(28),a.dp(27));a.space(l,12);
-        l.addView(a.txt(name+"  "+list.size(),14,a.accent,true));a.click(l,()->a.album(name,list,kind));return l;
+        LinearLayout l=a.col();l.setBackground(a.bg(a.faint,14));a.pad(l,11,12);l.addView(a.glyph(icon,21,a.accent),a.dp(23),a.dp(23));a.space(l,8);
+        l.addView(a.txt(name+"  "+list.size(),13,a.ink,true));a.click(l,()->a.album(name,list,kind));return l;
     }
     View cover(String name,int count,Media first){
             LinearLayout card=a.col();
-            ImageView image=new ImageView(a);image.setBackground(a.bg(a.faint,16));image.setClipToOutline(true);
-            if(first!=null){a.thumb(first,image);image.setBackground(a.bg(a.faint,16));}
-            card.addView(image,MATCH,Math.min(a.dp(165),a.width()/3));a.space(card,7);
-            TextView label=a.txt(name+"  ·  "+count,14,a.ink,true);label.setSingleLine();label.setEllipsize(android.text.TextUtils.TruncateAt.END);card.addView(label);a.space(card,17);
+            FrameLayout frame=new FrameLayout(a);frame.setBackground(a.bg(a.faint,13));frame.setClipToOutline(true);
+            if(first!=null){ImageView image=new ImageView(a);a.thumb(first,image);frame.addView(image,MATCH,MATCH);}
+            else frame.addView(a.glyph("albums",30,a.muted),MATCH,MATCH);
+            card.addView(frame,MATCH,Math.min(a.dp(165),a.width()/3));a.space(card,7);
+            TextView label=a.txt(name+"  ·  "+count,14,a.ink,true);label.setSingleLine();label.setEllipsize(android.text.TextUtils.TruncateAt.END);card.addView(label);a.space(card,9);
             a.click(card,()->a.album(name,members(name),Main.AlbumKind.VIRTUAL));
             card.setOnLongClickListener(v->{
                 new AlertDialog.Builder(a).setTitle("移除虚拟相册「"+name+"」？").setMessage("照片和视频仍保留在原位置。").setNegativeButton("取消",null).setPositiveButton("移除",(d,i)->{a.p.edit().remove("album:"+name).apply();a.render();}).show();return true;});

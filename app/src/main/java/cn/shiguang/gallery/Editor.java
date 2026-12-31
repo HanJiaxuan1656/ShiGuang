@@ -1,7 +1,12 @@
 package cn.shiguang.gallery;
 
 import android.app.*;
+import android.graphics.Typeface;
 import android.net.Uri;
+import android.text.*;
+import android.text.style.*;
+import android.view.*;
+import android.view.inputmethod.*;
 import android.widget.*;
 import android.os.Build;
 import org.json.*;
@@ -19,20 +24,25 @@ final class Editor {
     // 1970 年以前的时间戳为负，只有 null 表示用户没改这个字段。
     Long day,hour;
     Ui.Sheet s;
-    TextView dateButton,timeButton,shiftButton,saveButton;
+    TextView dateButton,timeButton,shiftButton,saveButton,saveHint,moreHint;
+    LinearLayout more;
+    View moreArrow;
     Editor(Main activity,List<Media> input){a=activity;items=new ArrayList<>(input);}
     String common(String key){
         String value=items.get(0).str(key);
         for(Media m:items)if(!value.equals(m.str(key)))return null;
         return value;
     }
-    void add(String key,String label){
+    EditText field(String key,String label){
         String value=common(key);
-        if(!key.equals("tags"))s.box.addView(a.txt(label.split("[，, （]")[0],13,a.muted,false));
         String old=value==null?"":value;
-        if(value==null&&key.equals("tags"))s.box.addView(a.body("原标签不同，留空保留各自的标签"));
         EditText e=a.field(value==null&&!key.equals("tags")?"多项不同，留空保留各自的值":label,old);
-        initial.put(key,old.trim());fields.put(key,e);titles.put(key,label);s.box.addView(e);a.space(s.box,7);
+        initial.put(key,old.trim());fields.put(key,e);titles.put(key,label);
+        return e;
+    }
+    void add(String key,String label){
+        EditText e=field(key,label);
+        more.addView(a.txt(title(key),13,a.muted,false));a.space(more,5);more.addView(e);a.space(more,12);
     }
     Map<Media,String> plannedTags,previousTags;
     String rememberTags,renameFrom,renameTo;
@@ -57,45 +67,156 @@ final class Editor {
     }
     void form(){
         boolean hasVideo=items.stream().anyMatch(m->m.video);
-        s=a.new Sheet(items.size()==1?"编辑信息":"批量编辑  ·  "+items.size()+" 项");
+        boolean single=items.size()==1;
+        s=a.new Sheet(single?(hasVideo?"编辑视频信息":"编辑照片信息"):"批量编辑  ·  "+items.size()+" 项");
+        s.wrap.setFocusableInTouchMode(true);s.wrap.requestFocus();
+        if(single)s.preview(items.get(0));else batchHeader();
+        tagInput();
+        if(!single)s.option("select","追加、删除或合并标签","进入独立标签操作，未保存的其他输入会丢弃",()->new Tags(a).edit(items));
+        a.space(s.box,8);
+        LinearLayout placeRow=infoRow("pin","地点");
+        EditText place=field("place","地点名称，例如 洛阳 · 应天门");
+        place.setBackground(null);place.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);a.pad(place,0,8);
+        place.setHorizontallyScrolling(false);place.setMaxLines(3);
+        place.setOnFocusChangeListener((v,focused)->{
+            place.setHorizontallyScrolling(focused);place.setMaxLines(focused?1:3);
+            place.setGravity((focused?Gravity.START:Gravity.END)|Gravity.CENTER_VERTICAL);
+        });
+        a.click(placeRow,()->focus(place));
+        place.setImeOptions(EditorInfo.IME_ACTION_DONE);placeRow.addView(place,a.weight());a.rule(s.box,0);
+        timeFields();a.rule(s.box,0);advancedFields(hasVideo);update();
+        saveOptions(hasVideo);s.open();
+    }
+    private void timeFields(){
+        LinearLayout timeRow=infoRow("calendar","拍摄时间");
+        LinearLayout values=new LinearLayout(a){
+            @Override protected void onMeasure(int w,int h){
+                // 大字体或分屏时让两个完整的值分行，不把最后一位数字折到下一行。
+                float needed=dateButton.getPaint().measureText(dateButton.getText().toString())+
+                        timeButton.getPaint().measureText(timeButton.getText().toString())+a.dp(18);
+                setOrientation(MeasureSpec.getSize(w)<needed?VERTICAL:HORIZONTAL);
+                super.onMeasure(w,h);
+            }
+        };
+        values.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);timeRow.addView(values,a.weight());
+        dateButton=a.textAction("选择日期",this::date);timeButton=a.textAction("选择时间",this::time);
+        for(TextView button:new TextView[]{dateButton,timeButton}){
+            a.pad(button,0,5);button.setGravity(Gravity.CENTER_VERTICAL|Gravity.END);button.setTextColor(a.ink);
+            button.setTypeface(Typeface.DEFAULT);values.addView(button,WRAP,WRAP);
+        }
+        timeButton.setPaddingRelative(a.dp(15),0,0,0);
+    }
+    void batchHeader(){
         LinearLayout row=a.row();s.box.addView(row);
         for(int i=0;i<Math.min(5,items.size());i++){
-            ImageView image=new ImageView(a);a.thumb(items.get(i),image);row.addView(image,a.dp(47),a.dp(47));a.space(row,5);
+            ImageView image=new ImageView(a);a.thumb(items.get(i),image);image.setBackground(a.bg(a.faint,7));image.setClipToOutline(true);
+            row.addView(image,a.dp(40),a.dp(40));a.space(row,5);
         }
-        if(items.size()>5)row.addView(a.txt("+"+(items.size()-5),13,a.muted,false));
-        s.box.addView(a.body(items.size()==1?"只保存改动的字段。清空标签后保存即可移除标签。":"只修改填过的字段。不同的原值会分别保留，输入新标签将统一替换。"));
-        if(hasVideo)s.box.addView(a.body("本次默认仅保存在拾光内，可搜索、可撤销，不改原文件。所有视频都可手填标签和地点，无需原件位置权限。"));
-        if(items.size()>1)s.box.addView(a.menu("info","逐项查看原信息","",this::originals));
-        s.box.addView(a.txt("标签",16,a.ink,true));a.space(s.box,6);
-        add("tags","请添加标签，用空格分隔");
-        if(items.size()>1)s.option("select","追加、删除或合并标签","进入独立标签操作，未保存的其他输入会丢弃",()->new Tags(a).edit(items));
-        a.section(s.box,"拍摄时间与地点");
-        s.box.addView(a.menu("photo","从其他照片复制","选择日期、时间、地点或标签",this::reference));
-        LinearLayout r=a.row();s.box.addView(r);
-        dateButton=a.pill("选择日期",false,this::date);timeButton=a.pill("选择时间",false,this::time);
-        r.addView(dateButton,a.weight());a.space(r,7);r.addView(timeButton,a.weight());a.space(s.box,7);
-        shiftButton=a.pill("整体偏移 / 按顺序分配时间",false,this::shift);s.box.addView(shiftButton);a.space(s.box,9);
-        add("place","地点名称，例如 洛阳 · 应天门");add("gps","坐标（纬度,经度，WGS84）");
-        if(!a.has("ACCESS_MEDIA_LOCATION"))s.box.addView(a.menu("pin","读取原图位置","授权后重新打开编辑信息可查看原始 GPS",a::original));
-        s.box.addView(a.body("地点名称用于检索。要在地图显示准确位置，请填写坐标或复制参考照片的位置。"));
-        a.section(s.box,"更多信息");
+        if(items.size()>5)row.addView(a.txt("+"+(items.size()-5),13,a.muted,false),a.weight());
+        s.box.addView(a.menu("info","逐项查看原信息","只修改填过的字段，不同的原值会分别保留。",this::originals));
+    }
+    private void focus(EditText input){
+        input.requestFocus();input.setSelection(input.length());
+        a.getSystemService(InputMethodManager.class).showSoftInput(input,InputMethodManager.SHOW_IMPLICIT);
+    }
+    void tagInput(){
+        LinearLayout head=a.row();s.box.addView(head);head.addView(a.txt("标签",15,a.ink,true),a.weight());
+        TextView copy=a.textAction("从其他照片复制",this::reference);copy.setTextSize(13);a.pad(copy,0,4);head.addView(copy);
+        if(items.size()>1)s.box.addView(a.body(common("tags")==null?"原标签不同，留空分别保留，输入新标签将统一替换。":"修改标签会应用到所有选中项。"));
+        EditText input=field("tags","请添加标签，用空格分隔");s.box.addView(input);
+        LinearLayout row=a.row();s.box.addView(row);
+        HorizontalScrollView strip=new HorizontalScrollView(a);strip.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips=a.row();strip.addView(chips);row.addView(strip,a.weight());
+        Runnable type=()->{
+            row.setVisibility(View.GONE);input.setVisibility(View.VISIBLE);focus(input);
+            if(input.length()>0&&!Character.isWhitespace(input.getText().charAt(input.length()-1)))input.append(" ");
+        };
+        TextView add=a.textAction("添加标签",type);a.pad(add,0,4);a.space(row,8);row.addView(add);
+        // 所有入口都读写同一个输入框，复制、删除、键入和保存不会各自维护一份标签。
+        Runnable refresh=()->{
+            Set<String> tags=split(input.getText().toString());
+            input.setVisibility(tags.isEmpty()?View.VISIBLE:View.GONE);row.setVisibility(tags.isEmpty()?View.GONE:View.VISIBLE);
+            chips.removeAllViews();int n=0;
+            for(String tag:tags){
+                if(n++==12){chips.addView(a.textAction("另有 "+(tags.size()-12)+" 个",type));break;}
+                TextView chip=a.pill(tag+"  ×",true,()->input.setText(Tags.apply(input.getText().toString(),1,tag,"")));
+                chip.setContentDescription("移除标签："+tag);chip.setTextSize(13);chip.setTypeface(Typeface.DEFAULT);
+                chip.setMaxLines(1);chip.setMaxWidth(a.dp(180));chip.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                chips.addView(chip);a.space(chips,6);
+            }
+        };
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        input.setOnEditorActionListener((v,id,event)->{
+            if(id!=EditorInfo.IME_ACTION_DONE)return false;
+            a.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(v.getWindowToken(),0);s.wrap.requestFocus();return true;
+        });
+        input.setOnFocusChangeListener((v,focused)->{if(!focused)refresh.run();});
+        input.addTextChangedListener(new TextWatcher(){
+            public void beforeTextChanged(CharSequence text,int start,int count,int after){}
+            public void onTextChanged(CharSequence text,int start,int before,int count){}
+            public void afterTextChanged(Editable text){if(!input.hasFocus())refresh.run();}
+        });
+        refresh.run();
+    }
+    LinearLayout infoRow(String icon,String title){
+        LinearLayout row=a.row();row.setMinimumHeight(a.dp(51));s.box.addView(row);
+        row.addView(a.glyph(icon,18,a.accent));a.space(row,10);row.addView(a.txt(title,14,a.ink,false));a.space(row,10);return row;
+    }
+    void advancedFields(boolean hasVideo){
+        LinearLayout toggle=a.row();a.pad(toggle,0,10);s.box.addView(toggle);
+        toggle.addView(a.glyph("details",18,a.accent));a.space(toggle,10);
+        LinearLayout labels=a.col();labels.addView(a.txt("更多信息",14,a.ink,false));a.space(labels,3);
+        moreHint=a.txt("",12,a.muted,false);labels.addView(moreHint);toggle.addView(labels,a.weight());
+        moreArrow=a.glyph("expand",17,a.muted);toggle.addView(moreArrow);
+        more=a.col();s.box.addView(more);
+        a.click(toggle,()->{
+            boolean open=more.getVisibility()!=View.VISIBLE;showMore(open);
+            if(open)s.scrollToSection(toggle);
+        });
+        shiftButton=a.pill("",false,this::shift);more.addView(shiftButton);a.space(more,12);
+        add("gps","坐标（纬度,经度，WGS84）");
+        if(!a.has("ACCESS_MEDIA_LOCATION"))more.addView(a.menu("pin","读取原图位置","授权后重新打开编辑信息可查看原始 GPS",a::original));
+        more.addView(a.body("地点名称用于检索。要在地图显示准确位置，请填写坐标或复制参考照片的位置。"));
         add("people","人物，多个名字用空格分隔");add("title","标题");add("note","文字描述");add("model","拍摄设备型号");add("author","摄影者");add("stars","评分 1–5");
-        s.box.addView(a.body(hasVideo?"常规 MP4 / MOV 可另存，Android 11 起也可选择覆盖。其他图库未必显示写入的信息。":"写入文件时，英文型号与摄影者同时写入 EXIF，中文及扩展信息写入 XMP。"));
-        update();
+        more.addView(a.body(hasVideo?"常规 MP4 / MOV 可另存，Android 11 起也可选择覆盖。其他图库未必显示写入的信息。":"写入文件时，英文型号与摄影者同时写入 EXIF，中文及扩展信息写入 XMP。"));
+        showMore(false);
+    }
+    void showMore(boolean open){
+        more.setVisibility(open?View.VISIBLE:View.GONE);moreArrow.setRotation(open?180:0);
+        moreArrow.setContentDescription(open?"收起":"展开");
+        if(!open)updateSummary();
+    }
+    void updateSummary(){
+        List<String> changed=new ArrayList<>();
+        if(offset!=0||step!=0)changed.add("时间偏移");
+        for(String key:changes().keySet())if(!key.equals("tags")&&!key.equals("place"))changed.add(title(key));
+        moreHint.setText(changed.isEmpty()?"人物、坐标、备注、时间偏移":"已修改："+String.join("、",changed));
+    }
+    void invalid(String key,String reason){
+        showMore(true);EditText field=fields.get(key);field.setError(reason);field.requestFocus();
+        field.post(()->field.requestRectangleOnScreen(new android.graphics.Rect(0,0,field.getWidth(),field.getHeight())));
+    }
+    void saveOptions(boolean hasVideo){
         // 视频及混合批次不沿用也不改变照片的覆盖、另存偏好。
         save=hasVideo?2:a.p.getInt("saveMethod",0);
         if(save<0||save>=METHODS.length)save=0;
         if(Build.VERSION.SDK_INT<30&&(save==0||save==3))save=1;
-        saveButton=a.pill("",true,()->choose("保存方式",METHODS,i->{
+        saveButton=a.textAction("",()->choose("保存方式",METHODS,i->{
             if((i==0||i==3)&&Build.VERSION.SDK_INT<30){a.toast("Android 10 请使用另存新文件");return;}
             if(i!=2&&items.stream().noneMatch(Media::writable)){a.toast("所选格式仅支持保存在拾光内");return;}
             save=i;
             if(!hasVideo)a.p.edit().putInt("saveMethod",i).apply();
             labelSave();
         }));
-        labelSave();s.footer.addView(saveButton);a.space(s.footer,8);s.confirm("预览修改",this::preview);s.open();
+        a.pad(saveButton,0,3);saveButton.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        saveHint=a.txt("",12,a.muted,false);saveHint.setPadding(0,0,0,a.dp(10));
+        labelSave();s.confirm(saveButton,saveHint,"预览修改",this::preview);
     }
-    void labelSave(){saveButton.setText(METHODS[save]+"   ▾");}
+    void labelSave(){
+        saveButton.setText(METHODS[save]+"\u00a0▾");saveButton.setContentDescription("保存方式："+METHODS[save]+"，点击切换");
+        saveButton.setTextColor(save==0?a.warm:a.accent);
+        saveHint.setText(new String[]{"直接修改原文件，保存后无法撤销。","另存新文件，保留原件。","原文件不变，可在修改历史中撤销。","校验新副本后，再确认是否回收原件。"}[save]);
+    }
     void originals(){
         new AlertDialog.Builder(a).setTitle("原信息").setAdapter(new BaseAdapter(){
             public int getCount(){return items.size();}
@@ -128,6 +249,7 @@ final class Editor {
     void update(){
         dateButton.setText(day==null?commonTime("yyyy-MM-dd","日期不同"):fmt(day,"yyyy-MM-dd"));
         timeButton.setText(hour==null?commonTime("HH:mm:ss","时间不同"):fmt(hour,"HH:mm:ss"));
+        dateButton.setContentDescription("拍摄日期："+dateButton.getText());timeButton.setContentDescription("拍摄时间："+timeButton.getText());
         shiftButton.setText(offset!=0||step!=0?"偏移 "+offset+" 分钟，每项间隔 "+step+" 秒":"整体偏移 / 按顺序分配时间");
     }
     String commonTime(String pattern,String mixed){
@@ -179,7 +301,8 @@ final class Editor {
                         if(!m.str("gps").isEmpty())fields.get("gps").setText(m.str("gps"));
                         else a.toast("这张照片没有可读取的 GPS");
                     }
-                    if(chosen[location+1])fields.get("tags").setText(m.tags());update();
+                    if(chosen[location+1])fields.get("tags").setText(m.tags());
+                    update();updateSummary();
                 }).show();
         }).show();
     }
@@ -216,12 +339,16 @@ final class Editor {
         Map<String,String> edits=changes();
         boolean dateChange=hour!=null||day!=null||offset!=0||step!=0;
         if(!dateChange&&edits.isEmpty()){a.toast("请先填写要修改的信息");return;}
-        if(!edits.getOrDefault("gps","").isEmpty()&&Metadata.coords(edits.get("gps"))==null){a.toast("坐标格式应为 纬度,经度");return;}
-        if(!edits.getOrDefault("stars","").isEmpty()&&!edits.get("stars").matches("[1-5]")){a.toast("评分范围 1–5");return;}
+        if(!edits.getOrDefault("gps","").isEmpty()&&Metadata.coords(edits.get("gps"))==null){invalid("gps","坐标格式应为 纬度,经度");return;}
+        if(!edits.getOrDefault("stars","").isEmpty()&&!edits.get("stars").matches("[1-5]")){invalid("stars","评分范围 1–5");return;}
         List<Media> eligible=new ArrayList<>();
         for(Media m:items)if(save==2||m.writable())eligible.add(m);
         if(eligible.isEmpty()){a.toast("所选格式暂不支持写入，请选仅保存在拾光内");return;}
-        StringBuilder text=new StringBuilder(saveButton.getText().toString().replace("▾","")+"\n共 "+eligible.size()+" 项，跳过 "+(items.size()-eligible.size())+" 项\n");
+        SpannableStringBuilder text=new SpannableStringBuilder();
+        text.append(METHODS[save],new ForegroundColorSpan(save==0?a.warm:a.accent),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.append("  ·  "+eligible.size()+" 项");
+        if(items.size()!=eligible.size())text.append("，跳过 "+(items.size()-eligible.size())+" 项");
+        text.append('\n');
         if(save==0)text.append("将直接覆盖原文件，保存后无法撤销。\n");
         if(save==2)text.append("仅在拾光内显示，系统图库不会改变。\n");
         if(save==1)text.append("仅复制并写入本次修改，未写入原件的其他仅本机字段仍保留在原件记录中。\n");
@@ -241,13 +368,16 @@ final class Editor {
                 if(save==0&&photoDate)text.append("提示：荣耀等部分系统图库不会刷新原地覆盖后的旧记录时间线；如需立即更新，可切换为「另存并回收原件」。\n");
                 if(eligible.stream().anyMatch(item->item.video))text.append("视频日期写入拾光扩展信息，系统图库可能仍显示原日期。\n");
             }
-            text.append("首项  "+fmt(targets[0],"yyyy-MM-dd HH:mm:ss")+"\n");
+            text.append(targets.length==1?"拍摄时间  ":"首项  ").append(fmt(targets[0],"yyyy-MM-dd HH:mm:ss")).append('\n');
             if(targets.length>1)text.append("末项  "+fmt(targets[targets.length-1],"yyyy-MM-dd HH:mm:ss")+"\n");
         }
-        for(String k:edits.keySet())text.append(title(k)).append("    ").append(edits.get(k).isEmpty()?"清空":edits.get(k)).append("\n");
+        for(String k:edits.keySet()){
+            text.append('\n').append(title(k),new StyleSpan(Typeface.BOLD),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            text.append("    ").append(edits.get(k).isEmpty()?"清空":edits.get(k)).append('\n');
+        }
         if(edits.containsKey("place")&&!edits.containsKey("gps"))text.append("保留原始 GPS 坐标。\n");
         if(save==0&&eligible.size()>400)text.append("提示：单批项目较多，若系统拒绝写入授权，请分批处理。\n");
-        AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle("确认修改").setMessage(text);
+        AlertDialog.Builder dialog=new AlertDialog.Builder(a).setTitle("修改预览").setMessage(text);
         if(photoDate)dialog.setView(syncModified);
         dialog.setNegativeButton("返回",null).setPositiveButton("确认保存",(d,i)->{
             if(save!=2&&!a.original()){s.d.dismiss();return;}

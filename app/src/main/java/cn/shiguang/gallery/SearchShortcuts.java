@@ -1,5 +1,7 @@
 package cn.shiguang.gallery;
 
+import android.app.AlertDialog;
+import android.view.*;
 import android.widget.*;
 import java.util.*;
 import org.json.*;
@@ -28,10 +30,52 @@ final class SearchShortcuts {
         if(a.input==null)return;
         a.input.setText(value);a.input.setSelection(a.input.length());a.hideKeyboard();submit(value);a.runSearch(true);
     }
-    void add(LinearLayout l){
-        l.addView(a.menu("search","常用搜索与历史记录",a.p.getBoolean("historyOn",false)?"本机保留最近 24 条":"历史记录已关闭",this::menu));
+    private void tag(String k){
+        if(a.input==null)return;
+        a.input.setText(k);a.input.setSelection(k.length());a.exactTag=k;a.hideKeyboard();a.runSearch(true);
+    }
+    private View shortcut(String icon,String label,Runnable choose){
+        LinearLayout button=a.row();button.setGravity(Gravity.CENTER);button.setMinimumHeight(a.dp(44));
+        button.addView(a.glyph(icon,18,a.accent));a.space(button,6);button.addView(a.txt(label,14,a.ink,false));
+        a.click(button,choose);return button;
+    }
+    void add(LinearLayout results){
+        // 横屏或键盘弹出后，快捷区可单独滚动，不占满照片列表。
+        ScrollView shortcuts=new ScrollView(a){
+            @Override protected void onMeasure(int width,int height){
+                if(MeasureSpec.getMode(height)==MeasureSpec.AT_MOST){
+                    int available=MeasureSpec.getSize(height);
+                    height=MeasureSpec.makeMeasureSpec(available-Math.min(a.dp(110),available/2),MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(width,height);
+            }
+        };
+        LinearLayout l=a.col();shortcuts.addView(l);results.addView(shortcuts,Ui.MATCH,Ui.WRAP);
+        Map<String,Integer> counts=new Tags(a).counts();
+        List<String> tags=new ArrayList<>(counts.keySet());tags.sort(Comparator.comparingInt(k->-counts.get(k)));
+        if(!tags.isEmpty()){
+            // 首屏只创建常用标签。完整列表按需加载，搜标签不走自然语言类型推断。
+            HorizontalScrollView scroll=new HorizontalScrollView(a);scroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout chips=a.row();a.pad(chips,17,3);scroll.addView(chips);l.addView(scroll);
+            for(String k:tags.subList(0,Math.min(10,tags.size()))){
+                TextView chip=a.pill(k+" · "+counts.get(k),false,()->tag(k));chip.setTextColor(a.ink);chip.setTextSize(13);
+                chip.setMaxLines(1);chip.setMaxWidth(a.dp(186));chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                chips.addView(chip);a.space(chips,7);
+            }
+        }
+        LinearLayout actions=a.row();a.pad(actions,10,0);l.addView(actions);
+        actions.addView(shortcut("filter","组合搜索",()->SearchFilters.form(a)),a.weight());
+        actions.addView(shortcut("photo","以图搜图",()->ImageQuery.pick(a)),a.weight());
+        actions.addView(a.icon("history","常用搜索与历史记录",a.accent,this::menu));
+        if(!tags.isEmpty())actions.addView(a.icon("tag","全部标签",a.accent,()->{
+            String[] rows=new String[tags.size()];for(int i=0;i<rows.length;i++)rows[i]=tags.get(i)+" · "+counts.get(tags.get(i));
+            new AlertDialog.Builder(a).setTitle("按标签查找").setItems(rows,(d,i)->tag(tags.get(i))).setNegativeButton("取消",null).show();
+        }));
         List<String> recent=history();
         if(!recent.isEmpty())row(l,recent.subList(0,Math.min(5,recent.size())));
+        else if(tags.isEmpty())row(l,Arrays.asList("周末拍摄的照片","最近7天保存的截图","没有添加标签的照片"));
+        LinearLayout header=a.row();a.pad(header,17,0);l.addView(header);
+        header.addView(a.heading("全部照片和视频"),a.weight());header.addView(a.txt(a.library.size()+" 项",13,a.muted,false));
     }
     void menu(){
         Ui.Sheet s=a.new Sheet("常用搜索");

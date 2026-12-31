@@ -76,6 +76,57 @@ public class GalleryAuditTest {
         }
         return null;
     }
+    private static void tapRow(View root,String title){
+        View target=label(root,title);assertNotNull(title,target);
+        while(!target.isClickable()&&target.getParent() instanceof View)target=(View)target.getParent();
+        assertTrue(title,target.isShown());assertTrue(title,target.performClick());
+    }
+    @Test public void tagChipsAndHiddenFieldsUseTheSameEditsAsPreview()throws Exception{
+        Media m=media(true);m.meta.put("tags","旅行 街景").put("place","青岛").put("title","保留");
+        Editor e=new Editor(a,Collections.singletonList(m));e.form();View root=e.s.wrap;
+        try{
+            assertNotNull(label(root,"编辑视频信息"));assertTrue(e.changes().isEmpty());
+            tapRow(root,"旅行  ×");assertEquals(Collections.singletonMap("tags","街景"),e.changes());
+            tapRow(root,"添加标签");EditText tags=e.fields.get("tags");assertTrue(tags.hasFocus());
+            tags.append("夜景，街景");tags.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+            assertEquals("街景 夜景",e.changes().get("tags"));tapRow(root,"夜景  ×");tapRow(root,"街景  ×");
+            assertEquals("",e.changes().get("tags"));assertTrue(tags.isShown());
+            tags.setText("公园，日落");tapRow(root,"公园  ×");assertEquals("日落",e.changes().get("tags"));
+            EditText gps=e.fields.get("gps"),stars=e.fields.get("stars");assertFalse(gps.isShown());
+            tapRow(root,"更多信息");assertTrue(gps.isShown());gps.setText("300,10");stars.setText("7");
+            tapRow(root,"更多信息");assertFalse(gps.isShown());e.preview();assertTrue(gps.isShown());assertNotNull(gps.getError());
+            gps.setText("36.1,120.4");tapRow(root,"更多信息");e.preview();assertTrue(stars.isShown());assertNotNull(stars.getError());
+            stars.setText("5");tapRow(root,"更多信息");assertFalse(stars.isShown());
+            assertEquals("36.100000,120.400000",e.changes().get("gps"));assertEquals("5",e.changes().get("stars"));
+            assertFalse(e.changes().containsKey("title"));assertEquals("旅行 街景",m.tags());
+        }finally{e.s.d.dismiss();}
+    }
+    @Test public void editorCanShrinkAndReopenWithoutLosingFieldsOrSaveControls(){
+        Editor e=new Editor(a,Collections.singletonList(media(false)));e.form();
+        try{
+            e.fields.get("place").setText("洛阳");
+            for(int dp:new int[]{720,250,720}){
+                View root=e.s.wrap;int w=a.dp(320),h=a.dp(dp);
+                root.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.AT_MOST));
+                root.layout(0,0,w,root.getMeasuredHeight());
+                assertTrue(e.s.footer.getBottom()<=h);assertTrue(((View)e.s.box.getParent()).getHeight()>=a.dp(48));
+                assertTrue(label(root,"预览修改").getHeight()>=a.dp(44));assertTrue(e.saveButton.getWidth()>=a.dp(100));
+                assertEquals(dp>250,e.saveHint.isShown());assertEquals("洛阳",e.changes().get("place"));
+            }
+        }finally{e.s.d.dismiss();}
+    }
+    @Test public void largeTextKeepsDateAndTimeIntactInNarrowEditor(){
+        RuntimeEnvironment.setFontScale(1.35f);
+        Editor e=new Editor(a,Collections.singletonList(media(true)));e.form();
+        try{
+            View root=e.s.wrap;int w=a.dp(320),h=a.dp(580);
+            root.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.AT_MOST));
+            root.layout(0,0,w,root.getMeasuredHeight());
+            assertEquals(1,e.dateButton.getLineCount());assertEquals(1,e.timeButton.getLineCount());
+            assertTrue(e.dateButton.getWidth()>0&&e.timeButton.getWidth()>0);
+            assertTrue(e.dateButton.getBottom()<=e.timeButton.getTop()||e.dateButton.getRight()<=e.timeButton.getLeft());
+        }finally{e.s.d.dismiss();RuntimeEnvironment.setFontScale(1f);}
+    }
     @Test public void videoFromViewerSavesTagsPlaceAndGpsWithoutOriginalAccessAndCanUndo()throws Exception{
         Shadows.shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(Manifest.permission.ACCESS_MEDIA_LOCATION,Manifest.permission.READ_MEDIA_IMAGES);
         MoveTest.Store provider=Robolectric.setupContentProvider(MoveTest.Store.class,"media");
@@ -87,7 +138,9 @@ public class GalleryAuditTest {
         ((View)label(a.viewer.dock,"编辑信息").getParent()).performClick();settle();
         Dialog sheet=org.robolectric.shadows.ShadowDialog.getLatestDialog();View root=sheet.getWindow().getDecorView();
         editField(root,"请添加标签").setText("假期,海边");editField(root,"地点名称").setText("青岛");
+        tapRow(root,"更多信息");assertTrue(editField(root,"坐标").isShown());
         editField(root,"坐标").setText("36.06,120.38");editField(root,"人物").setText("小林");
+        tapRow(root,"更多信息");assertFalse(editField(root,"人物").isShown());
         label(root,"预览修改").performClick();AlertDialog preview=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
         assertNotNull("视频不能因格式不支持写入而阻止本机预览",preview);
         assertTrue(Shadows.shadowOf(preview).getMessage().toString().contains("仅保存在拾光内"));
@@ -149,6 +202,26 @@ public class GalleryAuditTest {
     @Test public void newVideoBelongsInOpenVideosAlbum(){
         media(true);a.navigate(1);((View)label(a.root,"视频  1").getParent()).performClick();assertEquals(1,a.shown.size());
         media(true);a.render();idle();assertEquals(2,a.shown.size());
+    }
+    @Test public void albumCoversExpandCollapseAndOpenTheCorrectOddLastAlbum(){
+        Media m=media(false);
+        for(String name:Arrays.asList("A","B","C"))a.p.edit().putStringSet("album:"+name,Collections.singleton(m.key)).apply();
+        a.navigate(1);layout(a.dp(360),a.dp(740));assertNull(label(a.root,"C  ·  1"));
+        tapRow(a.root,"全部 3");layout(a.dp(360),a.dp(740));assertNotNull(label(a.root,"C  ·  1"));
+        tapRow(a.root,"收起");layout(a.dp(360),a.dp(740));assertNull(label(a.root,"C  ·  1"));
+        tapRow(a.root,"全部 3");layout(a.dp(360),a.dp(740));tapRow(a.root,"C  ·  1");
+        assertEquals(Main.AlbumKind.VIRTUAL,a.albumKind);assertEquals("C",a.category);assertEquals(Collections.singletonList(m),a.shown);
+    }
+    @Test public void searchKeepsGridOnShortScreensAndOpensIndexSettingsDirectly()throws Exception{
+        for(int i=0;i<20;i++)media(false).meta.put("tags","城墙 绿地");
+        a.p.edit().putBoolean("historyOn",true).putString("history","[\"旅行\"]").apply();
+        a.navigate(2);layout(a.dp(320),a.dp(360));assertEquals(a.library,a.shown);assertTrue(a.grid.getHeight()>=a.dp(65));
+        a.toggle(a.shown.get(0));a.input.setText("西安");assertTrue(a.selected.isEmpty());
+        a.input.setText("");layout(a.dp(320),a.dp(360));assertEquals(a.library,a.shown);assertNull(a.lastSearch);
+        tapRow(a.root,"索引管理");assertEquals(3,a.tab);assertTrue(a.trigger.isShown());
+        tapRow(a.root,"本地智能索引");assertFalse(a.trigger.isShown());
+        a.navigate(3);assertFalse(a.trigger.isShown());tapRow(a.root,"本地智能索引");assertTrue(a.indexButtons[0].isShown());
+        settle();assertTrue(a.indexButtons[0].getText().toString().contains("0 / 20"));
     }
     @Test public void tagShortcutMustNotBecomeMediaTypeFilter() throws Exception {
         Media photo=media(false),clip=media(true);photo.meta.put("tags","视频");a.navigate(2);

@@ -64,6 +64,7 @@ public class Main extends Ui {
     SmartAlbums.Rule smartRule;
     AlbumKind albumKind=AlbumKind.FIXED;
     int tab,filter,span,trashQuery,scrollY,scrollRow;
+    int pictures,videos;
     private Timeline.Position pendingPosition;
     volatile int epoch,queryId;
     Search similar,lastSearch;
@@ -76,6 +77,7 @@ public class Main extends Ui {
     LinearLayout toolbar,nav;
     TextView progress;
     TextView trigger;
+    private boolean indexExpanded;
     final CheckBox[] indexButtons=new CheckBox[Indexer.KINDS.length];
     String[] displayedCounts;
     void showCounts(String[] rows){
@@ -395,8 +397,10 @@ public class Main extends Ui {
         // 保持当前相册和筛选。先就地排序，系统回查和元数据二次排序也分别保留当时的位置。
         sort(library);renderAt(position);load();
     }
-    void navigate(int page){
+    void navigate(int page){navigate(page,false);}
+    private void navigate(int page,boolean expandIndex){
         boolean leavingTrash=inTrash;
+        indexExpanded=expandIndex;
         inTrash=false;trashItems=null;similar=null;albumKind=AlbumKind.FIXED;smartRule=null;folderKey=null;
         selected.clear();category="";subset=null;query="";exactTag=null;moreResults=hideScreenshots=false;hits.clear();tab=page;filter=0;scrollY=scrollRow=0;
         hideKeyboard();render();
@@ -433,8 +437,8 @@ public class Main extends Ui {
             space(l,12);l.addView(pill("应用更新",false,this::updateScreen),WRAP,WRAP);
             fill(root,l);return;
         }
-        toolbar=row();toolbar.setMinimumHeight(dp(64));toolbar.setPadding(dp(18),dp(8),dp(8),dp(5));root.addView(toolbar);
-        nav=row();nav.setBackgroundColor(surface);pad(nav,4,5);bars();
+        toolbar=row();toolbar.setMinimumHeight(dp(54));toolbar.setPadding(dp(17),dp(4),dp(8),dp(4));root.addView(toolbar);
+        nav=row();pad(nav,5,4);bars();
         if(inTrash)trashPage();
         else if(similar!=null){
             results=col();fill(root,results);displayResults(similar);
@@ -444,8 +448,9 @@ public class Main extends Ui {
         else {
             LinearLayout l=col();pad(l,18,4);
             if(tab==1)new CollectionsPage(this).albums(l);
-            else{ScrollView sc=new ScrollView(this);sc.addView(l);fill(root,sc);tools(l);}
+            else{ScrollView sc=new ScrollView(this);sc.setVerticalScrollBarEnabled(false);sc.addView(l);fill(root,sc);tools(l);}
         }
+        rule(root,0);
         root.addView(nav);
     }
     void settings(){startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));}
@@ -465,7 +470,7 @@ public class Main extends Ui {
             toolbar.addView(icon("close","取消选择",ink,()->{selected.clear();refreshSelection();}));
             toolbar.addView(txt("已选 "+selected.size()+" 项",20,ink,true),weight());
             boolean all=selected.containsAll(shown);
-            toolbar.addView(pill(all?"全不选":"全选",false,()->{selected.clear();if(!all)selected.addAll(shown);refreshSelection();}));
+            toolbar.addView(textAction(all?"全不选":"全选",()->{selected.clear();if(!all)selected.addAll(shown);refreshSelection();}));
             if(inTrash){
                 trashActions(nav,new ArrayList<>(selected));
                 return;
@@ -474,20 +479,21 @@ public class Main extends Ui {
             nav.addView(action("share","分享",ink,()->withSelection(this::share)),weight());
             nav.addView(action("edit","编辑信息",accent,()->withSelection(items->new Editor(this,items).open())),weight());
             nav.addView(action("albums","加入相册",ink,()->withSelection(items->new CollectionsPage(this).add(items))),weight());
-            nav.addView(action("trash","回收站",ink,()->withSelection(this::trash)),weight());return;
+            nav.addView(action("trash","回收站",warm,()->withSelection(this::trash)),weight());return;
         }
         if(inTrash){
             toolbar.addView(icon("back","返回相册",ink,()->navigate(1)));
             toolbar.addView(txt("最近删除",21,ink,true),weight());
             if(trashItems!=null&&!trashItems.isEmpty())
-                toolbar.addView(pill("全选",false,()->{selected.addAll(shown);refreshSelection();}));
+                toolbar.addView(textAction("全选",()->{selected.addAll(shown);refreshSelection();}));
             return;
         }
         if(subset!=null)toolbar.addView(icon("back","返回",ink,()->navigate(tab)));
         else if(tab==0){
-            ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.logo);toolbar.addView(logo,dp(33),dp(33));space(toolbar,10);
+            ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.logo);toolbar.addView(logo,dp(28),dp(28));space(toolbar,9);
         }
-        TextView title=txt(subset!=null?category:new String[]{"拾光","相册","搜索","工具"}[tab],subset!=null?21:27,ink,true);
+        TextView title=txt(subset!=null?category:new String[]{"拾光","相册","搜索","工具"}[tab],subset!=null?20:23,ink,true);
+        title.setAccessibilityHeading(true);
         title.setSingleLine();title.setEllipsize(TextUtils.TruncateAt.END);toolbar.addView(title,weight());
         if(similar!=null){
             toolbar.addView(icon("search","搜索",ink,()->navigate(2)));
@@ -495,17 +501,19 @@ public class Main extends Ui {
             toolbar.addView(icon("calendar","跳转到日期",ink,this::dateJump));
             toolbar.addView(icon("search","搜索",ink,()->navigate(2)));
             toolbar.addView(icon("select","多选",ink,()->{if(!shown.isEmpty())toggle(shown.get(0));else toast("暂无可选媒体");}));
-            toolbar.addView(icon("filter","显示选项",ink,this::options));
+            toolbar.addView(icon("more","显示选项",ink,this::options));
         }else if(tab==1)toolbar.addView(icon("plus","新建相册",ink,()->new CollectionsPage(this).create()));
         else if(tab==2){
-            toolbar.addView(icon("filter","组合搜索",ink,()->SearchFilters.form(this)));
-            toolbar.addView(pill("索引管理",false,()->navigate(3)));
+            if(!query.isEmpty())toolbar.addView(icon("filter","组合搜索",ink,()->SearchFilters.form(this)));
+            toolbar.addView(textAction("索引管理",()->navigate(3,true)));
         }
         else toolbar.addView(icon("info","关于拾光",ink,this::about));
         String[] icons={"photo","albums","search","tools"},labels={"照片","相册","搜索","工具"};
         for(int i=0;i<4;i++){final int index=i;
             LinearLayout b=action(icons[i],labels[i],i==tab?accent:muted,()->navigate(index));
-            if(i==tab)b.getChildAt(0).setBackground(bg(tint,15));nav.addView(b,weight());}
+            b.setSelected(i==tab);
+            if(i==tab)((TextView)b.getChildAt(1)).setTypeface(Typeface.DEFAULT_BOLD);
+            nav.addView(b,weight());}
     }
     void dateJump(){
         Sheet sheet=new Sheet("跳转到日期");
@@ -533,17 +541,30 @@ public class Main extends Ui {
     }
     void options(){
         Sheet s=new Sheet("浏览方式");
+        s.box.addView(body("照片 "+pictures+"    ·    视频 "+videos));
         if(albumKind==AlbumKind.MOTION||filter==3)s.option("filter","动态片段筛选","在全部动态照片中按时长、分辨率、视频编码筛选",()->MotionTools.filter(this));
         if(cleanup!=null&&!cleanup.stacks.isEmpty()&&tab==0&&subset==null)
             s.option("albums",fold?"展开相似连拍":"折叠相似连拍","当前检查结果",()->{fold=!fold;render();});
-        for(int v:new int[]{2,3,4,5})s.option("tools",v+" 列"+(v==span?"  ✓":""),"",()->{span=v;p.edit().putInt("span",v).apply();scrollRow=scrollY=0;render();});
+        LinearLayout columns=row();s.box.addView(columns);
+        for(int v:new int[]{2,3,4,5}){
+            if(v!=2)space(columns,6);
+            TextView choice=pill(v+" 列",v==span,()->{
+                s.d.dismiss();if(v==span)return;
+                Timeline.Position pos=capturePosition(Collections.emptyList());
+                // 照片行随列数变高或变矮，保留露出的比例；日期行高度不变。
+                if(!pos.header)pos.offset=Math.round(pos.offset*(float)span/v);
+                span=v;p.edit().putInt("span",v).apply();renderAt(pos);
+            });
+            pad(choice,2,6);choice.setSelected(v==span);choice.setMinHeight(dp(44));columns.addView(choice,weight());
+        }
+        space(s.box,8);
         s.option("albums","刷新媒体库","重新读取系统图库",this::load);
         s.option("select","管理可见范围","授权更多照片或视频",this::grant);s.open();
     }
     void toggle(Media m){if(!selected.add(m))selected.remove(m);refreshSelection();}
     void refreshSelection(){bars();if(grid!=null)((BaseAdapter)grid.getAdapter()).notifyDataSetChanged();}
     void timeline(){
-        shown=new ArrayList<>();int pictures=0,videos=0;long now=System.currentTimeMillis(),since=smartRule==null?0:smartRule.since(now);
+        shown=new ArrayList<>();pictures=videos=0;long now=System.currentTimeMillis(),since=smartRule==null?0:smartRule.since(now);
         for(Media m:library){
             // 收藏是动态条件。不能按标题判断，否则会误改名为“收藏”的虚拟相册或标签。
             switch(albumKind){
@@ -559,20 +580,21 @@ public class Main extends Ui {
             if(filter==1&&m.video||filter==2&&!m.video||filter==3&&!m.motion()||filter==4&&!fav(m))continue;shown.add(m);
         }
         foldBursts();reconcileSelection();hits.clear();
-        HorizontalScrollView hs=new HorizontalScrollView(this);hs.setHorizontalScrollBarEnabled(false);
-        LinearLayout l=row();pad(l,16,6);hs.addView(l);
-        String[] labels={"全部","照片 "+pictures,"视频 "+videos,"动态","收藏"};
+        // 固定五个等宽入口，数量留给读屏和「浏览方式」，大图库也不挤掉收藏。
+        LinearLayout filters=row();pad(filters,6,0);
+        String[] labels={"全部","照片","视频","动态","收藏"};
         for(int i=0;i<labels.length;i++){
             int f=i;
-            l.addView(pill(labels[i],i==filter,()->{
+            TextView tab=filterTab(labels[i],i==filter,()->{
                 if(f==filter)return;
                 // 工具栏会捕获选择快照，必须在重绘工具栏前清空，避免把隐藏项交给回收站、分享或编辑。
                 if(!selected.isEmpty()){selected.clear();toast("已切换筛选，已取消多选");}
                 filter=f;scrollRow=scrollY=0;render();
-            }));space(l,7);
+            });
+            if(i==1||i==2)tab.setContentDescription(labels[i]+" "+(i==1?pictures:videos));
+            filters.addView(tab,weight());
         }
-        // 筛选行保持清爽，置顶/置底箭头悬浮在照片网格右侧中间。
-        LinearLayout filters=row();filters.addView(hs,weight());root.addView(filters);
+        root.addView(filters);rule(root,0);
         if(!loaded){fill(root,center("正在读取本机媒体…"));return;}
         if(shown.isEmpty()){
             LinearLayout empty=col();empty.setGravity(Gravity.CENTER);pad(empty,28,12);
@@ -589,7 +611,7 @@ public class Main extends Ui {
     void buildGrid(boolean groups,FrameLayout host){
         grid=new PhotoGrid(this);grid.setDivider(null);grid.setSelector(new ColorDrawable(0));
         Tiles tiles=new Tiles(groups);
-        grid.setPadding(dp(3),0,dp(3),dp(12));grid.setAdapter(tiles);
+        grid.setPadding(dp(4),0,dp(4),dp(10));grid.setAdapter(tiles);
         if(host!=null)host.addView(grid,MATCH,MATCH);
         else fill(groups||inTrash?root:results,grid);
         if(pendingPosition!=null){
@@ -623,13 +645,13 @@ public class Main extends Ui {
             LinearLayout line=recycled==null?row():(LinearLayout)recycled;
             if(range[2]==1){
                 if(recycled==null){
-                    line.setPadding(dp(14),dp(7),dp(4),dp(3));
-                    line.addView(txt("",17,ink,true));space(line,8);
+                    line.setPadding(dp(12),dp(3),dp(2),dp(1));
+                    TextView date=txt("",18,ink,true);date.setAccessibilityHeading(true);line.addView(date);space(line,9);
                     TextView caption=txt("",12,muted,false);caption.setSingleLine();caption.setEllipsize(TextUtils.TruncateAt.END);
                     line.addView(caption,weight());
                     FrameLayout check=new FrameLayout(Main.this);
-                    check.addView(glyph("empty",23,muted),MATCH,MATCH);check.addView(glyph("select",23,accent),MATCH,MATCH);
-                    line.addView(check,dp(52),dp(48));
+                    View circle=glyph("empty",20,muted);circle.setAlpha(.67f);check.addView(circle,MATCH,MATCH);
+                    check.addView(glyph("select",21,accent),MATCH,MATCH);line.addView(check,dp(44),dp(48));
                 }
                 Media m=shown.get(start);String where="";
                 for(int n=start;n<end;n++)if(!shown.get(n).place().isEmpty()){where="  ·  "+shown.get(n).place();break;}
@@ -643,7 +665,8 @@ public class Main extends Ui {
                 click(check,()->{if(picked)selected.removeAll(group);else selected.addAll(group);refreshSelection();});
                 return line;
             }
-            int size=Math.max(parent.getWidth(),width()-dp(6))/span-dp(3);
+            int available=parent.getWidth()>0?parent.getWidth():width()-root.getPaddingLeft()-root.getPaddingRight();
+            int size=Math.max(1,(available-parent.getPaddingLeft()-parent.getPaddingRight())/span-2*dp(1.5f));
             for(int col=0;col<span;col++){
                 if(recycled==null){
                     LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,size,1);
@@ -659,7 +682,7 @@ public class Main extends Ui {
             final ImageView image=new ImageView(Main.this);
             final TextView label=txt("",11,Color.WHITE,true);
             final View check=glyph("check",15,Color.WHITE),empty=new View(Main.this),heart=glyph("heart",16,Color.WHITE);
-            final GradientDrawable normal=bg(faint,5),chosen=bg(accent,6);
+            final GradientDrawable normal=bg(faint,4),chosen=bg(accent,6);
             Media item;
             Tile(PhotoGrid owner){
                 super(Main.this);setClipToOutline(true);addView(image,MATCH,MATCH);
@@ -668,8 +691,8 @@ public class Main extends Ui {
                     FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(dp(23),dp(23),Gravity.END|Gravity.TOP);
                     lp.setMargins(0,dp(6),dp(6),0);addView(badge,lp);
                 }
-                addView(heart,new FrameLayout.LayoutParams(dp(32),dp(32),Gravity.END|Gravity.TOP));
-                label.setSingleLine();label.setEllipsize(TextUtils.TruncateAt.END);pad(label,6,6);label.setShadowLayer(4,0,1,Color.BLACK);
+                addView(heart,new FrameLayout.LayoutParams(dp(32),dp(32),Gravity.START|Gravity.TOP));
+                label.setMaxLines(1);label.setEllipsize(TextUtils.TruncateAt.END);pad(label,6,6);label.setShadowLayer(4,0,1,Color.BLACK);
                 label.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0,0x91000000}));
                 addView(label,new FrameLayout.LayoutParams(MATCH,WRAP,Gravity.BOTTOM));
                 click(this,()->{
@@ -694,25 +717,29 @@ public class Main extends Ui {
                 if(folded.containsKey(item))text="连拍 · "+folded.get(item).size()+" 张";
                 Search.Hit hit=hits.get(item);if(hit!=null)text=hit.why+(item.video?" "+duration(hit.ms):"");
                 if(inTrash)text=item.remaining(System.currentTimeMillis());
+                label.setGravity(item.video&&hit==null&&!inTrash?Gravity.END:Gravity.START);
                 label.setText(text);label.setVisibility(text.isEmpty()?GONE:VISIBLE);
             }
         }
     }
     LinearLayout results;
     void search(){
-        LinearLayout l=row();l.setBackground(bg(faint,20));space(l,14);l.addView(glyph("search",21,muted));
+        LinearLayout l=row();l.setBackground(bg(faint,14));space(l,13);l.addView(glyph("search",20,muted));
         input=field(null,query);input.setImeOptions(EditorInfo.IME_ACTION_SEARCH);input.setSelection(query.length());
+        input.setContentDescription("搜索地点、标签、画面或对白");input.setBackground(null);pad(input,10,8);
         input.setOnEditorActionListener((v,a,e)->{
             if(e!=null&&e.getAction()!=KeyEvent.ACTION_DOWN)return true;
             new SearchShortcuts(this).submit(query);hideKeyboard();runSearch(true);return true;
         });
-        l.addView(input,weight());l.addView(icon("close","清空",muted,()->{input.setText("");input.requestFocus();}));
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(MATCH,WRAP);lp.setMargins(dp(17),dp(6),dp(17),dp(8));root.addView(l,lp);
+        View clear=icon("close","清空",muted,()->{input.setText("");input.requestFocus();});
+        clear.setVisibility(query.isEmpty()?View.GONE:View.VISIBLE);l.addView(input,weight());l.addView(clear);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(MATCH,WRAP);lp.setMargins(dp(17),dp(5),dp(17),dp(8));root.addView(l,lp);
         results=col();fill(root,results);
         input.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int a,int b,int c){}
             public void afterTextChanged(Editable e){}
             public void onTextChanged(CharSequence s,int start,int before,int count){
+                clear.setVisibility(s.length()==0?View.GONE:View.VISIBLE);
                 query=s.toString().trim();exactTag=null;moreResults=hideScreenshots=false;selected.clear();bars();pendingPosition=null;scrollRow=scrollY=0;runSearch(false);
             }
         });
@@ -724,22 +751,11 @@ public class Main extends Ui {
         results.removeAllViews();hits.clear();grid=null;shown=new ArrayList<>();
         if(!selected.isEmpty()){selected.clear();bars();toast("搜索结果已刷新，已取消多选");}
         if(query.isEmpty()){
-            ScrollView sc=new ScrollView(this);LinearLayout l=col();pad(l,18,0);sc.addView(l);fill(results,sc);
-            l.addView(body("试试“去年在洛阳拍的照片”“我上个月保存的截图”或“对白：出发”。打开结果后点「更多」可查看命中原因。"));
-            l.addView(menu("filter","组合搜索","时间、地点、标签、人物和画面",()->SearchFilters.form(this)));
-            l.addView(menu("photo","以图搜图","选一张图，搜索整张或框选区域",()->ImageQuery.pick(this)));
-            new SearchShortcuts(this).add(l);
-            section(l,"我的标签");Map<String,Integer> tags=new LinkedHashMap<>();
-            for(Media m:library)for(String t:split(m.tags()))tags.put(t,tags.getOrDefault(t,0)+1);
-            if(tags.isEmpty())l.addView(body("长按照片或视频，选择「编辑信息」即可批量加标签。"));
-            else{
-                LinearLayout r=null;int n=0;
-                for(Map.Entry<String,Integer> e:tags.entrySet()){
-                    if(n++%3==0){r=row();space(l,6);l.addView(r);}String k=e.getKey();
-                    r.addView(pill(k+" · "+e.getValue(),true,()->{input.setText(k);exactTag=k;runSearch(false);}),weight());space(r,5);
-                }
-            }
-            l.addView(menu("spark","建立本地索引","开启画面、文字与对白检索",()->navigate(3)));return;
+            new SearchShortcuts(this).add(results);
+            shown=new ArrayList<>(library);
+            if(!shown.isEmpty())buildGrid(false);
+            else results.addView(center("可搜索已授权的照片和视频"));
+            return;
         }
         String term=query,tag=exactTag;List<Media> pool=new ArrayList<>(library);
         results.addView(center("正在本机查找…"));
@@ -833,7 +849,7 @@ public class Main extends Ui {
         if(!shown.isEmpty())buildGrid(false);
         else if(related>0)results.addView(center("可展开“更多相关”查看可能相符的项目"));
         else if(hide&&hidden>0)results.addView(center("已排除 "+hidden+" 张截图，点“显示截图”可恢复"));
-        else results.addView(pill("检查本地索引",true,()->navigate(3)),WRAP,WRAP);
+        else results.addView(pill("检查本地索引",true,()->navigate(3,true)),WRAP,WRAP);
     }
     void showSimilar(Search answer){
         hideScreenshots=false;similar=answer;category="相似画面";albumKind=AlbumKind.FIXED;syncSimilarKeys();
@@ -860,20 +876,40 @@ public class Main extends Ui {
         startActivityForResult(new Intent(this,MoveActivity.class),MoveActivity.REQUEST);
     }
     void tools(LinearLayout l){
-        l.addView(menu("share","换机与完整备份","扫码直连迁移原件、整理记录和索引，或使用备份文件",this::movePhone));
-        l.addView(menu("calendar","智能时间修复","筛出缺失时间的照片，按文件名、参考照片或手动日期补齐",()->new TimeRepair(this).open()));
-        l.addView(menu("edit","修改历史与撤销","查看最近 30 批信息编辑，撤销仅保存在拾光内的改动",()->EditHistory.open(this)));
-        l.addView(menu("albums","备份与恢复","收藏、相册、标签设置和本机修改，不含照片原件",()->new LibraryBackup(this).menu()));
-        l.addView(menu("albums","空间清理与选片","重复文件、相似照片、模糊照片和大文件",()->{
+        indexPanel(l);
+        l.addView(heading("日常整理"));
+        l.addView(menu("calendar","智能时间修复","补齐微信收图等缺失的拍摄时间",()->new TimeRepair(this).open()));rule(l,33);
+        l.addView(menu("history","修改历史与撤销","查看最近 30 批编辑，撤销仅本机修改",()->EditHistory.open(this)));rule(l,33);
+        l.addView(menu("albums","空间清理与选片","重复、相似、模糊照片与大文件",()->{
             if(cleanup!=null)new AlertDialog.Builder(this).setTitle("空间清理").setItems(new String[]{"重新检查","查看上次检查结果"},(d,i)->{
                 if(i==0)new Cleanup(this).start();else cleanup.summary();
             }).show();else new Cleanup(this).start();
         }));
+        l.addView(heading("备份与迁移"));
+        if(WriteRecovery.pending(this))l.addView(menu("info","恢复中断的写入","另存为新文件，不覆盖当前原件",()->WriteRecovery.offer(this)));
+        l.addView(menu("phone","换机与完整备份","原件、整理记录与索引",this::movePhone));rule(l,33);
+        l.addView(menu("folder","备份与恢复","仅整理记录，不含照片和视频原件",()->new LibraryBackup(this).menu()));
+        l.addView(heading("应用"));
         Updates.Release release=Updates.pending(this);
-        l.addView(menu("next","应用更新",release==null?"当前 "+Updates.current(this)+"  ·  "+Updates.MODES[Updates.mode(this)]:"发现新版本 "+release.version,this::updateScreen));
-        LinearLayout panel=col();panel.setBackground(bg(tint,22));pad(panel,17,14);
-        panel.addView(txt("本地智能索引",19,accent,true));space(panel,5);
-        progress=body("");panel.addView(progress);
+        l.addView(menu("update","应用更新",release==null?"当前 "+Updates.current(this)+"  ·  "+Updates.MODES[Updates.mode(this)]:"发现新版本 "+release.version,this::updateScreen));rule(l,33);
+        l.addView(menu("info","关于拾光","模型与开源许可",this::about));rule(l,33);
+        l.addView(menu("trash","清除分析结果","删除索引和分析进度，保留原件和手动标签",this::confirmClearIndex));space(l,14);
+    }
+    private void indexPanel(LinearLayout l){
+        LinearLayout card=col();card.setBackground(bg(faint,17));l.addView(card);
+        LinearLayout head=row();pad(head,15,14);card.addView(head);
+        head.addView(glyph("spark",22,accent));space(head,11);
+        LinearLayout text=col();text.addView(txt("本地智能索引",16,ink,true));space(text,4);
+        progress=txt("",13,muted,false);text.addView(progress);head.addView(text,weight());
+        View arrow=glyph("expand",18,muted);head.addView(arrow,dp(24),dp(32));
+        LinearLayout panel=col();panel.setPadding(dp(15),0,dp(15),dp(14));card.addView(panel);
+        if(Indexer.active)indexExpanded=true;
+        Runnable update=()->{
+            panel.setVisibility(indexExpanded?View.VISIBLE:View.GONE);arrow.setRotation(indexExpanded?180:0);
+            head.setContentDescription("本地智能索引，"+(indexExpanded?"收起":"展开")+"分析选项");
+        };
+        click(head,()->{indexExpanded=!indexExpanded;update.run();});update.run();
+        rule(panel,0);space(panel,9);
         panel.addView(txt("已完成 / 总数",13,muted,false));
         Arrays.fill(indexButtons,null);
         final CheckBox[] autoRef=new CheckBox[1];
@@ -908,7 +944,7 @@ public class Main extends Ui {
                 toast("系统未能安排任务，请使用手动分析");button.setChecked(false);
             }
         });
-        panel.addView(auto);panel.addView(body("按上方勾选项补齐新增、变化和未完成的内容。由 Android 定期安排，离开充电或空闲状态会暂停，不使用网络。"));
+        panel.addView(auto);panel.addView(body("自动补建由系统安排，仅在充电且空闲时运行，无需联网。"));
         space(panel,10);
         trigger=primary("",()->{
             if(Indexer.active)Indexer.pause(this);
@@ -922,13 +958,9 @@ public class Main extends Ui {
             }
             trigger.setEnabled(false);
         });
-        updateIndexPanel();panel.addView(trigger);l.addView(panel);
-        l.addView(body("建议先完成画面语义。勾选「局部画面与视频补帧」可补找边角小物体和短暂画面，勾选「长图分段识字」可补找截图小字。两项会增加耗时和耗电，建议充电时补建，不用清除旧索引。"));
-        l.addView(body("开始后可以切换应用或锁屏。允许通知可查看进度和暂停。系统限制后台运行时，请回到这里继续。"));
-        section(l,"管理");
-        if(WriteRecovery.pending(this))l.addView(menu("info","恢复中断的写入","另存为新文件，不覆盖当前原件",()->WriteRecovery.offer(this)));
-        l.addView(menu("trash","清除分析结果","清除本机搜索索引和分析进度，保留照片、视频和手动标签",this::confirmClearIndex));
-        l.addView(menu("info","关于拾光",Updates.current(this)+"   ·   本地分析",this::about));
+        updateIndexPanel();panel.addView(trigger);
+        panel.addView(body("先完成画面语义。补帧和长图识字更耗电，建议充电时补建，无需清除旧索引。"));
+        panel.addView(body("切换应用或锁屏后可通过通知查看进度和暂停。若系统限制后台运行，请回到这里继续。"));
     }
     void confirmClearIndex(){
         if(Indexer.active){toast("请先暂停分析");return;}

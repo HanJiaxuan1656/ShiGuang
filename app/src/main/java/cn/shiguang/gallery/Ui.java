@@ -26,9 +26,9 @@ abstract class Ui extends Activity {
     };
     void colors(){
         dark=(getResources().getConfiguration().uiMode&48)==32;
-        ink=dark?0xffeff6f3:0xff162725;muted=dark?0xffa5b6b3:0xff687673;base=dark?0xff0f1616:0xfffafbf9;
-        surface=dark?0xff192120:0xffffffff;faint=dark?0xff202c2b:0xffeef2ef;line=dark?0xff344441:0xffdfe7e3;
-        accent=dark?0xff81dfcb:0xff086e60;tint=dark?0xff1a4038:0xffdff3ea;warm=dark?0xffffaa87:0xffb44b30;
+        ink=dark?0xfff2f7f4:0xff172522;muted=dark?0xffa3b4ad:0xff606f6a;base=dark?0xff101615:0xfffdfefc;
+        surface=dark?0xff19211f:0xffffffff;faint=dark?0xff202a27:0xfff1f5f3;line=dark?0xff303c38:0xffe4ebe7;
+        accent=dark?0xff83dfc6:0xff057260;tint=dark?0xff1b4138:0xffe1f3ed;warm=dark?0xffffaa87:0xffac402c;
     }
     void window(boolean black){
         if(android.os.Build.VERSION.SDK_INT>=30){
@@ -68,6 +68,32 @@ abstract class Ui extends Activity {
     void fill(LinearLayout l,View child){l.addView(child,new LinearLayout.LayoutParams(MATCH,0,1));}
     void space(LinearLayout l,int d){l.addView(new Space(this),dp(d),dp(d));}
     GradientDrawable bg(int color,int r){GradientDrawable b=new GradientDrawable();b.setColor(color);b.setCornerRadius(dp(r));return b;}
+    GradientDrawable roundTop(int color,int radius){
+        float r=dp(radius);GradientDrawable shape=bg(color,0);
+        shape.setCornerRadii(new float[]{r,r,r,r,0,0,0,0});return shape;
+    }
+    void rule(LinearLayout parent,int indent){
+        View divider=new View(this);divider.setBackgroundColor(line);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(MATCH,Math.max(1,dp(.5f)));
+        lp.setMarginStart(dp(indent));parent.addView(divider,lp);
+    }
+    TextView heading(String title){
+        TextView t=txt(title,17,ink,true);t.setAccessibilityHeading(true);t.setPadding(0,dp(12),0,dp(9));return t;
+    }
+    TextView textAction(String label,Runnable action){
+        TextView t=txt(label,14,accent,true);t.setMinHeight(dp(44));t.setMinWidth(dp(44));
+        t.setGravity(Gravity.CENTER);pad(t,9,4);click(t,action);return t;
+    }
+    TextView filterTab(String label,boolean active,Runnable choose){
+        TextView t=txt(label,14,active?accent:muted,active);t.setMinHeight(dp(44));t.setGravity(Gravity.CENTER);
+        t.setSelected(active);t.setMaxLines(1);t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        if(active){
+            LayerDrawable mark=new LayerDrawable(new Drawable[]{bg(accent,2)});
+            mark.setLayerSize(0,dp(23),dp(3));mark.setLayerGravity(0,Gravity.CENTER_HORIZONTAL|Gravity.BOTTOM);
+            t.setBackground(mark);
+        }
+        click(t,choose);return t;
+    }
     void click(View v,Runnable r){
         v.setClickable(true);v.setFocusable(true);v.setOnClickListener(x->r.run());
         v.setForeground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x29028976),null,bg(Color.WHITE,14)));
@@ -79,16 +105,16 @@ abstract class Ui extends Activity {
     }
     TextView body(String s){TextView t=txt(s,14,muted,false);t.setLineSpacing(dp(5),1);pad(t,2,7);return t;}
     TextView pill(String s,boolean on,Runnable action){
-        TextView t=txt(s,14,on?accent:muted,on);t.setGravity(Gravity.CENTER);t.setMinHeight(dp(38));pad(t,15,7);
-        t.setBackground(bg(on?tint:faint,24));click(t,action);return t;
+        TextView t=txt(s,14,on?accent:muted,on);t.setGravity(Gravity.CENTER);t.setMinHeight(dp(40));pad(t,13,7);
+        t.setBackground(bg(on?tint:faint,16));click(t,action);return t;
     }
     TextView primary(String s,Runnable a){
         TextView t=txt(s,16,Color.WHITE,true);t.setGravity(Gravity.CENTER);t.setMinHeight(dp(50));pad(t,14,12);
-        t.setBackground(bg(0xff087465,18));click(t,a);return t;
+        t.setBackground(bg(0xff087465,15));click(t,a);return t;
     }
     EditText field(String hint,String value){
         EditText e=new EditText(this);e.setHint(hint);e.setText(value);e.setTextColor(ink);e.setHintTextColor(muted);e.setTextSize(15);
-        e.setSingleLine();e.setBackground(bg(faint,15));pad(e,15,11);e.setMinHeight(dp(49));return e;
+        e.setSingleLine();e.setBackground(bg(faint,13));pad(e,14,10);e.setMinHeight(dp(47));return e;
     }
     void section(LinearLayout l,String s){
         TextView t=txt(s,14,accent,true);t.setPadding(0,dp(15),0,dp(8));l.addView(t);
@@ -103,7 +129,7 @@ abstract class Ui extends Activity {
             protected void onDraw(Canvas c){
                 c.save();float f=dp(size)/24f;
                 c.translate((getWidth()-dp(size))/2f,(getHeight()-dp(size))/2f);c.scale(f,f);
-                Paint p=new Paint(3);p.setColor(color);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(1.85f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
+                Paint p=new Paint(3);p.setColor(color);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(isSelected()?2.25f:1.75f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
                 Path a=new Path();
                 switch(key){
                     case "photo":c.drawRoundRect(3,3,21,21,4,4,p);c.drawCircle(8.5f,8.5f,1.7f,p);
@@ -112,7 +138,16 @@ abstract class Ui extends Activity {
                     case "calendar":c.drawRoundRect(3,5,21,21,3,3,p);c.drawLine(3,10,21,10,p);
                         c.drawLine(8,3,8,7,p);c.drawLine(16,3,16,7,p);c.drawLine(9,15,15,15,p);break;
                     case "search":c.drawCircle(10.5f,10.5f,7.3f,p);c.drawLine(16,16,21,21,p);break;
-                    case "tools":for(int x=0;x<2;x++)for(int y=0;y<2;y++)c.drawRoundRect(3+x*11,3+y*11,10+x*11,10+y*11,2,2,p);break;
+                    case "tools":for(int x=0;x<2;x++)for(int y=0;y<2;y++)if(x==0||y==1)c.drawRoundRect(3+x*11,3+y*11,10+x*11,10+y*11,2,2,p);
+                        c.drawLine(17.5f,3,17.5f,10,p);c.drawLine(14,6.5f,21,6.5f,p);break;
+                    case "folder":a.moveTo(3,8);a.lineTo(3,5);a.quadTo(3,4,5,4);a.lineTo(10,4);a.lineTo(12,7);a.lineTo(20,7);a.quadTo(21,7,21,9);a.lineTo(21,18);a.quadTo(21,20,19,20);a.lineTo(5,20);a.quadTo(3,20,3,18);a.close();c.drawLine(3,10,21,10,p);break;
+                    case "tag":a.moveTo(3,5);a.quadTo(3,3,5,3);a.lineTo(12,3);a.lineTo(21,12);a.lineTo(12,21);a.lineTo(3,12);a.close();c.drawCircle(8,8,1.3f,p);break;
+                    case "live":c.drawCircle(12,12,9.5f,p);c.drawCircle(12,12,5.7f,p);break;
+                    case "phone":c.drawRoundRect(5.5f,2,18.5f,22,2,2,p);c.drawLine(11,18.5f,13,18.5f,p);break;
+                    case "history":c.drawArc(3,3,21,21,189,306,false,p);a.moveTo(3,5);a.lineTo(3,11);a.lineTo(8,11);a.moveTo(12,7);a.lineTo(12,12);a.lineTo(15,14);break;
+                    case "expand":a.moveTo(6,9);a.lineTo(12,15);a.lineTo(18,9);break;
+                    case "details":for(int y=5;y<=20;y+=5)c.drawLine(3,y,y==20?12:21,y,p);break;
+                    case "update":c.drawLine(12,3,12,16,p);a.moveTo(6,10);a.lineTo(12,16);a.lineTo(18,10);c.drawLine(4,21,20,21,p);break;
                     case "plus":c.drawLine(12,4,12,20,p);c.drawLine(4,12,20,12,p);break;
                     case "check":a.moveTo(4,12);a.lineTo(10,18);a.lineTo(20,6);break;
                     case "empty":c.drawCircle(12,12,9.3f,p);break;
@@ -124,7 +159,8 @@ abstract class Ui extends Activity {
                         c.drawLine(5,3,19,3,p);c.drawLine(12,7,12,21,p);
                         a.moveTo(5.5f,13.5f);a.lineTo(12,7);a.lineTo(18.5f,13.5f);break;
                     case "close":c.drawLine(5,5,19,19,p);c.drawLine(19,5,5,19,p);break;
-                    case "favorite":case "heart":a.moveTo(12,21);a.cubicTo(7,17,1,13,2,7);a.cubicTo(3,2,9,2,12,6);a.cubicTo(16,1,22,3,22,9);a.quadTo(22,13,12,21);if(key.equals("heart"))p.setStyle(Paint.Style.FILL);break;
+                    case "favorite":case "heart":a.moveTo(12,21);a.cubicTo(7,17,1,13,2,7);a.cubicTo(3,2,9,2,12,6);a.cubicTo(16,1,22,3,22,9);a.quadTo(22,13,12,21);
+                        if(key.equals("heart")){p.setStyle(Paint.Style.FILL);p.setShadowLayer(3,0,1,0x99000000);}break;
                     case "share":c.drawCircle(6,12,3,p);c.drawCircle(18,5,3,p);c.drawCircle(18,19,3,p);c.drawLine(8.5f,10.5f,15.5f,6.5f,p);c.drawLine(8.5f,13.5f,15.5f,17.5f,p);break;
                     case "edit":a.moveTo(4,16);a.lineTo(17,3);a.lineTo(21,7);a.lineTo(8,20);a.lineTo(3,21);a.close();c.drawLine(14,6,18,10,p);break;
                     case "info":c.drawCircle(12,12,9,p);c.drawLine(12,11,12,16,p);c.drawPoint(12,7.5f,p);break;
@@ -141,15 +177,15 @@ abstract class Ui extends Activity {
         };
         v.setMinimumWidth(dp(size));v.setMinimumHeight(dp(size));return v;
     }
-    View icon(String kind,String label,int color,Runnable a){View v=glyph(kind,23,color);v.setMinimumWidth(dp(44));v.setMinimumHeight(dp(44));v.setContentDescription(label);click(v,a);return v;}
+    View icon(String kind,String label,int color,Runnable a){View v=glyph(kind,21,color);v.setMinimumWidth(dp(44));v.setMinimumHeight(dp(44));v.setContentDescription(label);v.setTooltipText(label);click(v,a);return v;}
     View menu(String key,String title,String sub,Runnable a){
-        LinearLayout l=row();pad(l,4,12);View icon=glyph(key,22,accent);l.addView(icon,dp(32),dp(32));space(l,10);
-        LinearLayout labels=col();labels.addView(txt(title,16,ink,true));
-        if(!sub.isEmpty()){space(labels,4);labels.addView(txt(sub,12,muted,false));}l.addView(labels,weight());l.addView(glyph("next",17,muted),dp(27),dp(28));
+        LinearLayout l=row();pad(l,0,10);l.setMinimumHeight(dp(50));l.addView(glyph(key,20,accent),dp(22),dp(26));space(l,11);
+        LinearLayout labels=col();labels.addView(txt(title,15,ink,false));
+        if(!sub.isEmpty()){space(labels,3);labels.addView(txt(sub,12,muted,false));}l.addView(labels,weight());l.addView(glyph("next",16,muted),dp(22),dp(26));
         click(l,a);return l;
     }
     LinearLayout action(String key,String label,int color,Runnable r){
-        LinearLayout item=col();item.setGravity(Gravity.CENTER);pad(item,0,6);item.addView(glyph(key,23,color),dp(42),dp(29));
+        LinearLayout item=col();item.setGravity(Gravity.CENTER);pad(item,0,5);item.setMinimumHeight(dp(54));item.addView(glyph(key,22,color),dp(42),dp(28));
         TextView t=txt(label,12,color,false);t.setGravity(Gravity.CENTER);item.addView(t);click(item,r);return item;
     }
     void toast(String msg){ui.post(()->{if(!isFinishing()&&!isDestroyed())Toast.makeText(this,msg,Toast.LENGTH_SHORT).show();});}
@@ -199,25 +235,67 @@ abstract class Ui extends Activity {
         };
     }
     class Sheet {
-        final Dialog d=new Dialog(Ui.this,android.R.style.Theme_Material_Light_NoActionBar);
+        final Dialog d=new Dialog(Ui.this,dark?android.R.style.Theme_Material_NoActionBar:android.R.style.Theme_Material_Light_NoActionBar);
         final LinearLayout wrap,box=col(),footer=col();
+        final ScrollView sc=new ScrollView(Ui.this);
+        private ImageView cover;
+        private View footerNote;
         Sheet(String title){
             d.requestWindowFeature(Window.FEATURE_NO_TITLE);
             wrap=new LinearLayout(Ui.this){
                 @Override protected void onMeasure(int wSpec,int hSpec){
-                    int max=(int)(getResources().getDisplayMetrics().heightPixels*.86);
+                    int max=(int)(getResources().getDisplayMetrics().heightPixels*(cover==null?.86:.96));
                     int mode=MeasureSpec.getMode(hSpec);
                     int cap=mode==MeasureSpec.UNSPECIFIED?max:Math.min(max,MeasureSpec.getSize(hSpec));
+                    // 输入法或横屏挤压可用高度时，优先保留表单和确认区。
+                    if(cover!=null){
+                        cover.setVisibility(cap>=dp(550)?View.VISIBLE:View.GONE);
+                        cover.getLayoutParams().height=Math.min(dp(310),Math.max(dp(100),cap-dp(460)));
+                    }
+                    if(footerNote!=null)compactFooter(cap<dp(340));
                     super.onMeasure(wSpec,MeasureSpec.makeMeasureSpec(cap,MeasureSpec.AT_MOST));
                 }
             };
             wrap.setOrientation(LinearLayout.VERTICAL);
-            wrap.setBackground(bg(surface,24));LinearLayout head=row();pad(head,12,5);space(head,8);
-            head.addView(txt(title,20,ink,true),weight());head.addView(icon("close","关闭",muted,d::dismiss));wrap.addView(head);
-            ScrollView sc=new ScrollView(Ui.this);sc.setVerticalScrollBarEnabled(false);
+            LinearLayout header=col();header.setBackground(roundTop(surface,24));header.setGravity(Gravity.CENTER_HORIZONTAL);
+            space(header,9);View grip=new View(Ui.this);grip.setBackground(bg(line,2));header.addView(grip,dp(35),dp(4));
+            LinearLayout head=row();head.setPadding(dp(20),dp(4),dp(10),dp(4));
+            TextView label=txt(title,19,ink,true);label.setAccessibilityHeading(true);head.addView(label,weight());head.addView(icon("close","关闭",muted,d::dismiss));header.addView(head);wrap.addView(header);
+            sc.setBackgroundColor(surface);sc.setVerticalScrollBarEnabled(false);
             box.setPadding(dp(20),0,dp(20),dp(16));sc.addView(box);wrap.addView(sc,new LinearLayout.LayoutParams(MATCH,WRAP,1));
-            int bottom=root.getPaddingBottom();
-            footer.setPadding(dp(20),0,dp(20),Math.max(dp(18),bottom+dp(8)));wrap.addView(footer);d.setContentView(wrap);d.setCanceledOnTouchOutside(true);
+            // 从搜索框直接打开弹窗时，Activity 的底部留白可能包含整个输入法。
+            WindowInsets in=root.getRootWindowInsets();
+            int bottom=in==null?0:in.getStableInsetBottom();
+            footer.setBackgroundColor(surface);footer.setPadding(dp(20),0,dp(20),Math.max(dp(18),bottom+dp(8)));wrap.addView(footer);d.setContentView(wrap);d.setCanceledOnTouchOutside(true);
+        }
+        void preview(Media item){
+            cover=new ImageView(Ui.this);thumb(item,cover);cover.setContentDescription(item.name);
+            cover.setBackground(roundTop(faint,24));cover.setClipToOutline(true);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(MATCH,WRAP);
+            lp.bottomMargin=-dp(24);wrap.addView(cover,0,lp);
+        }
+        void scrollToSection(View heading){
+            // 先等折叠内容参与测量，再将标题置顶，否则滚动范围仍是展开前的高度。
+            box.addOnLayoutChangeListener(new View.OnLayoutChangeListener(){
+                @Override public void onLayoutChange(View v,int l,int t,int r,int b,int oldL,int oldT,int oldR,int oldB){
+                    v.removeOnLayoutChangeListener(this);sc.smoothScrollTo(0,heading.getTop());
+                }
+            });
+        }
+        void confirm(TextView choice,TextView note,String label,Runnable action){
+            footerNote=note;footer.setGravity(Gravity.CENTER_VERTICAL);
+            footer.addView(choice);footer.addView(note);confirm(label,action);
+        }
+        private void compactFooter(boolean compact){
+            if(compact==(footer.getOrientation()==LinearLayout.HORIZONTAL))return;
+            footerNote.setVisibility(compact?View.GONE:View.VISIBLE);
+            footer.setOrientation(compact?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+            for(int i=0;i<footer.getChildCount();i++){
+                View child=footer.getChildAt(i);
+                if(child==footerNote)continue;
+                if(i>0)pad(child,compact?7:14,12);
+                child.setLayoutParams(new LinearLayout.LayoutParams(compact?0:MATCH,WRAP,compact?(i==0?1.25f:1f):0));
+            }
         }
         void option(String kind,String title,String sub,Runnable a){box.addView(menu(kind,title,sub,()->{d.dismiss();a.run();}));}
         void confirm(String label,Runnable a){footer.addView(primary(label,a));}

@@ -63,7 +63,7 @@ public class GalleryTest {
     }
     @Test public void updateSettingsAndDowngradeProtection()throws Exception{
         UpdateActivity screen=Robolectric.buildActivity(UpdateActivity.class).create().get();
-        assertEquals("0.8.4",Updates.current(screen));
+        assertEquals("0.9.0",Updates.current(screen));
         JobScheduler js=screen.getSystemService(JobScheduler.class);
         assertEquals(Updates.REMIND,Updates.mode(screen));
         assertTrue(js.getPendingJob(UpdateJob.ID).isPeriodic());
@@ -72,9 +72,9 @@ public class GalleryTest {
         assertTrue(job.isRequireDeviceIdle());assertTrue(job.isPersisted());
         assertEquals(JobInfo.NETWORK_TYPE_UNMETERED,job.getNetworkType());
         screen.choose(Updates.OFF);assertNull(js.getPendingJob(UpdateJob.ID));
-        for(String v:new String[]{"0.8.3",Updates.current(screen),"0.8.5"}){
+        for(String v:new String[]{"0.8.4",Updates.current(screen),"0.9.1"}){
             screen.settings.edit().putString("release",release(v).toString()).commit();
-            screen.refresh();assertEquals(v.equals("0.8.5"),screen.apply.getVisibility()==View.VISIBLE);
+            screen.refresh();assertEquals(v.equals("0.9.1"),screen.apply.getVisibility()==View.VISIBLE);
         }
     }
     @Test public void incompleteOrAlteredPackageRejected()throws Exception{
@@ -1138,9 +1138,26 @@ public class GalleryTest {
                 View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));
         main.root.layout(0,0,width,height);
     }
-    private static View arrow(Main a,String label){
+    private static View byDescription(Main a,String label){
         ArrayList<View> hits=new ArrayList<>();a.root.findViewsWithText(hits,label,View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        hits.removeIf(v->!label.contentEquals(v.getContentDescription()));
         assertEquals(label,1,hits.size());return hits.get(0);
+    }
+    private static View filterTab(Main a,String label,int count){
+        TextView tab=(TextView)byDescription(a,label+" "+count);
+        assertEquals(label,tab.getText().toString());assertTrue(tab.isClickable());return tab;
+    }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void denserGridKeepsFirstVisiblePhotoEvenNearBottomOfRow()throws Exception{
+        Main a=gallery(180);
+        try{
+            a.grid.setSelectionFromTop(21,-a.dp(95));layoutPhone(a);
+            int before=a.grid.getFirstVisiblePosition();int[] row=(int[])a.grid.getItemAtPosition(before);
+            Media first=a.shown.get(row[0]);int offset=a.grid.getChildAt(0).getTop();
+            a.options();Dialog options=org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            byLabel(options.getWindow().getDecorView(),"5 列").performClick();layoutPhone(a);
+            assertEquals(5,a.span);int[] next=(int[])a.grid.getItemAtPosition(a.grid.getFirstVisiblePosition());
+            assertTrue(a.shown.subList(next[0],next[1]).contains(first));assertEquals(Math.round(offset*3f/5),a.grid.getChildAt(0).getTop());
+        }finally{finish(a);}
     }
     @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void arrowsJumpAcrossDayHeadersAndRespectFilters()throws Exception{
         Main a=gallery(127);
@@ -1148,8 +1165,8 @@ public class GalleryTest {
             for(int i=0;i<a.library.size();i++){
                 Media m=a.library.get(i);m.time-=(i/7)*86400000L;m.video=i%2==0;
             }
-            a.render();layoutPhone(a);byLabel(a.root,"照片 63").performClick();layoutPhone(a);
-            View up=arrow(a,"回到顶部"),down=arrow(a,"滑到底部");
+            a.render();layoutPhone(a);filterTab(a,"照片",63).performClick();layoutPhone(a);
+            View up=byDescription(a,"回到顶部"),down=byDescription(a,"滑到底部");
             assertFalse(up.isEnabled());assertTrue(down.isEnabled());
             assertTrue(down.getWidth()>=a.dp(44));assertTrue(down.getRight()<=a.root.getWidth());
             assertTrue(a.grid.getHeight()>a.root.getHeight()/2);
@@ -1201,7 +1218,7 @@ public class GalleryTest {
             assertEquals(40,a.grid.getFirstVisiblePosition());assertEquals(0,a.grid.getChildAt(0).getTop());
             assertEquals(40,(int)((Main.Tiles)a.grid.getAdapter()).days.get(target.plusDays(2)));
             assertFalse(a.jumpTo(target.plusYears(1)));assertEquals(40,a.scrollRow);
-            byLabel(a.root,"照片 54").performClick();layoutPhone(a);
+            filterTab(a,"照片",54).performClick();layoutPhone(a);
             assertTrue(a.jumpTo(target));layoutPhone(a);assertEquals(38,a.grid.getFirstVisiblePosition());
             assertTrue(a.jumpTo(Timeline.parse("2024年")));layoutPhone(a);
             assertTrue(a.grid.getLastVisiblePosition()>=a.grid.getCount()-2);
@@ -1230,11 +1247,24 @@ public class GalleryTest {
         a.onPause();for(Media m:targets)provider.missing.add(ContentUris.parseId(m.uri));
         a.onActivityResult(45,Activity.RESULT_OK,null);a.onResume();settle(a);settle(a);layoutPhone(a);
     }
+    @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void unfilteredSearchGridKeepsPositionAfterViewingAndDeleting()throws Exception{
+        Main a=gallery(0);
+        try{
+            DeleteScrollProvider provider=Robolectric.setupContentProvider(DeleteScrollProvider.class,"media");
+            a.load();settle(a);a.navigate(2);layoutPhone(a);a.grid.setSelectionFromTop(20,-36);layoutPhone(a);
+            Media first=a.shown.get(60);String neighbor=a.shown.get(61).key;
+            ((ViewGroup)a.grid.getChildAt(0)).getChildAt(0).performClick();assertTrue(a.showing);
+            a.viewer.close();layoutPhone(a);assertEquals(20,a.grid.getFirstVisiblePosition());assertEquals(-36,a.grid.getChildAt(0).getTop());
+            ((ViewGroup)a.grid.getChildAt(0)).getChildAt(0).performClick();removeSelected(a,provider,Collections.singletonList(first));
+            assertEquals(2,a.tab);assertEquals("",a.query);assertEquals(149,a.shown.size());assertEquals(neighbor,a.shown.get(60).key);
+            assertEquals(20,a.grid.getFirstVisiblePosition());assertEquals(-36,a.grid.getChildAt(0).getTop());
+        }finally{finish(a);}
+    }
     @Test @Config(qualifiers="w363dp-h800dp-560dpi") public void trashFromViewerKeepsPhotoFilterRowAndPixelOffset()throws Exception{
         Main a=gallery(0);
         try{
             DeleteScrollProvider p=Robolectric.setupContentProvider(DeleteScrollProvider.class,"media");
-            a.load();settle(a);layoutPhone(a);byLabel(a.root,"照片 150").performClick();layoutPhone(a);
+            a.load();settle(a);layoutPhone(a);filterTab(a,"照片",150).performClick();layoutPhone(a);
             a.grid.setSelectionFromTop(21,-39);layoutPhone(a);
             Media removed=a.shown.get(60);String neighbor=a.shown.get(61).key;
             ((ViewGroup)a.grid.getChildAt(0)).getChildAt(0).performClick();assertTrue(a.showing);
@@ -1304,7 +1334,7 @@ public class GalleryTest {
         try{
             ChangingProvider provider=Robolectric.setupContentProvider(ChangingProvider.class,"media");
             provider.count=150;a.load();settle(a);layoutPhone(a);
-            byLabel(a.root,"照片 150").performClick();layoutPhone(a);
+            filterTab(a,"照片",150).performClick();layoutPhone(a);
             a.grid.setSelectionFromTop(21,-39);layoutPhone(a);
             assertEquals(21,a.grid.getFirstVisiblePosition());
             Media edited=a.shown.get(60),neighbor=a.shown.get(61);
@@ -1389,7 +1419,7 @@ public class GalleryTest {
             provider.count=provider.videoCount=1;a.library=Media.list(a);
             Media photo=a.library.get(0),clip=a.library.get(1);assertTrue(clip.video);
             a.render();a.toggle(photo);
-            byLabel(a.root,"视频 1").performClick();
+            filterTab(a,"视频",1).performClick();
             assertEquals(Collections.singletonList(clip),a.shown);assertTrue(a.selected.isEmpty());
             for(String action:new String[]{"回收站","分享","编辑信息","加入相册"})assertNull(byLabel(a.nav,action));
             // 切换后重新选择视频，只检查交给模拟系统的请求，不批准删除。

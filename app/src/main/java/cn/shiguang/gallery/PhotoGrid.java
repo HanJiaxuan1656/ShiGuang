@@ -41,13 +41,13 @@ final class PhotoGrid extends ListView {
     }
     void addEdgeButtons(FrameLayout host){
         LinearLayout panel=a.col();panel.setGravity(Gravity.CENTER_HORIZONTAL);
-        android.graphics.drawable.GradientDrawable bg=a.bg((a.surface&0x00ffffff)|0xe0000000,23);
-        bg.setStroke(a.dp(1),a.line);panel.setBackground(bg);panel.setElevation(a.dp(4));
+        android.graphics.drawable.GradientDrawable bg=a.bg((a.surface&0x00ffffff)|0xd9000000,22);
+        bg.setStroke(Math.max(1,a.dp(.5f)),a.line);panel.setBackground(bg);panel.setElevation(a.dp(2));
         topButton=a.icon("top","回到顶部",a.accent,()->jumpToEdge(false));
         bottomButton=a.icon("bottom","滑到底部",a.accent,()->jumpToEdge(true));
-        panel.addView(topButton,a.dp(46),a.dp(46));
-        View divider=new View(a);divider.setBackgroundColor(a.line);panel.addView(divider,a.dp(26),a.dp(1));
-        panel.addView(bottomButton,a.dp(46),a.dp(46));
+        panel.addView(topButton,a.dp(44),a.dp(44));
+        View divider=new View(a);divider.setBackgroundColor(a.line);panel.addView(divider,a.dp(21),Math.max(1,a.dp(.5f)));
+        panel.addView(bottomButton,a.dp(44),a.dp(44));
         FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.END|Gravity.CENTER_VERTICAL);
         lp.setMargins(0,0,a.dp(10),0);
         edgePanel=panel;host.addView(panel,lp);

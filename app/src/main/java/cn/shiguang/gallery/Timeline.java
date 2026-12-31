@@ -30,7 +30,8 @@ final class Timeline {
     // 改日期、删除或恢复后，按仍留在列表里的邻居和屏幕偏移恢复位置。
     // 若整屏都被移走，退回原来的行号。
     static final class Position {
-        final int row,offset;
+        final int row;
+        int offset;
         String key;
         int distance;
         boolean header;
